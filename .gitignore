@@ -1,0 +1,10 @@
+/target
+/dist
+*.log
+config.toml
+check_out.txt
+clippy_out.txt
+test_out.txt
+AGENTS.md
+/docs
+crates/viewer-app/assets/icons/preview.html

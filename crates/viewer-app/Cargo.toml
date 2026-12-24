@@ -1,0 +1,23 @@
+[package]
+name = "viewer-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "stanish-view"
+path = "src/main.rs"
+
+[dependencies]
+viewer-core = { path = "../viewer-core" }
+external-bridge = { path = "../external-bridge" }
+media-image = { path = "../media-image" }
+media-annotate = { path = "../media-annotate" }
+media-psd = { path = "../media-psd" }
+media-video = { path = "../media-video" }
+eframe = { version = "0.32", default-features = false, features = ["wgpu", "glow", "default_fonts"] }
+wgpu = { version = "25", features = ["dx12", "vulkan", "gles"] }
+rfd = "0.16"
+
+[dev-dependencies]
+tempfile = "3"

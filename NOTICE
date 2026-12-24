@@ -1,0 +1,39 @@
+Studio Media Viewer
+Copyright (c) Studio Media Viewer contributors
+
+This product is dual-licensed under the MIT License or the Apache License,
+Version 2.0, at the user's option.
+
+-------------------------------------------------------------------------------
+
+PSD implementation reference:
+
+Portions of the Photoshop Document (PSD) parsing and compositing implementation
+reference `storytold/photocraft`, which is distributed under the MIT License /
+Apache License 2.0 (dual license).
+
+-------------------------------------------------------------------------------
+
+Video decoding via external FFmpeg runtime:
+
+Video playback uses the FFmpeg libraries (libavcodec, libavformat, libavutil,
+libswscale) as dynamically linked external tools. FFmpeg is licensed under the
+GNU Lesser General Public License, version 2.1 or later (LGPL v2.1+).
+
+`scripts/setup_ffmpeg_win.ps1` downloads the BtbN FFmpeg-Builds
+"win64 LGPL shared" build (https://github.com/BtbN/FFmpeg-Builds) so that the
+LGPL-licensed shared build is used rather than a GPL build.
+
+FFmpeg full license text:
+https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+-------------------------------------------------------------------------------
+
+Font assets:
+
+Studio Media Viewer bundles Source Han Sans JP Regular
+(https://github.com/adobe-fonts/source-han-sans), distributed under the
+SIL Open Font License, Version 1.1.
+
+Full license text:
+https://scripts.sil.org/OFL

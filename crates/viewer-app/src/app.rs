@@ -1,0 +1,6058 @@
+#![forbid(unsafe_code)]
+
+//! Native `eframe` application shell for Studio Media Viewer.
+//!
+//! This module owns the event loop, the egui panels, and every background
+//! thread. All blocking work — image decoding, folder scans, file watching,
+//! clipboard bridges, external-app launches, and configuration persistence —
+//! runs off the UI thread. The UI thread only drains message channels,
+//! repaints, and requests repaints for real deadlines (the chrome auto-hide
+//! timer). AGENTS.md invariants 1, 6, and 7.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Context, Pos2, Rect, TextureHandle, Ui};
+use external_bridge::launcher::ExternalAppLauncher;
+use external_bridge::platform::{association_bridge, clipboard_bridge};
+use external_bridge::watcher::FileChangeWatcher;
+use media_annotate::FlatPngExporter;
+use media_image::{AsyncImageLoader, DecodedImage, FolderIndex, LoadResult};
+use media_psd::{
+    composite_prepared_with_overrides, read_psd_composite_bytes,
+    read_psd_document_layers_only_bytes, LayeredPsdExporter, PreparedPsd, PsdDocument, PsdLayer,
+};
+use media_video::{
+    install_ffmpeg_lgpl, managed_ffmpeg_dir, thumbnail_bucket, DebounceDecision,
+    FfmpegProcessBackend, HoverDebounce, StreamingVideoSession, StudioVideoEngine, ThumbnailCache,
+    ThumbnailImage, ThumbnailWorker, VideoDecodeBackend,
+};
+use viewer_core::annotation::AnnotationKind;
+use viewer_core::color::ColorMetadata;
+use viewer_core::command::CommandId;
+use viewer_core::config::{
+    default_pictures_dir, load_config, resolve_config_path, resolve_screenshot_dir, save_config,
+    AppConfig, ExternalAppPreset, HardwareProfilePref, ScaleFilterMode, ThemeMode,
+    TransparentBgMode, UiLanguage,
+};
+use viewer_core::media::{DecodedVideoFrame, PixelBuffer, SessionId};
+use viewer_core::traits::{ClipboardBridge, MediaExporter, OsAssociationBridge};
+
+use crate::annotate_session::{ActiveAnnotationTool, AnnotationSessionState};
+use crate::canvas::{self, Canvas};
+use crate::panels::{
+    AnnotationPanelAction, DetailsData, LayerPanelAction, MetaRow, ScrubHover, VideoPanelAction,
+};
+use crate::psd_session::{is_psd_path, scan_media_folder, PsdSessionState, MEDIA_EXTENSIONS};
+use crate::state::ViewerState;
+use crate::theme;
+use crate::video_session::{is_video_path, VideoSessionState};
+
+#[derive(Clone, Copy)]
+enum ClipboardActionKind {
+    Image,
+    File,
+}
+
+/// Messages travelling from background threads to the UI thread. Every send
+/// is paired with a repaint request on the sending thread, so the UI never
+/// polls.
+enum UiMessage {
+    LoadFinished(LoadResult),
+    PsdStage1Loaded {
+        session_id: SessionId,
+        path: PathBuf,
+        result: std::result::Result<DecodedImage, String>,
+    },
+    PsdStage2Loaded {
+        session_id: SessionId,
+        path: PathBuf,
+        result: std::result::Result<PreparedPsd, String>,
+    },
+    PsdRecomposited {
+        session_id: SessionId,
+        revision: u64,
+        result: std::result::Result<(PixelBuffer, Arc<egui::ColorImage>), String>,
+    },
+
+    VideoFrameReady {
+        ui_session: SessionId,
+        engine_session: SessionId,
+        frame_index: u64,
+        seek_generation: u64,
+        result: std::result::Result<Arc<DecodedVideoFrame>, String>,
+    },
+    /// Route A: a streaming session was opened off the UI thread after a
+    /// header-only probe. Carries the ready session (or the failure cause).
+    VideoStreamOpened {
+        ui_session: SessionId,
+        path: PathBuf,
+        result: std::result::Result<Arc<StreamingVideoSession>, String>,
+    },
+    /// Route A: the streaming reader has a new frame ready for the UI to
+    /// pull from the bounded window.
+    VideoStreamFrameReady {
+        ui_session: SessionId,
+    },
+    /// Batch I (P1): one hover thumbnail extracted by the parked
+    /// thumbnail worker (stamped with its video `SessionId`).
+    ScrubThumbnailReady(ThumbnailImage),
+    ExportProgress(String),
+    ExportFinished(std::result::Result<PathBuf, String>),
+    FfmpegInstallFinished(std::result::Result<PathBuf, String>),
+    UpdateCheckFinished {
+        manual: bool,
+        result: std::result::Result<crate::updater::UpdateCheckOutcome, String>,
+    },
+    UpdateApplyFinished(std::result::Result<crate::updater::UpdateApplyOutcome, String>),
+    FolderScanned {
+        path: PathBuf,
+        index: FolderIndex,
+    },
+    FolderScanFailed {
+        path: PathBuf,
+        cause: String,
+    },
+    FileChanged(PathBuf),
+    FilePicked(Option<PathBuf>),
+    ExternalAppExePicked(Option<PathBuf>),
+    ScreenshotDirPicked(Option<PathBuf>),
+    WatcherFailed(String),
+    ConfigSaved(std::result::Result<AppConfig, String>),
+    AssocAction(std::result::Result<(), String>),
+    ClipboardAction(std::result::Result<(), String>, ClipboardActionKind),
+    ExternalLaunch(std::result::Result<(), String>),
+}
+
+/// State shared with the file-watcher thread. Only the currently displayed
+/// path is needed to filter change batches.
+#[derive(Default)]
+struct WatcherShared {
+    current_path: Option<PathBuf>,
+}
+
+/// Commands sent to the dedicated video worker thread. The worker blocks
+/// on the channel while idle and coalesces queued steps; the UI thread
+/// never decodes video itself.
+enum VideoWorkerCommand {
+    /// Route A: header-only `probe_stream_fast`, then a persistent
+    /// `StreamingVideoSession`. Supersedes queued steps like `Open`.
+    OpenStream {
+        ui_session: SessionId,
+        path: PathBuf,
+    },
+    Step {
+        ui_session: SessionId,
+        engine_session: SessionId,
+        path: PathBuf,
+        frame_index: u64,
+        seek_generation: u64,
+    },
+}
+
+/// One layer's `(visible, opacity)` override for a recomposite.
+type LayerOverride = (bool, u8);
+/// A queued recomposite: `(session, revision, overrides)`.
+type PendingRecomposite = (SessionId, u64, Vec<LayerOverride>);
+/// A dispatched recomposite with the shared document attached.
+type CompositorRequest = (SessionId, u64, Vec<LayerOverride>, Arc<PreparedPsd>);
+
+/// A coalescing mailbox for PSD recomposites. Unlike an mpsc backlog, this
+/// stores only the newest pending override set; requests arriving while the
+/// worker is compositing replace that slot immediately. The document itself
+/// is stored once via [`PsdCompositorQueue::set_document`] and shared as
+/// `Arc<PsdDocument>` — never cloned per edit.
+#[derive(Default)]
+struct PsdCompositorState {
+    /// Batch F: holds a [`PreparedPsd`] (document + precomputed layer
+    /// effects). Cleared by [`PsdCompositorQueue::clear_document`] whenever
+    /// another file is opened so layer pixels are not retained.
+    document: Option<(SessionId, Arc<PreparedPsd>)>,
+    pending: Option<PendingRecomposite>,
+    discard_watermarks: HashMap<SessionId, u64>,
+    shutdown: bool,
+}
+
+#[derive(Default)]
+struct PsdCompositorQueue {
+    state: Mutex<PsdCompositorState>,
+    wake: Condvar,
+}
+
+impl PsdCompositorQueue {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PsdCompositorState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Replaces the pending request. Returns false only after shutdown.
+    fn recomposite(
+        &self,
+        session_id: SessionId,
+        revision: u64,
+        overrides: Vec<LayerOverride>,
+    ) -> bool {
+        let mut state = self.lock_state();
+        if state.shutdown {
+            return false;
+        }
+        if state
+            .discard_watermarks
+            .get(&session_id)
+            .is_some_and(|watermark| revision <= *watermark)
+        {
+            return true;
+        }
+        state.pending = Some((session_id, revision, overrides));
+        self.wake.notify_one();
+        true
+    }
+
+    /// Stores the Stage-2 document once for `session_id`. Later
+    /// recomposites only send override sets against this shared document.
+    /// Pending requests from a previous document are dropped.
+    pub fn set_document(&self, session_id: SessionId, document: Arc<PreparedPsd>) -> bool {
+        let mut state = self.lock_state();
+        if state.shutdown {
+            return false;
+        }
+        state.document = Some((session_id, document));
+        state.pending = None;
+        // Batch F: watermarks of older sessions can never match again.
+        state
+            .discard_watermarks
+            .retain(|session, _| *session == session_id);
+        self.wake.notify_one();
+        true
+    }
+
+    /// Batch F (P0-2): drops the stored document and any pending request.
+    /// Called from `open_image` for every newly opened file so the full
+    /// layer pixel data of the previous PSD is released immediately
+    /// instead of lingering until the next PSD's Stage-2 arrives. A
+    /// composite already running keeps its own `Arc` and frees it when done;
+    /// its result is rejected by the session guard.
+    fn clear_document(&self) {
+        let mut state = self.lock_state();
+        state.document = None;
+        state.pending = None;
+        state.discard_watermarks.clear();
+    }
+
+    /// Establishes a reset barrier. Later revisions remain eligible.
+    fn discard(&self, session_id: SessionId, revision: u64) {
+        let mut state = self.lock_state();
+        if state.shutdown {
+            return;
+        }
+        let watermark = {
+            let current = state
+                .discard_watermarks
+                .entry(session_id)
+                .and_modify(|current| *current = (*current).max(revision))
+                .or_insert(revision);
+            *current
+        };
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|(pending_session, pending_revision, _)| {
+                *pending_session == session_id && *pending_revision <= watermark
+            })
+        {
+            state.pending = None;
+        }
+        self.wake.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.lock_state();
+        state.shutdown = true;
+        state.pending = None;
+        self.wake.notify_one();
+    }
+
+    /// Blocks without spinning while idle and takes the newest request.
+    fn next_request(&self) -> Option<CompositorRequest> {
+        let mut state = self.lock_state();
+        loop {
+            if state.shutdown {
+                return None;
+            }
+            if let Some((session_id, revision, overrides)) = state.pending.take() {
+                if let Some((document_session, document)) = &state.document {
+                    if *document_session == session_id {
+                        return Some((session_id, revision, overrides, Arc::clone(document)));
+                    }
+                }
+                // No matching stored document: drop the stale request and
+                // keep blocking for a valid one.
+                continue;
+            }
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// True when a newer request/reset arrived during the active composite.
+    fn is_superseded(&self, session_id: SessionId, revision: u64) -> bool {
+        let state = self.lock_state();
+        if state.shutdown
+            || state
+                .discard_watermarks
+                .get(&session_id)
+                .is_some_and(|watermark| revision <= *watermark)
+        {
+            return true;
+        }
+        state
+            .pending
+            .as_ref()
+            .is_some_and(|(pending_session, pending_revision, _)| {
+                *pending_session != session_id || *pending_revision != revision
+            })
+    }
+}
+
+/// Creates the UI-side document metadata without cloning any layer pixels,
+/// masks, raw effects, ICC data, or flattened previews. The full document is
+/// moved into the compositor Arc and receives only visibility/opacity
+/// overrides after this point.
+fn psd_metadata_only(document: &PsdDocument) -> PsdDocument {
+    PsdDocument {
+        header: document.header,
+        layers: document
+            .layers
+            .iter()
+            .map(|layer| PsdLayer {
+                name: layer.name.clone(),
+                top: layer.top,
+                left: layer.left,
+                bottom: layer.bottom,
+                right: layer.right,
+                opacity: layer.opacity,
+                clipping: layer.clipping,
+                blend_mode: layer.blend_mode,
+                visible: layer.visible,
+                section: layer.section,
+                pixels: None,
+                mask: None,
+                // Preserve only the effects badge, not the effect payload.
+                raw_effects: layer.raw_effects.as_ref().map(|_| Vec::new()),
+            })
+            .collect(),
+        composite_preview: None,
+        icc_profile: document.icc_profile.clone(),
+    }
+}
+/// Chrome / canvas menu actions collected during the frame-rendering
+/// pass and executed after panel layout, so no state mutation happens
+/// while egui panels are being built.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ChromeAction {
+    CopyImage,
+    CopyFile,
+    Fit,
+    ActualSize,
+    Fullscreen,
+}
+
+/// Actions requested by the top bar this frame.
+#[derive(Default)]
+struct TopBarOutcome {
+    open: bool,
+    pen: bool,
+    layers: bool,
+    details: bool,
+    settings: bool,
+    copy_image: bool,
+    copy_file: bool,
+    external_app: Option<ExternalAppPreset>,
+    zoom_in: bool,
+    zoom_out: bool,
+    zoom_center: bool,
+    interp_clicked: bool,
+    bg_mode: Option<TransparentBgMode>,
+}
+
+/// Everything `run()` prepares before the event loop starts.
+struct Startup {
+    config: AppConfig,
+    config_path: PathBuf,
+    loader: Arc<AsyncImageLoader>,
+    ui_tx: Sender<UiMessage>,
+    ui_rx: Receiver<UiMessage>,
+    dir_tx: Sender<Option<PathBuf>>,
+    shared: Arc<Mutex<WatcherShared>>,
+    launcher: ExternalAppLauncher,
+    clipboard: Arc<dyn ClipboardBridge>,
+    association: Arc<dyn OsAssociationBridge>,
+    initial_path: Option<PathBuf>,
+    video_worker_tx: Option<Sender<VideoWorkerCommand>>,
+    psd_worker: Option<Arc<PsdCompositorQueue>>,
+    psd_worker_handle: Option<std::thread::JoinHandle<()>>,
+    video_backend_error: Option<String>,
+}
+
+/// Editable copy of the persisted settings shown in the settings window.
+#[derive(Clone)]
+struct SettingsDraft {
+    language: UiLanguage,
+    theme: ThemeMode,
+    transparent_bg: TransparentBgMode,
+    scale_filter: ScaleFilterMode,
+    auto_check_updates: bool,
+    show_full_filename: bool,
+    screenshot_dir: String,
+    external_apps: Vec<ExternalAppPreset>,
+    new_app_name: String,
+    new_app_exts: String,
+    new_app_exe: String,
+}
+
+impl SettingsDraft {
+    fn from_config(config: &AppConfig) -> Self {
+        Self {
+            language: config.language,
+            theme: config.theme,
+            transparent_bg: config.transparent_bg,
+            scale_filter: config.scale_filter,
+            auto_check_updates: config.auto_check_updates,
+            show_full_filename: config.show_full_filename,
+            screenshot_dir: config.screenshot_dir.clone().unwrap_or_default(),
+            external_apps: config.external_apps.clone(),
+            new_app_name: String::new(),
+            new_app_exts: String::new(),
+            new_app_exe: String::new(),
+        }
+    }
+}
+
+/// HKCU default-app association actions offered in the settings window.
+#[derive(Clone, Copy)]
+enum AssociationAction {
+    Register,
+    Unregister,
+    OpenSettings,
+}
+
+/// Selects the eframe renderer from the optional `SMV_RENDERER` override.
+/// Case-insensitive "glow" selects the OpenGL fallback; unset or any other
+/// value keeps the default wgpu renderer.
+fn select_renderer(env_value: Option<&str>) -> eframe::Renderer {
+    match env_value {
+        Some(value) if value.eq_ignore_ascii_case("glow") => eframe::Renderer::Glow,
+        _ => eframe::Renderer::Wgpu,
+    }
+}
+
+/// Launches the native event loop. Compatible with
+/// `let _ = viewer_app::app::run();` in `main.rs`.
+pub fn run() -> eframe::Result<()> {
+    let exe_dir = match std::env::current_exe() {
+        Ok(path) => path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        Err(error) => {
+            eprintln!(
+                "stanish-view: cannot resolve executable path ({error}); using current directory"
+            );
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        }
+    };
+    let config_path = resolve_config_path(&exe_dir);
+    let config = match load_config(&config_path) {
+        Ok(config) => config,
+        // A missing config file is the normal first-run case: start silently
+        // from defaults. Parse, permission, and other failures stay logged.
+        Err(viewer_core::error::MediaError::Io(ref io_err))
+            if io_err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            AppConfig::default()
+        }
+        Err(error) => {
+            eprintln!(
+                "stanish-view: config load failed ({}): {error}; using defaults",
+                config_path.display()
+            );
+            AppConfig::default()
+        }
+    };
+    let initial_path = match cli_image_path() {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("stanish-view: {message}");
+            return Err(eframe::Error::AppCreation(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                message,
+            ))));
+        }
+    };
+    let loader = match AsyncImageLoader::new(&config) {
+        Ok(loader) => Arc::new(loader),
+        Err(error) => {
+            eprintln!("stanish-view: image loader failed to start: {error}");
+            return Err(eframe::Error::AppCreation(Box::new(error)));
+        }
+    };
+    let (ui_tx, ui_rx) = mpsc::channel();
+    let (dir_tx, dir_rx) = mpsc::channel();
+    let startup = Startup {
+        config,
+        config_path,
+        loader,
+        ui_tx,
+        ui_rx,
+        dir_tx,
+        shared: Arc::new(Mutex::new(WatcherShared::default())),
+        launcher: ExternalAppLauncher::new(),
+        clipboard: Arc::from(clipboard_bridge()),
+        association: Arc::from(association_bridge()),
+        initial_path,
+        video_worker_tx: None,
+        psd_worker: None,
+        psd_worker_handle: None,
+        video_backend_error: None,
+    };
+    let renderer = select_renderer(std::env::var("SMV_RENDERER").ok().as_deref());
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("StAnish View")
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([640.0, 400.0]),
+        renderer,
+        ..eframe::NativeOptions::default()
+    };
+    eframe::run_native(
+        "StAnish View",
+        native_options,
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            theme::install_fonts(&ctx);
+            let forwarder_tx = startup.ui_tx.clone();
+            let watcher_tx = startup.ui_tx.clone();
+            spawn_loader_forwarder(Arc::clone(&startup.loader), forwarder_tx, ctx.clone());
+            spawn_watcher_thread(dir_rx, watcher_tx, ctx.clone(), Arc::clone(&startup.shared));
+            // Probe FFmpeg once at startup. A missing backend only disables
+            // video; image and PSD operation continues without it.
+            let mut startup = startup;
+            // Prefer the app-managed FFmpeg directory next to the config
+            // file when it exists; fall back to a plain system detection.
+            let managed_dir = managed_ffmpeg_dir(&startup.config_path);
+            let detection = if managed_dir.is_dir() {
+                match FfmpegProcessBackend::detect(Some(&managed_dir)) {
+                    Ok(backend) => Ok(backend),
+                    Err(_) => FfmpegProcessBackend::detect(None),
+                }
+            } else {
+                FfmpegProcessBackend::detect(None)
+            };
+            let (video_worker_tx, video_backend_error) = match detection {
+                Ok(backend) => {
+                    let backend = Arc::new(backend);
+                    let engine = Arc::new(StudioVideoEngine::new(
+                        Arc::clone(&backend) as Arc<dyn VideoDecodeBackend>,
+                        startup.config.hardware_profile,
+                        None,
+                    ));
+                    let (tx, rx) = mpsc::channel::<VideoWorkerCommand>();
+                    spawn_video_worker(
+                        engine,
+                        backend,
+                        startup.config.hardware_profile,
+                        startup.ui_tx.clone(),
+                        ctx.clone(),
+                        rx,
+                    );
+                    (Some(tx), None)
+                }
+                Err(error) => {
+                    eprintln!("stanish-view: FFmpeg backend unavailable: {error}");
+                    (None, Some(error.to_string()))
+                }
+            };
+            startup.video_worker_tx = video_worker_tx;
+            startup.video_backend_error = video_backend_error;
+            // Persistent PSD compositor worker: owns the layer composite
+            // cache and blocks on its channel while idle (0% CPU).
+            let psd_queue = Arc::new(PsdCompositorQueue::default());
+            match spawn_psd_compositor_worker(
+                startup.ui_tx.clone(),
+                ctx.clone(),
+                Arc::clone(&psd_queue),
+            ) {
+                Ok(handle) => {
+                    startup.psd_worker = Some(psd_queue);
+                    startup.psd_worker_handle = Some(handle);
+                }
+                Err(error) => {
+                    eprintln!("stanish-view: PSD compositor worker failed to start: {error}");
+                    startup.psd_worker = None;
+                }
+            }
+            let mut app = StudioViewer::new(startup);
+            if let Some(path) = app.initial_path.take() {
+                app.open_image(&ctx, path);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+/// Resolves and validates the optional command-line image path.
+fn cli_image_path() -> std::result::Result<Option<PathBuf>, String> {
+    let Some(argument) = std::env::args().nth(1) else {
+        return Ok(None);
+    };
+    if argument.trim().is_empty() {
+        return Err("empty command-line file path is not accepted".to_owned());
+    }
+    if argument.starts_with('-') {
+        return Err(format!(
+            "unknown command-line flag '{argument}' (expected an image file path)"
+        ));
+    }
+    let path = PathBuf::from(&argument);
+    if path.is_dir() {
+        return Err(format!(
+            "'{argument}' is a directory; expected an image file"
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// Dedicated blocking thread forwarding decoded images from the loader pool
+/// to the UI channel. `recv` blocks until a decode finishes or the loader is
+/// dropped; the UI thread itself never blocks.
+fn spawn_loader_forwarder(loader: Arc<AsyncImageLoader>, ui_tx: Sender<UiMessage>, ctx: Context) {
+    std::thread::spawn(move || {
+        while let Some(result) = loader.recv() {
+            if result.session_id.get() == 0 {
+                break;
+            }
+            // A failed send only means the UI is gone; nothing left to notify.
+            if ui_tx.send(UiMessage::LoadFinished(result)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Dedicated file-watcher thread. Receives watch-directory commands, blocks
+/// on debounced change batches, filters them against the currently displayed
+/// file, and notifies the UI only for real matches.
+fn spawn_watcher_thread(
+    dir_rx: Receiver<Option<PathBuf>>,
+    ui_tx: Sender<UiMessage>,
+    ctx: Context,
+    shared: Arc<Mutex<WatcherShared>>,
+) {
+    std::thread::spawn(move || {
+        let mut watcher: Option<FileChangeWatcher> = None;
+        let mut watched_dir: Option<PathBuf> = None;
+        loop {
+            // With no active watcher, sleep in the OS channel wait rather than
+            // polling or spinning. A disconnect means the UI has gone away.
+            if watcher.is_none() {
+                match dir_rx.recv() {
+                    Ok(command) => {
+                        apply_watch_command(command, &mut watcher, &mut watched_dir, &ui_tx, &ctx)
+                    }
+                    Err(_) => break,
+                }
+                continue;
+            }
+
+            // While watching, drain directory changes without busy-waiting.
+            // The watcher's own blocking receive below supplies the wait.
+            loop {
+                match dir_rx.try_recv() {
+                    Ok(command) => {
+                        apply_watch_command(command, &mut watcher, &mut watched_dir, &ui_tx, &ctx)
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+            if watcher.is_none() {
+                continue;
+            }
+
+            let mut active = watcher.take();
+            let mut recreate = false;
+            if let Some(active_watcher) = active.as_mut() {
+                match active_watcher.receive(Duration::from_millis(200)) {
+                    Ok(Some(changed)) => {
+                        let current = match shared.lock() {
+                            Ok(guard) => guard.current_path.clone(),
+                            Err(poisoned) => poisoned.into_inner().current_path.clone(),
+                        };
+                        if let Some(current) = current {
+                            let canonical = std::fs::canonicalize(&current).ok();
+                            let matched = changed.iter().any(|candidate| {
+                                candidate == &current
+                                    || canonical.as_ref().is_some_and(|want| {
+                                        std::fs::canonicalize(candidate).ok().as_ref() == Some(want)
+                                    })
+                            });
+                            if matched {
+                                notify(&ui_tx, &ctx, UiMessage::FileChanged(current));
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        notify(&ui_tx, &ctx, UiMessage::WatcherFailed(error.to_string()));
+                        recreate = true;
+                    }
+                }
+            }
+            if recreate {
+                active = match watched_dir.clone() {
+                    Some(dir) => match create_watcher(&dir) {
+                        Ok(recreated) => Some(recreated),
+                        Err(cause) => {
+                            notify(&ui_tx, &ctx, UiMessage::WatcherFailed(cause));
+                            watched_dir = None;
+                            None
+                        }
+                    },
+                    None => None,
+                };
+            }
+            watcher = active;
+        }
+    });
+}
+
+fn apply_watch_command(
+    command: Option<PathBuf>,
+    watcher: &mut Option<FileChangeWatcher>,
+    watched_dir: &mut Option<PathBuf>,
+    ui_tx: &Sender<UiMessage>,
+    ctx: &Context,
+) {
+    match command {
+        Some(dir) if watched_dir.as_deref() != Some(dir.as_path()) => {
+            *watcher = None;
+            *watched_dir = None;
+            match create_watcher(&dir) {
+                Ok(created) => {
+                    *watcher = Some(created);
+                    *watched_dir = Some(dir);
+                }
+                Err(cause) => {
+                    notify(ui_tx, ctx, UiMessage::WatcherFailed(cause));
+                }
+            }
+        }
+        Some(_) => {}
+        None => {
+            *watcher = None;
+            *watched_dir = None;
+        }
+    }
+}
+
+/// Creates a watcher for `dir`. `FileChangeWatcher::watch` picks
+/// NonRecursive for files and Recursive for directories; `notify` is not a
+/// direct dependency of this crate, and change batches are filtered to the
+/// currently displayed file on the watcher thread anyway.
+fn create_watcher(dir: &Path) -> std::result::Result<FileChangeWatcher, String> {
+    FileChangeWatcher::new()
+        .map_err(|error| format!("cannot create file watcher for {}: {error}", dir.display()))
+        .and_then(|mut watcher| {
+            watcher
+                .watch(dir)
+                .map_err(|error| format!("cannot watch {}: {error}", dir.display()))
+                .map(|_| watcher)
+        })
+}
+
+/// Sends a background message and requests exactly one repaint for it.
+fn notify(ui_tx: &Sender<UiMessage>, ctx: &Context, message: UiMessage) {
+    // A failed send only means the UI has shut down; nothing left to repaint.
+    if ui_tx.send(message).is_ok() {
+        ctx.request_repaint();
+    }
+}
+
+/// Builds PSD metadata without filesystem access for UI-side fallback.
+fn psd_decoded_image_with_file_size(buffer: PixelBuffer, file_size_bytes: u64) -> DecodedImage {
+    DecodedImage {
+        buffer,
+        color: ColorMetadata::default(),
+        source_format: "psd".to_owned(),
+        has_icc_profile: false,
+        file_size_bytes,
+    }
+}
+
+/// True when a video stream's source pixel format may carry non-opaque alpha.
+/// Standard opaque video formats (`yuv420p`, `nv12`, `p010le`, etc.) always
+/// produce `a == 255` after `format=rgba`, allowing a zero-math premultiplied
+/// upload into `egui::ColorImage` instead of per-pixel premultiplication.
+fn pixel_format_has_alpha(pixel_format: &str) -> bool {
+    let fmt = pixel_format.to_ascii_lowercase();
+    fmt.contains("rgba")
+        || fmt.contains("bgra")
+        || fmt.contains("argb")
+        || fmt.contains("abgr")
+        || fmt.starts_with("yuva")
+        || fmt.starts_with("gbrap")
+        || fmt.starts_with("ya")
+        || fmt == "pal8"
+}
+
+fn video_frame_color_image(
+    frame: &DecodedVideoFrame,
+    pixel_format: Option<&str>,
+) -> egui::ColorImage {
+    let size = [frame.width as usize, frame.height as usize];
+    if pixel_format.is_some_and(pixel_format_has_alpha) {
+        egui::ColorImage::from_rgba_unmultiplied(size, &frame.rgba8)
+    } else {
+        egui::ColorImage::from_rgba_premultiplied(size, &frame.rgba8)
+    }
+}
+
+/// Dedicated PSD compositor worker: blocks in
+/// [`PsdCompositorQueue::next_request`] while idle (0% CPU) and composites
+/// the shared `Arc<PsdDocument>` with per-layer override sets. The queue
+/// keeps only one pending request, so edits arriving during a composite
+/// replace older work instead of building a backlog. Reset barriers
+/// discard older revisions without dropping later edits.
+fn spawn_psd_compositor_worker(
+    ui_tx: Sender<UiMessage>,
+    ctx: Context,
+    queue: Arc<PsdCompositorQueue>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("psd-compositor".to_owned())
+        .spawn(move || {
+            while let Some((session_id, revision, overrides, document)) = queue.next_request() {
+                // Batch F: effect layers reuse buffers precomputed once in
+                // PreparedPsd::new (Stage-2 load thread).
+                let result = composite_prepared_with_overrides(&document, &overrides)
+                    .map_err(|error| error.to_string())
+                    .map(|buffer| {
+                        let color_image = Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+                            [buffer.width as usize, buffer.height as usize],
+                            &buffer.rgba8,
+                        ));
+                        (buffer, color_image)
+                    });
+                drop(document);
+                // Do not publish a result if a newer edit, reset, session,
+                // or shutdown arrived while this composite was running.
+                if queue.is_superseded(session_id, revision) {
+                    continue;
+                }
+                notify(
+                    &ui_tx,
+                    &ctx,
+                    UiMessage::PsdRecomposited {
+                        session_id,
+                        revision,
+                        result,
+                    },
+                );
+            }
+        })
+}
+
+/// Dedicated video worker: blocks on `cmd_rx` while idle (0% CPU) and
+/// performs all probing / decoding off the UI thread. Queued steps for
+/// the same session are coalesced to the latest frame, and any steps
+/// queued before a newer `Open` are dropped as stale.
+fn spawn_video_worker(
+    engine: Arc<StudioVideoEngine>,
+    backend: Arc<FfmpegProcessBackend>,
+    hardware_profile: HardwareProfilePref,
+    ui_tx: Sender<UiMessage>,
+    ctx: Context,
+    cmd_rx: Receiver<VideoWorkerCommand>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("studio-video-worker".to_owned())
+        .spawn(move || {
+            while let Ok(first) = cmd_rx.recv() {
+                let mut pending = vec![first];
+                while let Ok(next) = cmd_rx.try_recv() {
+                    pending.push(next);
+                }
+                let mut effective: Vec<VideoWorkerCommand> = Vec::new();
+                for command in pending {
+                    match command {
+                        VideoWorkerCommand::OpenStream { .. } => {
+                            // A newer OpenStream supersedes every queued
+                            // step and any earlier OpenStream.
+                            effective.retain(|queued| {
+                                !matches!(
+                                    queued,
+                                    VideoWorkerCommand::Step { .. }
+                                        | VideoWorkerCommand::OpenStream { .. }
+                                )
+                            });
+                            effective.push(command);
+                        }
+                        VideoWorkerCommand::Step {
+                            ui_session,
+                            engine_session,
+                            ..
+                        } => {
+                            // Keep only the newest queued step for this
+                            // session. Steps for other sessions and Open
+                            // ordering remain intact.
+                            effective.retain(|queued| {
+                                !matches!(
+                                    queued,
+                                    VideoWorkerCommand::Step {
+                                        ui_session: last_ui,
+                                        engine_session: last_engine,
+                                        ..
+                                    } if *last_ui == ui_session
+                                        && *last_engine == engine_session
+                                )
+                            });
+                            effective.push(command);
+                        }
+                    }
+                }
+                for command in effective {
+                    match command {
+                        VideoWorkerCommand::OpenStream { ui_session, path } => {
+                            // Header-only probe: no packet table, no
+                            // full-file scan. A probe failure is surfaced
+                            // as-is (the UI clears the video state and
+                            // shows the cause); there is deliberately no
+                            // slow packet-scan fallback (Batch D).
+                            match backend.probe_stream_fast_with_color(&path) {
+                                Ok((info, color)) => {
+                                    let frame_tx = ui_tx.clone();
+                                    let frame_ctx = ctx.clone();
+                                    let frame_ready: Arc<dyn Fn() + Send + Sync> =
+                                        Arc::new(move || {
+                                            if frame_tx
+                                                .send(UiMessage::VideoStreamFrameReady {
+                                                    ui_session,
+                                                })
+                                                .is_ok()
+                                            {
+                                                frame_ctx.request_repaint();
+                                            }
+                                        });
+                                    // Batch F (P0-3): pass probed color so the
+                                    // decoder converts with an explicit matrix.
+                                    let result =
+                                        StreamingVideoSession::open_with_session_and_color(
+                                            backend.toolchain().clone(),
+                                            path.clone(),
+                                            info,
+                                            color,
+                                            hardware_profile,
+                                            ui_session,
+                                            frame_ready,
+                                        )
+                                        .map(Arc::new)
+                                        .map_err(|error| error.to_string());
+                                    notify(
+                                        &ui_tx,
+                                        &ctx,
+                                        UiMessage::VideoStreamOpened {
+                                            ui_session,
+                                            path,
+                                            result,
+                                        },
+                                    );
+                                }
+                                Err(probe_error) => {
+                                    // Surface the probe failure cleanly;
+                                    // no full-file packet-scan fallback.
+                                    notify(
+                                        &ui_tx,
+                                        &ctx,
+                                        UiMessage::VideoStreamOpened {
+                                            ui_session,
+                                            path,
+                                            result: Err(probe_error.to_string()),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        VideoWorkerCommand::Step {
+                            ui_session,
+                            engine_session,
+                            path,
+                            frame_index,
+                            seek_generation,
+                        } => {
+                            let result = engine
+                                .step_to_frame(engine_session, &path, frame_index)
+                                .map(|step| step.frame)
+                                .map_err(|error| error.to_string());
+                            notify(
+                                &ui_tx,
+                                &ctx,
+                                UiMessage::VideoFrameReady {
+                                    ui_session,
+                                    engine_session,
+                                    frame_index,
+                                    seek_generation,
+                                    result,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        });
+}
+
+/// Wraps a decoded video frame in the viewer's decoded-image metadata.
+/// The frame itself is produced by the video worker.
+fn video_decoded_image(frame: &DecodedVideoFrame) -> DecodedImage {
+    DecodedImage {
+        buffer: PixelBuffer {
+            width: frame.width,
+            height: frame.height,
+            rgba8: frame.rgba8.clone(),
+        },
+        color: ColorMetadata::default(),
+        source_format: "video".to_owned(),
+        has_icc_profile: false,
+        file_size_bytes: 0,
+    }
+}
+
+/// Converts a pointer position to normalized image coordinates. Invalid
+/// rectangles and NaN coordinates are mapped deterministically to zero.
+fn normalized_canvas_point(rect: Rect, pos: Pos2) -> [f32; 2] {
+    let width = rect.width();
+    let height = rect.height();
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let clamp = |value: f32| {
+        if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        }
+    };
+    [
+        clamp((pos.x - rect.min.x) / width),
+        clamp((pos.y - rect.min.y) / height),
+    ]
+}
+
+/// The native viewer application.
+struct StudioViewer {
+    state: ViewerState,
+    canvas: Canvas,
+    config_path: PathBuf,
+    loader: Arc<AsyncImageLoader>,
+    ui_tx: Sender<UiMessage>,
+    ui_rx: Receiver<UiMessage>,
+    dir_tx: Sender<Option<PathBuf>>,
+    shared: Arc<Mutex<WatcherShared>>,
+    launcher: ExternalAppLauncher,
+    clipboard: Arc<dyn ClipboardBridge>,
+    association: Arc<dyn OsAssociationBridge>,
+    initial_path: Option<PathBuf>,
+    image_texture: Option<TextureHandle>,
+    psd_color_image: Option<Arc<egui::ColorImage>>,
+    placeholder: Option<TextureHandle>,
+    texture_filter: Option<ScaleFilterMode>,
+    pointer_over_chrome: bool,
+    file_dialog_open: bool,
+    settings_draft: SettingsDraft,
+    psd: PsdSessionState,
+    annotate: AnnotationSessionState,
+    annotation_drawing: bool,
+    inline_text_anchor: Option<([f32; 2], u64)>,
+    inline_text_editing_index: Option<usize>,
+    inline_text_focus_pending: bool,
+    inline_text_rect: Option<Rect>,
+    selected_text_index: Option<usize>,
+    dragging_text: Option<(usize, [f32; 2], Pos2, bool)>,
+    last_text_click: Option<(usize, Instant)>,
+    video: VideoSessionState,
+    video_worker_tx: Option<Sender<VideoWorkerCommand>>,
+    psd_worker: Option<Arc<PsdCompositorQueue>>,
+    psd_worker_handle: Option<std::thread::JoinHandle<()>>,
+    video_backend_error: Option<String>,
+    video_engine_session: Option<SessionId>,
+    ffmpeg_installing: bool,
+    ffmpeg_prompt_open: bool,
+    pending_video_path: Option<PathBuf>,
+    texture_dirty: bool,
+    stream: Option<Arc<StreamingVideoSession>>,
+    current_stream_frame: Option<Arc<DecodedVideoFrame>>,
+    /// Fullscreen-only: chrome was revealed by an edge hover trigger or an
+    /// explicit panel toggle. Reset on entering fullscreen so panels hide
+    /// by default; non-fullscreen rendering ignores this flag.
+    fullscreen_chrome_visible: bool,
+    /// Last minimum inner window width sent to the OS viewport so floating
+    /// top islands never overlap when resizing narrower.
+    last_min_inner_width: f32,
+    /// Measured outer width of the right-side floating top islands from the
+    /// previous frame, used to bound inspector drag width cleanly.
+    last_top_right_width: f32,
+    /// Batch I (P1-9): theme inputs of the style installed in the context.
+    style_key: Option<theme::StyleKey>,
+    /// Batch I (P1): seek-bar hover thumbnails. One parked worker, one
+    /// bounded LRU (< 2 MB) and one GPU texture, all bound to
+    /// `thumb_session` and dropped the moment the video changes.
+    thumb_session: Option<SessionId>,
+    thumb_worker: Option<ThumbnailWorker>,
+    thumb_cache: ThumbnailCache,
+    thumb_texture: Option<TextureHandle>,
+    thumb_texture_frame: Option<u64>,
+    thumb_debounce: HoverDebounce,
+    update_checking: bool,
+    update_applying: bool,
+    update_startup_checked: bool,
+    update_status_text: Option<String>,
+    available_update: Option<crate::updater::ReleaseInfo>,
+    update_modal_open: bool,
+    update_error_text: Option<String>,
+    sequence_export_modal_open: bool,
+    sequence_start_frame: u64,
+    sequence_end_frame: u64,
+    sequence_include_annotations: bool,
+    export_progress: Option<String>,
+}
+
+impl StudioViewer {
+    fn new(startup: Startup) -> Self {
+        let mut state = ViewerState::new(startup.config);
+        state.status_message = Some(
+            crate::i18n::strings(state.config.language)
+                .welcome_hint
+                .to_owned(),
+        );
+        let settings_draft = SettingsDraft::from_config(&state.config);
+        Self {
+            state,
+            canvas: Canvas::default(),
+            config_path: startup.config_path,
+            loader: startup.loader,
+            ui_tx: startup.ui_tx,
+            ui_rx: startup.ui_rx,
+            dir_tx: startup.dir_tx,
+            shared: startup.shared,
+            launcher: startup.launcher,
+            clipboard: startup.clipboard,
+            association: startup.association,
+            initial_path: startup.initial_path,
+            image_texture: None,
+            psd_color_image: None,
+            placeholder: None,
+            texture_filter: None,
+            pointer_over_chrome: false,
+            file_dialog_open: false,
+            settings_draft,
+            psd: PsdSessionState::new(),
+            annotate: AnnotationSessionState::new(),
+            annotation_drawing: false,
+            inline_text_anchor: None,
+            inline_text_editing_index: None,
+            inline_text_focus_pending: false,
+            inline_text_rect: None,
+            selected_text_index: None,
+            dragging_text: None,
+            last_text_click: None,
+            video: VideoSessionState::new(),
+            video_worker_tx: startup.video_worker_tx,
+            psd_worker: startup.psd_worker,
+            psd_worker_handle: startup.psd_worker_handle,
+            video_backend_error: startup.video_backend_error,
+            video_engine_session: None,
+            ffmpeg_installing: false,
+            ffmpeg_prompt_open: false,
+            pending_video_path: None,
+            texture_dirty: false,
+            stream: None,
+            current_stream_frame: None,
+            fullscreen_chrome_visible: false,
+            last_min_inner_width: 0.0,
+            last_top_right_width: 0.0,
+            style_key: None,
+            thumb_session: None,
+            thumb_worker: None,
+            thumb_cache: ThumbnailCache::new(),
+            thumb_texture: None,
+            thumb_texture_frame: None,
+            thumb_debounce: HoverDebounce::new(),
+            update_checking: false,
+            update_applying: false,
+            update_startup_checked: false,
+            update_status_text: None,
+            available_update: None,
+            update_modal_open: false,
+            update_error_text: None,
+            sequence_export_modal_open: false,
+            sequence_start_frame: 0,
+            sequence_end_frame: 0,
+            sequence_include_annotations: true,
+            export_progress: None,
+        }
+    }
+
+    fn set_status(&mut self, message: impl Into<String>) {
+        self.state
+            .set_status_message(message.into(), Instant::now());
+    }
+
+    /// Frame index used for annotation overlay, input, and export: the
+    /// current video frame when a video is active, otherwise frame 0.
+    fn current_frame_index(&self) -> u64 {
+        if self.video.active {
+            self.video.current_frame
+        } else {
+            0
+        }
+    }
+
+    /// Advances playback by one UI tick. The tick records the desired
+    /// frame and queues at most one decode per step: while a decode is
+    /// in flight, the newer desired frame is requested when that decode
+    /// completes instead of building a backlog. Repaint wake scheduling
+    /// lives in [`Self::schedule_video_repaint`], called at the end of
+    /// `update`, so a play toggle handled later in the same frame is
+    /// respected.
+    fn tick_video_playback(&mut self, now: Instant) {
+        if let Some(target) = self.video.advance_playback(now) {
+            let target_is_not_behind_display = self
+                .video
+                .displayed_frame
+                .is_none_or(|displayed| target >= displayed)
+                || self.video.explicit_seek_frame == Some(target);
+            if target_is_not_behind_display {
+                self.video.requested_frame = Some(target);
+                if self.video.in_flight_frame.is_none()
+                    && self.video.displayed_frame != Some(target)
+                {
+                    self.request_video_frame(target);
+                }
+            }
+        }
+    }
+
+    /// Sends a `Step` for `target` to the video worker, tracking it as
+    /// the desired frame and as the in-flight decode so stale results
+    /// can be discarded.
+    fn request_video_frame(&mut self, target: u64) {
+        if !self.video.active || self.video.loading {
+            return;
+        }
+        // A forward playback response may already have displayed a newer
+        // frame. Do not start another decode for an older desired frame;
+        // explicit manual seeks are the exception because they intentionally
+        // move backwards.
+        if self
+            .video
+            .displayed_frame
+            .is_some_and(|displayed| target < displayed)
+            && self.video.explicit_seek_frame != Some(target)
+        {
+            return;
+        }
+        // Route A: the persistent streaming session serves frames from its
+        // bounded window. This path never blocks the UI thread.
+        if self.stream.is_some() {
+            self.request_stream_frame(target);
+            return;
+        }
+        let Some(engine_session) = self.video_engine_session else {
+            return;
+        };
+        let Some(path) = self.state.current_path.clone() else {
+            return;
+        };
+        let Some(tx) = self.video_worker_tx.clone() else {
+            self.video.requested_frame = None;
+            self.video.in_flight_frame = None;
+            self.video.in_flight_generation = None;
+            self.video.pause();
+            self.set_status("Video worker is unavailable; video playback is paused.".to_owned());
+            return;
+        };
+        self.video.requested_frame = Some(target);
+        // Keep at most one decode outstanding. A newer desired frame is
+        // recorded here and queued when the current response arrives;
+        // the worker also coalesces any commands already in its queue.
+        if self.video.in_flight_frame.is_some() {
+            return;
+        }
+        self.video.in_flight_frame = Some(target);
+        self.video.in_flight_generation = Some(self.video.seek_generation);
+        if tx
+            .send(VideoWorkerCommand::Step {
+                ui_session: self.state.current_session,
+                engine_session,
+                path,
+                frame_index: target,
+                seek_generation: self.video.seek_generation,
+            })
+            .is_err()
+        {
+            self.video_worker_tx = None;
+            self.video.requested_frame = None;
+            self.video.in_flight_frame = None;
+            self.video.in_flight_generation = None;
+            self.video.pause();
+            self.set_status("Video worker disconnected; video playback is unavailable.".to_owned());
+        }
+    }
+
+    /// Polls the streaming session for exactly `target`. A
+    /// nearest-earlier frame returned for a near-forward miss is *not*
+    /// displayed as the requested frame: the reader keeps decoding
+    /// forward (prefetch is preserved) and the next `frame_ready`
+    /// notification retries, but the playback clock is held so it cannot
+    /// run ahead of the undecided target. Only an exact hit is handed to
+    /// [`Self::display_stream_frame`], which resumes a held clock.
+    fn request_stream_frame(&mut self, target: u64) {
+        self.video.requested_frame = Some(target);
+        let Some(session) = self.stream.clone() else {
+            return;
+        };
+        if let Some(error) = session.latest_error() {
+            self.video.pause();
+            self.set_status(format!("Video decode failed: {error}"));
+            return;
+        }
+        let requested = session.request_frame(target);
+        if self.video.scrubber_dragging {
+            // Prefer an exact requested frame when it has arrived. The
+            // retained preview is only a fallback for an in-flight seek;
+            // otherwise a newer decoder generation could mask the final
+            // target until ScrubEnded.
+            if let Some(frame) = requested.filter(|frame| frame.frame_index == target) {
+                self.display_stream_frame(&frame);
+            } else if let Some(frame) = session.latest_stream_frame() {
+                self.display_stream_frame(&frame);
+            }
+            return;
+        }
+        match requested {
+            Some(frame) if frame.frame_index == target => {
+                self.display_stream_frame(&frame);
+            }
+            Some(_) | None => {
+                self.video.begin_hold(target);
+            }
+        }
+    }
+
+    fn step_video_delta(&mut self, delta: i64) {
+        // Batch F (P0-1): a frame step is an explicit pause. Cancel any
+        // seek-hold auto-resume, otherwise `display_stream_frame` would
+        // restart playback when the stepped frame arrives (hotkey path).
+        if let Some(target) = self.video.step_delta(delta) {
+            self.request_video_frame(target);
+        }
+    }
+
+    /// Toggles play/pause. `play()` resets `last_tick`, and the current
+    /// frame is requested when playback resumes so the wake schedule
+    /// starts from the displayed frame.
+    fn toggle_video_play_pause(&mut self) {
+        if self.video.active && !self.video.loading {
+            self.video.toggle_play_pause(Instant::now());
+            if self.video.is_playing_intent() {
+                self.request_video_frame(self.video.current_frame);
+            }
+        }
+    }
+
+    /// Whole-second seek (MPC-BE Left/Right) that preserves the playback
+    /// state: a playing session resumes from the new position, a paused
+    /// session stays paused.
+    fn seek_video_seconds(&mut self, seconds: i64) {
+        if let Some(target) = self
+            .video
+            .seek_delta_preserve_playback(self.video.seek_seconds_frames(seconds), Instant::now())
+        {
+            self.request_video_frame(target);
+        }
+    }
+
+    /// Displays a streamed frame: advances the session state, marks the
+    /// texture dirty on index change only, and resumes the clock that
+    /// was held for a pending seek once its target frame arrives.
+    /// Frames stamped with a stale generation — either not the current
+    /// UI session or not the active stream's session — are discarded
+    /// before any state changes (AGENTS.md invariant 7).
+    fn display_stream_frame(&mut self, frame: &Arc<DecodedVideoFrame>) {
+        if frame.session_id != self.state.current_session {
+            return;
+        }
+        if let Some(session) = self.stream.as_ref() {
+            if frame.session_id != session.session_id() {
+                return;
+            }
+        }
+        if self.video.scrubber_dragging {
+            if self
+                .current_stream_frame
+                .as_ref()
+                .is_none_or(|shown| shown.frame_index != frame.frame_index)
+            {
+                self.current_stream_frame = Some(Arc::clone(frame));
+                self.texture_dirty = true;
+            }
+            return;
+        }
+        if !self.video.accept_video_frame(frame.frame_index) {
+            return;
+        }
+        if self
+            .current_stream_frame
+            .as_ref()
+            .is_none_or(|shown| !Arc::ptr_eq(shown, frame))
+        {
+            self.current_stream_frame = Some(Arc::clone(frame));
+            self.texture_dirty = true;
+        }
+        self.video
+            .release_hold_if_reached(frame.frame_index, Instant::now());
+    }
+
+    /// Atomically exits scrub-preview mode and commits an exact playback seek
+    /// to `target` without leaving a race window between `clear_stream_preview`
+    /// and `request_frame`.
+    fn finish_scrub_stream_frame(&mut self, target: u64) {
+        self.video.requested_frame = Some(target);
+        let Some(session) = self.stream.clone() else {
+            self.request_video_frame(target);
+            return;
+        };
+        if let Some(error) = session.latest_error() {
+            self.video.pause();
+            self.set_status(format!("Video decode failed: {error}"));
+            return;
+        }
+        match session.finish_scrub_seek(target) {
+            Some(frame) if frame.frame_index == target => {
+                self.display_stream_frame(&frame);
+            }
+            Some(_) | None => {
+                self.video.begin_hold(target);
+            }
+        }
+    }
+
+    fn handle_video_action(&mut self, action: VideoPanelAction) {
+        // Any user action cancels a pending auto-resume of the clock that
+        // was paused while a stream seek was in flight, unless explicitly
+        // carried across a scrub or consecutive click-seek below.
+        //
+        // Batch F (P0-1): only transport actions (play/pause, step, seek,
+        // scrub) consume the hold. Non-transport actions (volume, mute,
+        // speed, loop, zoom, timecode, annotation) keep it, so changing the
+        // volume during a pending seek no longer leaves playback paused.
+        match action {
+            VideoPanelAction::TogglePlayPause => {
+                self.toggle_video_play_pause();
+            }
+            VideoPanelAction::StepBack => self.step_video_delta(-1),
+            VideoPanelAction::StepForward => self.step_video_delta(1),
+            VideoPanelAction::SeekFrame(frame) => {
+                if let Some(target) = self.video.seek_to_frame(frame) {
+                    self.request_video_frame(target);
+                }
+            }
+            VideoPanelAction::ScrubStarted => {
+                self.video.begin_scrub();
+                self.state.video_scrubbing = true;
+                if let Some(session) = self.stream.as_ref() {
+                    session.begin_stream_preview();
+                }
+            }
+            VideoPanelAction::ScrubEnded(frame) => {
+                self.state.video_scrubbing = false;
+                let was_scrubbing = self.video.scrubber_dragging;
+                let target = if was_scrubbing {
+                    self.video.end_scrub(frame, Instant::now())
+                } else {
+                    self.video.seek_to_frame(frame)
+                };
+                if let Some(target) = target {
+                    if self.stream.is_some() {
+                        self.finish_scrub_stream_frame(target);
+                    } else {
+                        self.request_video_frame(target);
+                    }
+                } else if let Some(session) = self.stream.as_ref() {
+                    session.clear_stream_preview();
+                }
+            }
+            VideoPanelAction::SetSpeed(speed) => self.video.set_speed(speed),
+            VideoPanelAction::CycleTimecodeMode => {
+                self.video.cycle_timecode_mode();
+            }
+            VideoPanelAction::ToggleLoop => self.video.loop_enabled = !self.video.loop_enabled,
+            VideoPanelAction::ToggleMute => {
+                self.video.toggle_mute();
+            }
+            VideoPanelAction::SetVolume(volume) => self.video.set_volume(volume),
+            VideoPanelAction::SetScaleFilter(mode) => self.state.config.scale_filter = mode,
+            VideoPanelAction::ZoomOut => self.state.set_zoom(self.state.zoom / 1.25),
+            VideoPanelAction::ZoomIn => self.state.set_zoom(self.state.zoom * 1.25),
+            VideoPanelAction::ZoomFitOrActual => {
+                if self.state.fit_to_window {
+                    self.state.set_actual_size();
+                } else {
+                    self.state.reset_view();
+                }
+            }
+            VideoPanelAction::ToggleAnnotationBar => {
+                self.state.show_annotation_bar = !self.state.show_annotation_bar;
+                if self.state.show_annotation_bar {
+                    if self.annotate.active_tool == ActiveAnnotationTool::None {
+                        self.annotate.active_tool = ActiveAnnotationTool::Pen;
+                    }
+                } else {
+                    self.annotate.active_tool = ActiveAnnotationTool::None;
+                    self.annotation_drawing = false;
+                    self.inline_text_anchor = None;
+                    self.inline_text_focus_pending = false;
+                    self.inline_text_rect = None;
+                    self.annotate.pending_stroke.clear();
+                }
+            }
+            VideoPanelAction::FinishAnnotation => {
+                self.annotate.active_tool = ActiveAnnotationTool::None;
+                self.annotation_drawing = false;
+                self.inline_text_anchor = None;
+                self.inline_text_focus_pending = false;
+                self.inline_text_rect = None;
+                self.annotate.pending_stroke.clear();
+                self.state.show_annotation_bar = false;
+            }
+        }
+        self.state.note_activity(Instant::now());
+    }
+
+    /// Non-blocking drain of every pending background message.
+    fn drain_ui_messages(&mut self, ctx: &Context) {
+        while let Ok(message) = self.ui_rx.try_recv() {
+            match message {
+                UiMessage::LoadFinished(result) => {
+                    // apply_load_result enforces the SessionId generation
+                    // guard and discards stale results.
+                    if self.state.apply_load_result(result) {
+                        self.psd_color_image = None;
+                        self.texture_dirty = true;
+                    }
+                }
+                UiMessage::PsdStage1Loaded {
+                    session_id,
+                    path,
+                    result,
+                } => {
+                    if session_id != self.state.current_session
+                        || self.state.current_path.as_deref() != Some(path.as_path())
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(image) => {
+                            // Keep the untouched composite so "reset to
+                            // original" can restore it without re-reading.
+                            self.psd.original_composite = Some(image.clone());
+                            self.psd_color_image = None;
+                            self.state.current_image = Some(image);
+                            self.texture_filter = None;
+                            self.texture_dirty = true;
+                        }
+                        Err(cause) => {
+                            self.set_status(format!("PSD preview failed: {cause}"));
+                        }
+                    }
+                }
+                UiMessage::PsdStage2Loaded {
+                    session_id,
+                    path,
+                    result,
+                } => {
+                    // Reject stale generations and duplicates: only the
+                    // still-loading current PSD may apply its document.
+                    if session_id != self.state.current_session
+                        || self.state.current_path.as_deref() != Some(path.as_path())
+                        || !self.psd.stage2_loading
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(prepared) => {
+                            // Keep only metadata in PsdSessionState. Cloning
+                            // the full document here would deep-clone every
+                            // layer pixel buffer on the UI thread.
+                            let metadata = psd_metadata_only(prepared.document());
+                            self.psd.apply_stage2_document(metadata);
+                            // Move the full prepared document into the worker
+                            // exactly once; later edits send only override sets.
+                            if let Some(queue) = self.psd_worker.clone() {
+                                queue.set_document(session_id, Arc::new(prepared));
+                            }
+                            // Stage-2 metadata must not replace the Stage-1
+                            // merged preview until the user edits a layer.
+                        }
+                        Err(cause) => {
+                            self.psd.stage2_loading = false;
+                            self.set_status(format!("PSD layers failed: {cause}"));
+                        }
+                    }
+                }
+                UiMessage::PsdRecomposited {
+                    session_id,
+                    revision,
+                    result,
+                } => {
+                    // Accept only strictly newer revisions for the active
+                    // session: a stale worker result must never overwrite a
+                    // newer composite (Invariant 7 / revision monotonicity).
+                    if session_id != self.state.current_session
+                        || revision <= self.psd.displayed_revision
+                    {
+                        continue;
+                    }
+                    self.psd.displayed_revision = revision;
+                    match result {
+                        Ok((buffer, color_image)) => {
+                            if let Some(image) = self.state.current_image.as_mut() {
+                                image.buffer = buffer;
+                            } else {
+                                let file_size_bytes = self
+                                    .psd
+                                    .original_composite
+                                    .as_ref()
+                                    .map(|image| image.file_size_bytes)
+                                    .unwrap_or(0);
+                                self.state.current_image =
+                                    Some(psd_decoded_image_with_file_size(buffer, file_size_bytes));
+                            }
+                            self.psd_color_image = Some(color_image);
+                            // Keep the existing texture handle: paint_canvas
+                            // updates it in place with handle.set when the
+                            // dimensions match, instead of reallocating.
+                            self.texture_dirty = true;
+                            self.state.status_message = None;
+                        }
+                        Err(cause) => {
+                            self.set_status(format!("Layer recomposite failed: {cause}"));
+                        }
+                    }
+                }
+                UiMessage::VideoStreamOpened {
+                    ui_session,
+                    path,
+                    result,
+                } => {
+                    if ui_session != self.state.current_session
+                        || self.state.current_path.as_deref() != Some(path.as_path())
+                    {
+                        continue;
+                    }
+                    self.texture_dirty = true;
+                    match result {
+                        Ok(session) => {
+                            if session.session_id() != ui_session {
+                                // Stamped for a different generation than the
+                                // one that requested it: drop it rather
+                                // than displaying stale-generation frames.
+                                self.stream = None;
+                                self.current_stream_frame = None;
+                                self.video.clear();
+                                self.set_status(
+                                    "Video load failed: stream session mismatch.".to_owned(),
+                                );
+                                continue;
+                            }
+                            let info = session.info().clone();
+                            self.video.apply_opened(info, Vec::new());
+                            self.stream = Some(session);
+                            self.current_stream_frame = None;
+                            // Auto-play newly opened videos (initial open, drop,
+                            // and folder next/prev navigation).
+                            self.video.play(Instant::now());
+                            self.request_video_frame(self.video.current_frame);
+                        }
+                        Err(cause) => {
+                            self.stream = None;
+                            self.current_stream_frame = None;
+                            self.video.clear();
+                            self.set_status(format!("Video load failed: {cause}"));
+                        }
+                    }
+                }
+                UiMessage::ScrubThumbnailReady(image) => {
+                    // SessionId generation guard (AGENTS.md invariant 7):
+                    // a thumbnail of a previous video is discarded.
+                    let live = self.stream.as_ref().map(|stream| stream.session_id());
+                    if live != Some(image.session_id) || self.thumb_session != live {
+                        continue;
+                    }
+                    let image = Arc::new(image);
+                    self.thumb_cache.insert(Arc::clone(&image));
+                    if self.thumb_debounce.bucket() == Some(image.frame_index) {
+                        self.set_thumb_texture(ctx, &image);
+                    }
+                }
+                UiMessage::VideoStreamFrameReady { ui_session } => {
+                    if ui_session != self.state.current_session {
+                        continue;
+                    }
+                    // Also require the active stream to be stamped for
+                    // this UI session; a stale stream must not serve
+                    // frames for a newer generation.
+                    if self
+                        .stream
+                        .as_ref()
+                        .is_some_and(|session| session.session_id() != ui_session)
+                    {
+                        continue;
+                    }
+                    let target = self.video.current_frame;
+                    if self.stream.is_some() {
+                        // Exact-frame gate + clock hold live in
+                        // `request_stream_frame`; we are already inside
+                        // `update()` before `paint_canvas`, so no redundant
+                        // `request_repaint()` is needed here.
+                        self.request_stream_frame(target);
+                    }
+                }
+                UiMessage::VideoFrameReady {
+                    ui_session,
+                    engine_session,
+                    frame_index,
+                    seek_generation,
+                    result,
+                } => {
+                    if ui_session != self.state.current_session
+                        || Some(engine_session) != self.video_engine_session
+                    {
+                        continue;
+                    }
+                    self.texture_dirty = true;
+                    let was_in_flight = self.video.in_flight_frame == Some(frame_index)
+                        && self.video.in_flight_generation == Some(seek_generation);
+                    if was_in_flight {
+                        self.video.in_flight_frame = None;
+                        self.video.in_flight_generation = None;
+                    }
+                    if seek_generation != self.video.seek_generation {
+                        // This response belongs to an older explicit seek. It
+                        // must not replace the new target, but releasing its
+                        // in-flight slot lets the latest desired frame resume.
+                        if self.video.in_flight_frame.is_none() {
+                            if let Some(desired) = self.video.requested_frame {
+                                if self.video.displayed_frame != Some(desired) {
+                                    self.request_video_frame(desired);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    match result {
+                        Ok(frame) => {
+                            if frame.frame_index != frame_index {
+                                if was_in_flight && self.video.requested_frame != Some(frame_index)
+                                {
+                                    if let Some(desired) = self.video.requested_frame {
+                                        self.request_video_frame(desired);
+                                    }
+                                } else {
+                                    self.video.requested_frame = None;
+                                    self.video.in_flight_frame = None;
+                                    self.video.in_flight_generation = None;
+                                    self.video.pause();
+                                    self.set_status(
+                                        "Video worker returned an unexpected frame.".to_owned(),
+                                    );
+                                }
+                                continue;
+                            }
+                            if !self
+                                .video
+                                .accept_video_frame_with_generation(frame_index, seek_generation)
+                            {
+                                // A late frame may be stale, but it must
+                                // not leave the latest desired frame unrequested.
+                                if self.video.in_flight_frame.is_none() {
+                                    if let Some(desired) = self.video.requested_frame {
+                                        if desired != frame_index
+                                            && self.video.displayed_frame != Some(desired)
+                                        {
+                                            self.request_video_frame(desired);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            self.psd_color_image = None;
+                            self.state.current_image = Some(video_decoded_image(&frame));
+                            if self.video.in_flight_frame.is_none() {
+                                if let Some(desired) = self.video.requested_frame {
+                                    if desired != frame_index
+                                        && self.video.displayed_frame != Some(desired)
+                                    {
+                                        self.request_video_frame(desired);
+                                    }
+                                }
+                            }
+                        }
+                        Err(cause) => {
+                            if was_in_flight || self.video.requested_frame == Some(frame_index) {
+                                if self.video.requested_frame == Some(frame_index) {
+                                    self.video.requested_frame = None;
+                                    self.video.pause();
+                                    self.set_status(format!("Video decode failed: {cause}"));
+                                } else if let Some(desired) = self.video.requested_frame {
+                                    self.request_video_frame(desired);
+                                }
+                            }
+                        }
+                    }
+                }
+                UiMessage::ExportProgress(text) => {
+                    self.export_progress = Some(text);
+                }
+                UiMessage::ExportFinished(result) => {
+                    self.export_progress = None;
+                    let s = crate::i18n::strings(self.state.config.language);
+                    match result {
+                        Ok(path) => {
+                            self.set_status(format!("{}: {}", s.export_completed, path.display()));
+                        }
+                        Err(cause) => {
+                            self.set_status(format!("Export failed: {cause}"));
+                        }
+                    }
+                }
+                UiMessage::FfmpegInstallFinished(result) => {
+                    self.ffmpeg_installing = false;
+                    match result {
+                        Ok(dir) => match FfmpegProcessBackend::detect(Some(&dir)) {
+                            Ok(backend) => {
+                                // Mirror the startup wiring exactly: engine +
+                                // dedicated worker on a fresh channel.
+                                let backend = Arc::new(backend);
+                                let engine = Arc::new(StudioVideoEngine::new(
+                                    Arc::clone(&backend) as Arc<dyn VideoDecodeBackend>,
+                                    self.state.config.hardware_profile,
+                                    None,
+                                ));
+                                let (tx, rx) = mpsc::channel::<VideoWorkerCommand>();
+                                spawn_video_worker(
+                                    engine,
+                                    backend,
+                                    self.state.config.hardware_profile,
+                                    self.ui_tx.clone(),
+                                    ctx.clone(),
+                                    rx,
+                                );
+                                self.video_worker_tx = Some(tx);
+                                self.video_backend_error = None;
+                                self.ffmpeg_prompt_open = false;
+                                self.set_status("FFmpeg installed and ready.");
+                                if let Some(pending) = self.pending_video_path.take() {
+                                    self.open_image(ctx, pending);
+                                }
+                            }
+                            Err(error) => {
+                                // Installed files exist but are not usable;
+                                // record the concrete cause and keep the
+                                // prompt available for a retry.
+                                self.video_backend_error = Some(error.to_string());
+                                self.set_status(format!(
+                                    "FFmpeg installed but detection failed: {error}"
+                                ));
+                            }
+                        },
+                        Err(cause) => {
+                            self.video_backend_error = Some(cause.clone());
+                            self.set_status(format!("FFmpeg download failed: {cause}"));
+                        }
+                    }
+                }
+                UiMessage::UpdateCheckFinished { manual, result } => {
+                    self.update_checking = false;
+                    let s = crate::i18n::strings(self.state.config.language);
+                    match result {
+                        Ok(crate::updater::UpdateCheckOutcome::NotConfigured) => {
+                            if manual {
+                                self.update_status_text = Some(s.update_not_configured.to_owned());
+                            }
+                        }
+                        Ok(crate::updater::UpdateCheckOutcome::UpToDate { .. }) => {
+                            if manual {
+                                self.update_status_text = Some(s.update_up_to_date.to_owned());
+                            }
+                        }
+                        Ok(crate::updater::UpdateCheckOutcome::Available(release)) => {
+                            let skipped = !manual
+                                && self.state.config.skipped_update_version.as_deref()
+                                    == Some(release.tag_name.as_str());
+                            if !skipped {
+                                self.available_update = Some(*release);
+                                self.update_error_text = None;
+                                self.update_status_text = None;
+                                self.update_modal_open = true;
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.update_status_text = Some(err);
+                            }
+                        }
+                    }
+                }
+                UiMessage::UpdateApplyFinished(result) => {
+                    self.update_applying = false;
+                    match result {
+                        Ok(crate::updater::UpdateApplyOutcome::RestartPending) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Ok(crate::updater::UpdateApplyOutcome::OpenedReleasePage) => {
+                            self.update_modal_open = false;
+                        }
+                        Err(err) => {
+                            self.update_error_text = Some(err);
+                        }
+                    }
+                }
+                UiMessage::FolderScanned { path, index } => {
+                    if self.state.current_path.as_deref() == Some(path.as_path()) {
+                        self.state.folder = index;
+                        self.prefetch_neighbors();
+                    }
+                }
+                UiMessage::FolderScanFailed { path, cause } => {
+                    if self.state.current_path.as_deref() == Some(path.as_path()) {
+                        self.set_status(format!(
+                            "Folder scan failed ({}): {cause}",
+                            path.display()
+                        ));
+                    }
+                }
+                UiMessage::FileChanged(path) => {
+                    self.loader.invalidate(&path);
+                    self.open_image(ctx, path);
+                }
+                UiMessage::WatcherFailed(cause) => {
+                    self.set_status(format!("File watching stopped: {cause}"));
+                }
+                UiMessage::FilePicked(path) => {
+                    self.file_dialog_open = false;
+                    if let Some(path) = path {
+                        self.open_image(ctx, path);
+                    }
+                }
+                UiMessage::ExternalAppExePicked(path) => {
+                    if let Some(path) = path {
+                        if self.settings_draft.new_app_name.trim().is_empty() {
+                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                self.settings_draft.new_app_name = stem.to_owned();
+                            }
+                        }
+                        self.settings_draft.new_app_exe = path.to_string_lossy().into_owned();
+                    }
+                }
+                UiMessage::ScreenshotDirPicked(path) => {
+                    if let Some(path) = path {
+                        self.settings_draft.screenshot_dir = path.to_string_lossy().into_owned();
+                    }
+                }
+                UiMessage::ConfigSaved(result) => match result {
+                    Ok(config) => {
+                        self.state.config = config;
+                        self.set_status("Configuration saved.".to_owned());
+                    }
+                    Err(cause) => {
+                        self.set_status(format!("Configuration not saved: {cause}"));
+                    }
+                },
+                UiMessage::AssocAction(result) => match result {
+                    Ok(()) => self.set_status("Association action completed.".to_owned()),
+                    Err(cause) => {
+                        self.set_status(format!("Association action failed: {cause}"));
+                    }
+                },
+                UiMessage::ClipboardAction(result, kind) => {
+                    let s = crate::i18n::strings(self.state.config.language);
+                    match result {
+                        Ok(()) => {
+                            let message = match kind {
+                                ClipboardActionKind::Image => s.clipboard_image_copied,
+                                ClipboardActionKind::File => s.clipboard_file_copied,
+                            };
+                            self.set_status(message);
+                        }
+                        Err(cause) => self.set_status(format!("{}: {cause}", s.clipboard_failed)),
+                    }
+                }
+                UiMessage::ExternalLaunch(result) => match result {
+                    Ok(()) => self.set_status("External app launched.".to_owned()),
+                    Err(cause) => {
+                        self.set_status(format!("External app launch failed: {cause}"));
+                    }
+                },
+            }
+        }
+    }
+
+    /// Maps key presses through the [`CommandRegistry`] binding table.
+    fn handle_hotkeys(&mut self, ctx: &Context) {
+        let events = ctx.input(|input| input.events.clone());
+        let wants_keyboard_input = ctx.wants_keyboard_input() || self.inline_text_anchor.is_some();
+        for event in events {
+            let (key, modifiers) = match event {
+                egui::Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } => (key, modifiers),
+                _ => continue,
+            };
+            if wants_keyboard_input {
+                continue;
+            }
+            if let Some(sel_idx) = self.selected_text_index {
+                if matches!(key, egui::Key::Delete | egui::Key::Backspace) {
+                    let _ = self.annotate.remove_item(sel_idx);
+                    self.selected_text_index = None;
+                    self.dragging_text = None;
+                    self.state.note_activity(Instant::now());
+                    continue;
+                }
+                if key == egui::Key::Escape {
+                    self.selected_text_index = None;
+                    self.dragging_text = None;
+                    continue;
+                }
+                if key == egui::Key::Enter {
+                    self.begin_editing_selected_text(sel_idx);
+                    ctx.request_repaint();
+                    continue;
+                }
+            }
+            let psd_active = self.psd.document.is_some()
+                || self.psd.stage2_loading
+                || self.state.current_path.as_deref().is_some_and(is_psd_path);
+            let custom_handled = match (key, modifiers) {
+                (egui::Key::Z, m) if m.command && m.shift => {
+                    let _ = self.annotate.redo();
+                    true
+                }
+                (egui::Key::Y, m) if m.command && !m.shift => {
+                    let _ = self.annotate.redo();
+                    true
+                }
+                (egui::Key::Z, m) if m.command => {
+                    let _ = self.annotate.undo();
+                    true
+                }
+                (egui::Key::P, m) if !m.command && !m.alt && !m.shift => {
+                    self.annotate.active_tool =
+                        if self.annotate.active_tool == ActiveAnnotationTool::Pen {
+                            ActiveAnnotationTool::None
+                        } else {
+                            ActiveAnnotationTool::Pen
+                        };
+                    self.annotation_drawing = false;
+                    self.inline_text_anchor = None;
+                    self.inline_text_focus_pending = false;
+                    self.inline_text_rect = None;
+                    self.annotate.pending_stroke.clear();
+                    self.state.show_annotation_bar = true;
+                    true
+                }
+                (egui::Key::T, m) if !m.command && !m.alt && !m.shift => {
+                    self.annotate.active_tool =
+                        if self.annotate.active_tool == ActiveAnnotationTool::Text {
+                            ActiveAnnotationTool::None
+                        } else {
+                            ActiveAnnotationTool::Text
+                        };
+                    self.annotation_drawing = false;
+                    self.inline_text_anchor = None;
+                    self.inline_text_focus_pending = false;
+                    self.inline_text_rect = None;
+                    self.annotate.pending_stroke.clear();
+                    self.state.show_annotation_bar = true;
+                    true
+                }
+                (egui::Key::L, m) if !m.command && !m.alt && !m.shift && psd_active => {
+                    let open_layers = !self.state.show_layer_panel;
+                    self.state.show_layer_panel = open_layers;
+                    self.state.show_details_drawer = false;
+                    true
+                }
+                // Alt+I: quick PNG screenshot to the configured folder (MPC-BE style).
+                (egui::Key::I, m) if m.alt && !m.command && !m.ctrl => {
+                    self.save_quick_screenshot(ctx);
+                    true
+                }
+                (egui::Key::PageDown, m) if !m.command && !m.alt => {
+                    self.navigate(ctx, 1);
+                    true
+                }
+                (egui::Key::PageUp, m) if !m.command && !m.alt => {
+                    self.navigate(ctx, -1);
+                    true
+                }
+                // Comma/period: paused single-frame stepping (MPC-BE).
+                (egui::Key::Comma, m) if !m.command && !m.alt && !m.shift => {
+                    self.step_video_delta(-1);
+                    true
+                }
+                (egui::Key::Period, m) if !m.command && !m.alt && !m.shift => {
+                    self.step_video_delta(1);
+                    true
+                }
+                _ => false,
+            };
+            if custom_handled {
+                self.state.note_activity(Instant::now());
+                continue;
+            }
+            let binding = key_binding(key, modifiers);
+            let Some(command) = self
+                .state
+                .commands
+                .find_by_binding(&binding)
+                .map(|meta| meta.id.clone())
+            else {
+                continue;
+            };
+            self.state.note_activity(Instant::now());
+            self.dispatch_command(ctx, command);
+        }
+    }
+
+    /// Opens every file dropped onto the window.
+    fn handle_dropped_files(&mut self, ctx: &Context) {
+        let mut dropped: Vec<PathBuf> = Vec::new();
+        ctx.input(|input| {
+            for file in &input.raw.dropped_files {
+                if let Some(path) = &file.path {
+                    dropped.push(path.clone());
+                }
+            }
+        });
+        for path in dropped {
+            self.open_image(ctx, path);
+        }
+    }
+
+    fn dispatch_command(&mut self, ctx: &Context, command: CommandId) {
+        match command.as_str() {
+            "mpc-be.play_pause" => {
+                if self.video.active && !self.video.loading {
+                    self.toggle_video_play_pause();
+                } else {
+                    self.set_status(
+                        "Play/pause is only available while a video is loaded.".to_owned(),
+                    );
+                }
+            }
+            "mpc-be.step_forward" => {
+                if self.video.active {
+                    self.step_video_delta(1);
+                } else {
+                    self.set_status("Step forward is only available for video.".to_owned());
+                }
+            }
+            "mpc-be.step_back" => {
+                if self.video.active {
+                    self.step_video_delta(-1);
+                } else {
+                    self.set_status("Step back is only available for video.".to_owned());
+                }
+            }
+            "mpc-be.seek_forward" => {
+                if self.video.active {
+                    self.seek_video_seconds(1);
+                } else {
+                    self.navigate(ctx, 1);
+                }
+            }
+            "mpc-be.seek_back" => {
+                if self.video.active {
+                    self.seek_video_seconds(-1);
+                } else {
+                    self.navigate(ctx, -1);
+                }
+            }
+            "mpc-be.speed_up" => {
+                if self.video.active {
+                    self.video.step_speed_up();
+                    self.set_status(format!("Speed: {}x", self.video.clock.speed()));
+                } else {
+                    self.set_status("Speed control is only available for video.".to_owned());
+                }
+            }
+            "mpc-be.speed_down" => {
+                if self.video.active {
+                    self.video.step_speed_down();
+                    self.set_status(format!("Speed: {}x", self.video.clock.speed()));
+                } else {
+                    self.set_status("Speed control is only available for video.".to_owned());
+                }
+            }
+            "mpc-be.speed_reset" => {
+                if self.video.active {
+                    self.video.reset_speed();
+                    self.set_status(format!("Speed: {}x", self.video.clock.speed()));
+                } else {
+                    self.set_status("Speed control is only available for video.".to_owned());
+                }
+            }
+            "mpc-be.volume_up" => {
+                if self.video.active {
+                    self.video.adjust_volume(0.1);
+                } else {
+                    self.set_status("Volume control is only available for video.".to_owned());
+                }
+            }
+            "mpc-be.volume_down" => {
+                if self.video.active {
+                    self.video.adjust_volume(-0.1);
+                } else {
+                    self.set_status("Volume control is only available for video.".to_owned());
+                }
+            }
+            "mpc-be.mute" => {
+                if self.video.active {
+                    self.video.toggle_mute();
+                } else {
+                    self.set_status("Mute is only available for video.".to_owned());
+                }
+            }
+            "mpc-be.interpolation_toggle" => {
+                let mode = self.state.cycle_scale_filter();
+                self.set_status(format!(
+                    "Interpolation: {}",
+                    crate::i18n::scale_filter_name(self.state.config.language, mode)
+                ));
+            }
+            "mpc-be.details_panel" => {
+                let open_details = !self.state.show_details_drawer;
+                self.state.show_details_drawer = open_details;
+                self.state.show_layer_panel = false;
+            }
+            "mpc-be.fullscreen" => self.toggle_fullscreen(ctx),
+            "mpc-be.external_app" => self.launch_external_app(ctx),
+            "mpc-be.copy_image" => self.copy_image_to_clipboard(ctx),
+            "mpc-be.copy_files" => self.copy_files_to_clipboard(ctx),
+            _ => self.set_status(format!(
+                "Command '{}' is not available in the image viewer",
+                command.as_str()
+            )),
+        }
+    }
+
+    /// Queues a recomposite on the persistent PSD compositor worker. The
+    /// worker coalesces queued requests to the newest revision, and the
+    /// result is accepted only when `revision > displayed_revision` on the
+    /// matching session, so an older layer edit can never overwrite a
+    /// newer composite.
+    fn schedule_recomposite(&mut self) {
+        let Some(document) = self.psd.document.as_ref() else {
+            return;
+        };
+        let overrides: Vec<LayerOverride> = document
+            .layers
+            .iter()
+            .map(|layer| (layer.visible, layer.opacity))
+            .collect();
+        let session = self.state.current_session;
+        let revision = self.psd.revision;
+        let Some(queue) = self.psd_worker.clone() else {
+            return;
+        };
+        if !queue.recomposite(session, revision, overrides) {
+            // Worker gone: stop queueing; recomposites stay unavailable.
+            self.psd_worker = None;
+        }
+    }
+
+    /// Returns sorted unique frame indices that have at least one annotation.
+    fn annotated_frame_indices(&self) -> Vec<u64> {
+        let max_frame = self.video.total_frames().saturating_sub(1);
+        let mut set = std::collections::BTreeSet::new();
+        for item in &self.annotate.doc.items {
+            let start = item.start;
+            let end = if self.video.active {
+                item.end.min(max_frame)
+            } else {
+                item.end
+            };
+            if start <= end {
+                let capped_end = end.min(start.saturating_add(10_000));
+                for f in start..=capped_end {
+                    set.insert(f);
+                }
+            } else {
+                set.insert(start);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// Opens a save dialog and exports a flat PNG or two-layer PSD on a
+    /// Captures the current screen state (image / PSD composite / video frame
+    /// plus any active annotations) directly as a PNG into the configured
+    /// screenshot folder (`Alt+I`, MPC-BE style) without blocking the UI.
+    fn save_quick_screenshot(&mut self, ctx: &Context) {
+        let active_video_frame = if self.video.active {
+            self.current_stream_frame.as_ref()
+        } else {
+            None
+        };
+        let frame = self.current_frame_index();
+        let buffer = if let Some(video_frame) = active_video_frame {
+            PixelBuffer {
+                width: video_frame.width,
+                height: video_frame.height,
+                rgba8: video_frame.rgba8.clone(),
+            }
+        } else if let Some(image) = self.state.current_image.as_ref() {
+            image.buffer.clone()
+        } else {
+            let s = crate::i18n::strings(self.state.config.language);
+            self.set_status(s.clipboard_no_image);
+            return;
+        };
+        let document = self.annotate.doc.clone();
+        let out_dir = resolve_screenshot_dir(&self.state.config);
+        let file_stem = self
+            .state
+            .current_path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("screenshot")
+            .to_owned();
+        let is_video = self.video.active;
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        let s = crate::i18n::strings(self.state.config.language);
+        notify(
+            &ui_tx,
+            &ctx,
+            UiMessage::ExportProgress(format!("{}...", s.exporting_progress)),
+        );
+        std::thread::spawn(move || {
+            let result = (|| -> std::result::Result<PathBuf, String> {
+                std::fs::create_dir_all(&out_dir)
+                    .map_err(|e| format!("Failed to create screenshot folder: {e}"))?;
+                let stamp = screenshot_timestamp_compact();
+                let base_name = if is_video {
+                    format!("{file_stem}_f{frame:06}_{stamp}")
+                } else {
+                    format!("{file_stem}_{stamp}")
+                };
+                let mut out_path = out_dir.join(format!("{base_name}.png"));
+                let mut suffix = 1u32;
+                while out_path.exists() {
+                    out_path = out_dir.join(format!("{base_name}_{suffix}.png"));
+                    suffix = suffix.saturating_add(1);
+                }
+                FlatPngExporter::new()
+                    .export(&document, frame, &buffer, &out_path)
+                    .map_err(|e| e.to_string())?;
+                Ok(out_path)
+            })();
+            notify(&ui_tx, &ctx, UiMessage::ExportFinished(result));
+        });
+    }
+
+    /// worker thread. Cancelling the dialog is intentionally a no-op.
+    fn export_annotations(&mut self, ctx: &Context, two_layer_psd: bool) {
+        if self.video.active {
+            self.video.pause();
+        }
+        let active_video_frame = if self.video.active {
+            self.current_stream_frame.as_ref()
+        } else {
+            None
+        };
+        let frame = self.current_frame_index();
+        let buffer = if let Some(video_frame) = active_video_frame {
+            PixelBuffer {
+                width: video_frame.width,
+                height: video_frame.height,
+                rgba8: video_frame.rgba8.clone(),
+            }
+        } else if let Some(image) = self.state.current_image.as_ref() {
+            image.buffer.clone()
+        } else {
+            self.set_status("Open an image or video before exporting annotations.".to_owned());
+            return;
+        };
+        let document = self.annotate.doc.clone();
+        let source_path = self.state.current_path.clone();
+        let source_dir = source_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf);
+        let file_stem = source_path
+            .as_deref()
+            .and_then(|path| path.file_stem())
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("annotations")
+            .to_owned();
+        let default_name = if self.video.active {
+            if two_layer_psd {
+                format!("{file_stem}_f{frame:06}_annotated.psd")
+            } else {
+                format!("{file_stem}_f{frame:06}_annotated.png")
+            }
+        } else if two_layer_psd {
+            format!("{file_stem}_annotated.psd")
+        } else {
+            format!("{file_stem}_annotated.png")
+        };
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        let s = crate::i18n::strings(self.state.config.language);
+        self.set_status("Choose an export destination...");
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title(if two_layer_psd {
+                    s.export_psd
+                } else {
+                    s.export_png
+                })
+                .set_file_name(default_name);
+            dialog = if two_layer_psd {
+                dialog.add_filter("Photoshop Document", &["psd"])
+            } else {
+                dialog.add_filter("PNG Image", &["png"])
+            };
+            if let Some(dir) = source_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(out_path) = dialog.save_file() else {
+                return;
+            };
+            notify(
+                &ui_tx,
+                &ctx,
+                UiMessage::ExportProgress(format!("{}...", s.exporting_progress)),
+            );
+            let result = if two_layer_psd {
+                let is_source_psd = source_path.as_deref().is_some_and(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("psd"))
+                });
+                let appended = if is_source_psd {
+                    source_path
+                        .as_deref()
+                        .and_then(|src| std::fs::read(src).ok())
+                        .and_then(|orig_bytes| {
+                            let pen = media_annotate::render_stroke_layer(
+                                &document,
+                                frame,
+                                buffer.width,
+                                buffer.height,
+                            )
+                            .ok()?;
+                            let text = media_annotate::render_text_layer(
+                                &document,
+                                frame,
+                                buffer.width,
+                                buffer.height,
+                            )
+                            .ok()?;
+                            let frame_items = document.items_for_frame(frame);
+                            let has_pen = frame_items
+                                .iter()
+                                .any(|i| matches!(i.kind, AnnotationKind::Stroke { .. }));
+                            let has_text = frame_items
+                                .iter()
+                                .any(|i| matches!(i.kind, AnnotationKind::Text { .. }));
+                            let mut extra: Vec<(&str, &PixelBuffer)> = Vec::new();
+                            let mut merged = buffer.clone();
+                            if has_pen {
+                                merged = media_annotate::composite_over(&merged, &pen).ok()?;
+                                extra.push(("Pen", &pen));
+                            }
+                            if has_text {
+                                merged = media_annotate::composite_over(&merged, &text).ok()?;
+                                extra.push(("Text", &text));
+                            }
+                            media_psd::append_layers_to_psd(&out_path, &orig_bytes, &extra, &merged)
+                                .ok()
+                        })
+                } else {
+                    None
+                };
+                if appended.is_some() {
+                    Ok(())
+                } else {
+                    LayeredPsdExporter::new().export(&document, frame, &buffer, &out_path)
+                }
+            } else {
+                FlatPngExporter::new().export(&document, frame, &buffer, &out_path)
+            };
+            let result = result.map(|()| out_path).map_err(|error| error.to_string());
+            notify(&ui_tx, &ctx, UiMessage::ExportFinished(result));
+        });
+    }
+
+    /// Exports every video frame that has pen/text annotations as PNGs into a
+    /// user-chosen folder, off the UI thread with O(1) single-frame memory.
+    fn export_annotated_video_frames(&mut self, ctx: &Context) {
+        self.video.pause();
+        let Some(stream) = self.stream.as_ref() else {
+            self.set_status("No active video stream.".to_owned());
+            return;
+        };
+        let frames = self.annotated_frame_indices();
+        if frames.is_empty() {
+            self.set_status("No annotated frames to export.".to_owned());
+            return;
+        }
+        let ffmpeg_path = stream.ffmpeg_path().to_path_buf();
+        let media_path = stream.media_path().to_path_buf();
+        let info = stream.info().clone();
+        let document = self.annotate.doc.clone();
+        let source_dir = media_path.parent().map(Path::to_path_buf);
+        let file_stem = media_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("frame")
+            .to_owned();
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        let s = crate::i18n::strings(self.state.config.language);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(s.export_annotated_frames);
+            if let Some(dir) = source_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(out_dir) = dialog.pick_folder() else {
+                return;
+            };
+            let result = crate::video_export::export_specific_video_frames(
+                &ffmpeg_path,
+                &media_path,
+                &info,
+                &frames,
+                &document,
+                &out_dir,
+                &file_stem,
+                |done, total| {
+                    notify(
+                        &ui_tx,
+                        &ctx,
+                        UiMessage::ExportProgress(format!(
+                            "{} ({done}/{total})",
+                            s.exporting_progress
+                        )),
+                    );
+                },
+            )
+            .map(|_| out_dir);
+            notify(&ui_tx, &ctx, UiMessage::ExportFinished(result));
+        });
+    }
+
+    /// Opens the centered PNG sequence export modal for the active video.
+    fn open_sequence_export_modal(&mut self) {
+        self.video.pause();
+        let last = self.video.total_frames().saturating_sub(1);
+        self.sequence_start_frame = 0;
+        self.sequence_end_frame = last;
+        self.sequence_include_annotations = true;
+        self.sequence_export_modal_open = true;
+    }
+
+    /// Exports a contiguous frame range as numbered PNGs via a single streaming
+    /// FFmpeg pipe (O(1) single-frame memory) on a background thread.
+    fn export_video_sequence(&mut self, ctx: &Context) {
+        self.video.pause();
+        let Some(stream) = self.stream.as_ref() else {
+            self.set_status("No active video stream.".to_owned());
+            return;
+        };
+        let max_frame = self.video.total_frames().saturating_sub(1);
+        let start = self.sequence_start_frame.min(max_frame);
+        let end = self.sequence_end_frame.min(max_frame).max(start);
+        let include_annotations = self.sequence_include_annotations;
+        let ffmpeg_path = stream.ffmpeg_path().to_path_buf();
+        let media_path = stream.media_path().to_path_buf();
+        let info = stream.info().clone();
+        let document = if include_annotations {
+            Some(self.annotate.doc.clone())
+        } else {
+            None
+        };
+        let source_dir = media_path.parent().map(Path::to_path_buf);
+        let file_stem = media_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("frame")
+            .to_owned();
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        let s = crate::i18n::strings(self.state.config.language);
+        self.sequence_export_modal_open = false;
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(s.sequence_export_title);
+            if let Some(dir) = source_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(out_dir) = dialog.pick_folder() else {
+                return;
+            };
+            let result = crate::video_export::export_video_sequence(
+                &ffmpeg_path,
+                &media_path,
+                &info,
+                start,
+                end,
+                document.as_ref(),
+                &out_dir,
+                &file_stem,
+                |done, total| {
+                    notify(
+                        &ui_tx,
+                        &ctx,
+                        UiMessage::ExportProgress(format!(
+                            "{} ({done}/{total})",
+                            s.exporting_progress
+                        )),
+                    );
+                },
+            )
+            .map(|_| out_dir);
+            notify(&ui_tx, &ctx, UiMessage::ExportFinished(result));
+        });
+    }
+
+    fn show_sequence_export_modal(&mut self, ctx: &Context, tokens: &theme::StudioTokens) {
+        if !self.sequence_export_modal_open || !self.video.active {
+            return;
+        }
+        let s = crate::i18n::strings(self.state.config.language);
+        let max_frame = self.video.total_frames().saturating_sub(1);
+        let annotated = self.annotated_frame_indices();
+        let mut start_clicked = false;
+        let mut close_clicked = false;
+        egui::Window::new(s.sequence_export_title)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .min_width(360.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(s.sequence_start_frame);
+                    ui.add(
+                        egui::DragValue::new(&mut self.sequence_start_frame).range(0..=max_frame),
+                    );
+                    ui.add_space(12.0);
+                    ui.label(s.sequence_end_frame);
+                    ui.add(egui::DragValue::new(&mut self.sequence_end_frame).range(0..=max_frame));
+                });
+                if self.sequence_end_frame < self.sequence_start_frame {
+                    self.sequence_end_frame = self.sequence_start_frame;
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(s.sequence_all_frames).clicked() {
+                        self.sequence_start_frame = 0;
+                        self.sequence_end_frame = max_frame;
+                    }
+                    if ui
+                        .add_enabled(
+                            !annotated.is_empty(),
+                            egui::Button::new(s.sequence_annotated_range),
+                        )
+                        .clicked()
+                    {
+                        if let (Some(&first), Some(&last)) = (annotated.first(), annotated.last()) {
+                            self.sequence_start_frame = first.min(max_frame);
+                            self.sequence_end_frame = last.min(max_frame);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.sequence_include_annotations,
+                    s.sequence_include_annotations,
+                );
+                let count = self
+                    .sequence_end_frame
+                    .saturating_sub(self.sequence_start_frame)
+                    .saturating_add(1);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{count} frames (f{}..=f{})",
+                        self.sequence_start_frame, self.sequence_end_frame
+                    ))
+                    .small()
+                    .color(tokens.text_muted),
+                );
+                ui.add_space(10.0);
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::primary_button(ui, s.sequence_start_export, tokens).clicked() {
+                        start_clicked = true;
+                    }
+                    if ui.button(s.close).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if start_clicked {
+            self.export_video_sequence(ctx);
+        }
+        if close_clicked {
+            self.sequence_export_modal_open = false;
+        }
+    }
+
+    fn handle_annotation_action(&mut self, ctx: &Context, action: AnnotationPanelAction) {
+        match action {
+            AnnotationPanelAction::SelectTool(tool) => {
+                self.annotate.active_tool = tool;
+                self.annotation_drawing = false;
+                self.clear_text_edit_state();
+                self.annotate.pending_stroke.clear();
+            }
+            AnnotationPanelAction::SetColor(color) => {
+                self.annotate.style.color = color;
+                if self.inline_text_anchor.is_none() {
+                    if let Some(sel_idx) = self.selected_text_index {
+                        if let Some(item) = self.annotate.doc.items.get(sel_idx) {
+                            if let AnnotationKind::Text { text, .. } = &item.kind {
+                                let existing = text.clone();
+                                let _ = self.annotate.update_text_item(
+                                    sel_idx,
+                                    existing,
+                                    Some(color),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            AnnotationPanelAction::SetStrokeWidth(width) => {
+                self.annotate.style.stroke_width = crate::panels::clamp_stroke_width(width);
+                if self.inline_text_anchor.is_none() {
+                    if let Some(sel_idx) = self.selected_text_index {
+                        let new_size = self.annotate.text_font_size();
+                        if let Some(item) = self.annotate.doc.items.get(sel_idx) {
+                            if let AnnotationKind::Text { text, .. } = &item.kind {
+                                let existing = text.clone();
+                                let _ = self.annotate.update_text_item(
+                                    sel_idx,
+                                    existing,
+                                    None,
+                                    Some(new_size),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            AnnotationPanelAction::SetTextDraft(text) => self.annotate.text_draft = text,
+            AnnotationPanelAction::Undo => {
+                self.clear_text_edit_state();
+                let _ = self.annotate.undo();
+            }
+            AnnotationPanelAction::Redo => {
+                self.clear_text_edit_state();
+                let _ = self.annotate.redo();
+            }
+            AnnotationPanelAction::Save => {}
+            AnnotationPanelAction::Clear => {
+                self.annotate.reset_for_new_media();
+                self.annotation_drawing = false;
+                self.clear_text_edit_state();
+            }
+            AnnotationPanelAction::ExportPng => self.export_annotations(ctx, false),
+            AnnotationPanelAction::ExportPsd => self.export_annotations(ctx, true),
+            AnnotationPanelAction::ExportAnnotatedFrames => {
+                self.export_annotated_video_frames(ctx);
+            }
+            AnnotationPanelAction::OpenSequenceExport => {
+                self.open_sequence_export_modal();
+            }
+            AnnotationPanelAction::Finish => {
+                self.annotate.active_tool = ActiveAnnotationTool::None;
+                self.annotation_drawing = false;
+                self.inline_text_anchor = None;
+                self.inline_text_focus_pending = false;
+                self.inline_text_rect = None;
+                self.annotate.pending_stroke.clear();
+                self.state.show_annotation_bar = false;
+            }
+        }
+        self.state.note_activity(Instant::now());
+    }
+
+    fn handle_layer_action(&mut self, action: LayerPanelAction) {
+        match action {
+            LayerPanelAction::ToggleCollapse(layer_index) => {
+                let is_folder = self
+                    .psd
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.layers.get(layer_index))
+                    .is_some_and(|layer| {
+                        matches!(
+                            layer.section,
+                            media_psd::PsdLayerSection::OpenFolder
+                                | media_psd::PsdLayerSection::ClosedFolder
+                        )
+                    });
+                if is_folder && !self.psd.collapsed_folders.remove(&layer_index) {
+                    self.psd.collapsed_folders.insert(layer_index);
+                }
+            }
+            LayerPanelAction::ToggleVisibility(layer_index) => {
+                if self.psd.toggle_layer_visibility(layer_index) {
+                    self.schedule_recomposite();
+                }
+            }
+            LayerPanelAction::SetOpacity {
+                layer_index,
+                opacity,
+            } => {
+                if self.psd.set_layer_opacity(layer_index, opacity) {
+                    self.schedule_recomposite();
+                }
+            }
+            LayerPanelAction::SelectLayer(layer_index) => {
+                self.psd.selected_layer = Some(layer_index);
+            }
+            LayerPanelAction::ResetToOriginal => {
+                // Advance the reset watermark before notifying the worker:
+                // older queued revisions are discarded, while later edits survive.
+                let buffer = self.psd.reset_to_original();
+                // The displayed buffer owns the actual pixels from here.
+                if let Some(document) = self.psd.document.as_mut() {
+                    document.composite_preview = None;
+                }
+                if let Some(queue) = self.psd_worker.clone() {
+                    queue.discard(self.state.current_session, self.psd.revision);
+                }
+                if let Some(buffer) = buffer {
+                    if let Some(image) = self.state.current_image.as_mut() {
+                        image.buffer = buffer;
+                    }
+                    self.psd_color_image = None;
+                    self.texture_filter = None;
+                    self.texture_dirty = true;
+                    let s = crate::i18n::strings(self.state.config.language);
+                    self.set_status(s.reset_done);
+                }
+            }
+        }
+        self.state.note_activity(Instant::now());
+    }
+
+    fn annotation_image_rect(&self, viewport: Rect) -> Option<Rect> {
+        let dimensions = if let Some(frame) = self.current_stream_frame.as_ref() {
+            (frame.width, frame.height)
+        } else {
+            let image = self.state.current_image.as_ref()?;
+            (image.buffer.width, image.buffer.height)
+        };
+        if dimensions.0 == 0 || dimensions.1 == 0 {
+            return None;
+        }
+        Some(canvas::image_rect(
+            viewport,
+            dimensions.0,
+            dimensions.1,
+            self.state.zoom,
+            self.state.pan,
+            self.state.fit_to_window,
+        ))
+    }
+
+    fn clear_text_edit_state(&mut self) {
+        self.inline_text_anchor = None;
+        self.inline_text_editing_index = None;
+        self.inline_text_focus_pending = false;
+        self.inline_text_rect = None;
+        self.selected_text_index = None;
+        self.dragging_text = None;
+        self.last_text_click = None;
+        self.annotate.text_draft.clear();
+    }
+
+    fn begin_editing_selected_text(&mut self, index: usize) {
+        let Some(item) = self.annotate.doc.items.get(index) else {
+            return;
+        };
+        let style = media_annotate::AnnotationStyle::from_item(item);
+        if let AnnotationKind::Text { position, text, .. } = &item.kind {
+            self.annotate.style.color = style.color;
+            self.annotate.text_draft = text.clone();
+            self.inline_text_anchor = Some((*position, item.start));
+            self.inline_text_editing_index = Some(index);
+            self.selected_text_index = Some(index);
+            self.inline_text_focus_pending = true;
+            self.dragging_text = None;
+        }
+    }
+
+    fn commit_active_inline_text(&mut self) {
+        let Some((norm_pos, frame)) = self.inline_text_anchor.take() else {
+            return;
+        };
+        let edit_index = self.inline_text_editing_index.take();
+        self.inline_text_focus_pending = false;
+        self.inline_text_rect = None;
+        let font_size = self.annotate.text_font_size();
+        if let Some(idx) = edit_index {
+            let draft = std::mem::take(&mut self.annotate.text_draft);
+            match self.annotate.update_text_item(
+                idx,
+                draft,
+                Some(self.annotate.style.color),
+                Some(font_size),
+            ) {
+                Ok(true) => {
+                    if idx < self.annotate.doc.items.len() {
+                        self.selected_text_index = Some(idx);
+                    } else {
+                        self.selected_text_index = None;
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => self.set_status(format!("Text annotation failed: {error}")),
+            }
+        } else if !self.annotate.text_draft.trim().is_empty() {
+            match self
+                .annotate
+                .commit_text_with_size(norm_pos, frame, Some(font_size))
+            {
+                Ok(true) => {
+                    self.selected_text_index = self.annotate.doc.items.len().checked_sub(1);
+                }
+                Ok(false) => {}
+                Err(error) => self.set_status(format!("Text annotation failed: {error}")),
+            }
+        } else {
+            self.annotate.text_draft.clear();
+        }
+    }
+
+    fn hit_test_text_item(
+        &self,
+        painter: &egui::Painter,
+        image_rect: Rect,
+        pos: Pos2,
+        frame: u64,
+    ) -> Option<usize> {
+        for (idx, item) in self.annotate.doc.items.iter().enumerate().rev() {
+            if frame < item.start || frame > item.end {
+                continue;
+            }
+            if let AnnotationKind::Text {
+                position,
+                text,
+                font_size,
+            } = &item.kind
+            {
+                let rect = crate::panels::text_item_screen_rect(
+                    painter, image_rect, *position, text, *font_size,
+                )
+                .expand(8.0);
+                if rect.contains(pos) {
+                    return Some(idx);
+                }
+            }
+        }
+        None
+    }
+
+    /// Handles Pen/Text canvas input. All document edits stay in the
+    /// headless annotation session; persistence is delegated to workers.
+    fn handle_annotation_input(&mut self, ui: &Ui, viewport: Rect) {
+        let Some(image_rect) = self.annotation_image_rect(viewport) else {
+            self.annotation_drawing = false;
+            self.dragging_text = None;
+            return;
+        };
+        let frame = self.current_frame_index();
+        if let Some(hover) = ui.input(|i| i.pointer.hover_pos()) {
+            if image_rect.contains(hover) {
+                match self.annotate.active_tool {
+                    ActiveAnnotationTool::Pen => {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    ActiveAnnotationTool::Text => {
+                        if self.dragging_text.is_some() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        } else if self
+                            .hit_test_text_item(ui.painter(), image_rect, hover, frame)
+                            .is_some()
+                        {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        } else {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                        }
+                    }
+                    ActiveAnnotationTool::None => {}
+                }
+            }
+        }
+        let push_filtered = |annotate: &mut AnnotationSessionState, pos: egui::Pos2| {
+            let pt = normalized_canvas_point(image_rect, pos);
+            let should_push = match annotate.pending_stroke.last() {
+                None => true,
+                Some(&prev) => {
+                    let prev_screen = egui::pos2(
+                        image_rect.min.x + prev[0] * image_rect.width(),
+                        image_rect.min.y + prev[1] * image_rect.height(),
+                    );
+                    // 1.5 px screen-space deadband filters hand micro-jitter
+                    // while preserving smooth, responsive fast strokes.
+                    prev_screen.distance_sq(pos) >= 2.25
+                }
+            };
+            if should_push {
+                annotate.push_stroke_point(pt);
+            }
+        };
+        let events = ui.input(|input| input.events.clone());
+        for event in events {
+            match event {
+                egui::Event::PointerMoved(pos) => {
+                    if self.annotation_drawing
+                        && self.annotate.active_tool == ActiveAnnotationTool::Pen
+                    {
+                        push_filtered(&mut self.annotate, pos);
+                        ui.ctx().request_repaint();
+                    } else if let Some((idx, orig_norm, start_pos, ref mut undo_recorded)) =
+                        self.dragging_text
+                    {
+                        let delta_px = pos - start_pos;
+                        if delta_px.length_sq() >= 4.0 {
+                            let dx = delta_px.x / image_rect.width().max(1.0);
+                            let dy = delta_px.y / image_rect.height().max(1.0);
+                            let new_pos = [
+                                (orig_norm[0] + dx).clamp(0.0, 1.0),
+                                (orig_norm[1] + dy).clamp(0.0, 1.0),
+                            ];
+                            if self.annotate.move_text_item(idx, new_pos, !*undo_recorded) {
+                                *undo_recorded = true;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
+                    if !image_rect.contains(pos) {
+                        if self.inline_text_anchor.is_some() {
+                            self.commit_active_inline_text();
+                        }
+                        continue;
+                    }
+                    let point = normalized_canvas_point(image_rect, pos);
+                    if matches!(
+                        self.annotate.active_tool,
+                        ActiveAnnotationTool::Pen | ActiveAnnotationTool::Text
+                    ) && self.video.is_playing()
+                    {
+                        self.video.pause();
+                    }
+                    match self.annotate.active_tool {
+                        ActiveAnnotationTool::Pen => {
+                            self.selected_text_index = None;
+                            self.annotation_drawing = true;
+                            self.annotate.pending_stroke.clear();
+                            self.annotate.push_stroke_point(point);
+                            ui.ctx().request_repaint();
+                        }
+                        ActiveAnnotationTool::Text => {
+                            if self.inline_text_anchor.is_some() {
+                                self.commit_active_inline_text();
+                            }
+                            if let Some(hit_idx) =
+                                self.hit_test_text_item(ui.painter(), image_rect, pos, frame)
+                            {
+                                let now = Instant::now();
+                                let is_double = self.last_text_click.is_some_and(|(prev_i, t)| {
+                                    prev_i == hit_idx
+                                        && now.duration_since(t) <= Duration::from_millis(350)
+                                });
+                                self.last_text_click = Some((hit_idx, now));
+                                if is_double {
+                                    self.begin_editing_selected_text(hit_idx);
+                                } else {
+                                    self.selected_text_index = Some(hit_idx);
+                                    if let Some(item) = self.annotate.doc.items.get(hit_idx) {
+                                        let style =
+                                            media_annotate::AnnotationStyle::from_item(item);
+                                        self.annotate.style.color = style.color;
+                                        if let AnnotationKind::Text { position, .. } = &item.kind {
+                                            self.dragging_text =
+                                                Some((hit_idx, *position, pos, false));
+                                        }
+                                    }
+                                }
+                                ui.ctx().request_repaint();
+                            } else {
+                                self.selected_text_index = None;
+                                self.last_text_click = None;
+                                self.annotate.text_draft.clear();
+                                self.inline_text_anchor = Some((point, frame));
+                                self.inline_text_editing_index = None;
+                                self.inline_text_focus_pending = true;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        ActiveAnnotationTool::None => {}
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    if self.annotation_drawing {
+                        push_filtered(&mut self.annotate, pos);
+                        self.annotation_drawing = false;
+                        if let Err(error) = self.annotate.finish_stroke(frame) {
+                            self.set_status(format!("Pen annotation failed: {error}"));
+                        }
+                    }
+                    self.dragging_text = None;
+                }
+                _ => {}
+            }
+        }
+        // Keep tracking responsive across coalesced OS frames and finalize
+        // cleanly if the primary button was released outside the viewport.
+        if self.annotation_drawing && self.annotate.active_tool == ActiveAnnotationTool::Pen {
+            let (primary_down, latest_pos) =
+                ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+            if let Some(pos) = latest_pos {
+                push_filtered(&mut self.annotate, pos);
+            }
+            if !primary_down {
+                self.annotation_drawing = false;
+                if let Err(error) = self.annotate.finish_stroke(frame) {
+                    self.set_status(format!("Pen annotation failed: {error}"));
+                }
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
+        if self.dragging_text.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+            self.dragging_text = None;
+        }
+    }
+
+    /// Photoshop / Clip Studio style transparent inline text box anchored
+    /// directly at the clicked point on the image/video.
+    fn show_inline_text_editor(
+        &mut self,
+        ctx: &Context,
+        _tokens: &theme::StudioTokens,
+        viewport: Rect,
+    ) {
+        let Some((norm_pos, _frame)) = self.inline_text_anchor else {
+            self.inline_text_rect = None;
+            return;
+        };
+        if !self.state.show_annotation_bar
+            || self.annotate.active_tool != ActiveAnnotationTool::Text
+        {
+            self.clear_text_edit_state();
+            return;
+        }
+        let Some(image_rect) = self.annotation_image_rect(viewport) else {
+            self.clear_text_edit_state();
+            return;
+        };
+        let scale = crate::panels::annotation_display_scale(image_rect);
+        let screen_font_size = (self.annotate.text_font_size() * scale).clamp(10.0, 240.0);
+        let raw_pos = egui::pos2(
+            image_rect.min.x + norm_pos[0].clamp(0.0, 1.0) * image_rect.width(),
+            image_rect.min.y + norm_pos[1].clamp(0.0, 1.0) * image_rect.height(),
+        );
+        let screen = ctx.screen_rect();
+        let anchor_pos = egui::pos2(
+            (raw_pos.x - 4.0).clamp(
+                screen.min.x + 4.0,
+                (screen.max.x - 160.0).max(screen.min.x + 4.0),
+            ),
+            (raw_pos.y - 3.0).clamp(
+                screen.min.y + 4.0,
+                (screen.max.y - (screen_font_size + 16.0)).max(screen.min.y + 4.0),
+            ),
+        );
+        let s = crate::i18n::strings(self.state.config.language);
+        let [r, g, b, a] = self.annotate.style.color;
+        let text_color = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+        let mut commit = false;
+        let mut cancel = false;
+        let accent = egui::Color32::from_rgba_unmultiplied(79, 140, 255, 210);
+        let editor_frame = egui::Frame::NONE
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::new(1.0_f32, accent))
+            .corner_radius(egui::CornerRadius::same(2))
+            .inner_margin(egui::Margin::symmetric(4, 2));
+        let desired_w =
+            ((self.annotate.text_draft.chars().count() as f32 + 2.0) * screen_font_size * 0.65)
+                .clamp(120.0, (image_rect.max.x - anchor_pos.x - 8.0).max(120.0));
+        let area_resp = egui::Area::new(egui::Id::new("inline_text_editor"))
+            .fixed_pos(anchor_pos)
+            .movable(false)
+            .interactable(true)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                editor_frame.show(ui, |ui| {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.annotate.text_draft)
+                            .id_salt("inline_canvas_text_input")
+                            .frame(false)
+                            .background_color(egui::Color32::TRANSPARENT)
+                            .font(egui::FontId::proportional(screen_font_size))
+                            .text_color(text_color)
+                            .hint_text(s.hint_text)
+                            .desired_width(desired_w),
+                    );
+                    if self.inline_text_focus_pending {
+                        response.request_focus();
+                        self.inline_text_focus_pending = false;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        commit = true;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+        self.inline_text_rect = Some(area_resp.response.rect);
+        if cancel {
+            self.annotate.text_draft.clear();
+            self.inline_text_anchor = None;
+            self.inline_text_editing_index = None;
+            self.inline_text_focus_pending = false;
+            self.inline_text_rect = None;
+            ctx.request_repaint();
+        } else if commit {
+            self.commit_active_inline_text();
+            ctx.request_repaint();
+        }
+    }
+
+    fn navigate(&mut self, ctx: &Context, direction: i32) {
+        let next = if direction >= 0 {
+            self.state.folder.next_path()
+        } else {
+            self.state.folder.prev_path()
+        };
+        match next {
+            Some(path) => self.open_image(ctx, path),
+            None => {
+                let msg = if self.video.active {
+                    "No videos in this folder."
+                } else {
+                    "No images in this folder."
+                };
+                self.set_status(msg.to_owned());
+            }
+        }
+    }
+
+    /// Starts an asynchronous load for `path` and schedules the folder scan
+    /// and watch update on background threads. Performs no blocking work.
+    fn open_image(&mut self, ctx: &Context, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            self.set_status("Refusing to open an empty file path.".to_owned());
+            return;
+        }
+        let session = self.loader.next_session_id();
+        // Batch F (P0-2): release the previous PSD's layer pixels held by
+        // the compositor worker before anything else is loaded.
+        if let Some(queue) = self.psd_worker.as_ref() {
+            queue.clear_document();
+        }
+        self.state.begin_load(session, path.clone());
+        self.annotate.reset_for_new_media();
+        self.annotation_drawing = false;
+        self.clear_text_edit_state();
+        self.canvas.reset_interaction();
+        self.image_texture = None;
+        self.psd_color_image = None;
+        self.texture_filter = None;
+        self.state.status_message = None;
+        self.state.status_expires_at = None;
+        let mut recovered_lock = false;
+        match self.shared.lock() {
+            Ok(mut guard) => guard.current_path = Some(path.clone()),
+            Err(poisoned) => {
+                // A panicked writer should not blind the file watcher;
+                // recover the guard, keep the value, and record it.
+                poisoned.into_inner().current_path = Some(path.clone());
+                recovered_lock = true;
+            }
+        }
+        if recovered_lock {
+            self.set_status(
+                "Recovered from a corrupted internal lock; file watching continued.".to_owned(),
+            );
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                // A failed send only means the watcher thread is gone;
+                // WatcherFailed messages would have reported it earlier.
+                let _ = self.dir_tx.send(Some(parent.to_path_buf()));
+            }
+        }
+        if is_video_path(&path) {
+            self.psd.clear();
+            self.state.show_layer_panel = false;
+            self.state.video_scrubbing = false;
+            // Release cached still-image RAM when entering video playback.
+            self.loader.clear_cache();
+            // Drop any previous streaming session and its thumbnail worker
+            // immediately so old ffmpeg children and frame buffers are freed.
+            self.stream = None;
+            self.current_stream_frame = None;
+            self.sync_scrub_thumbnail_session();
+            match self.video_worker_tx.clone() {
+                Some(tx) => {
+                    self.video.begin_video_load();
+                    self.video_engine_session = None;
+                    if tx
+                        .send(VideoWorkerCommand::OpenStream {
+                            ui_session: session,
+                            path: path.clone(),
+                        })
+                        .is_err()
+                    {
+                        self.video_worker_tx = None;
+                        self.video.clear();
+                        self.set_status(
+                            "Video worker disconnected; video playback is unavailable.".to_owned(),
+                        );
+                    }
+                }
+                None => {
+                    self.video.clear();
+                    self.video_engine_session = None;
+                    // No backend: remember the request and offer the managed
+                    // LGPL download instead of a dead-end status message.
+                    self.pending_video_path = Some(path.clone());
+                    self.ffmpeg_prompt_open = true;
+                    self.set_status("FFmpeg is required to play this video.");
+                }
+            }
+        } else if is_psd_path(&path) {
+            self.video.clear();
+            self.video_engine_session = None;
+            self.stream = None;
+            self.current_stream_frame = None;
+            self.sync_scrub_thumbnail_session();
+            self.state.video_scrubbing = false;
+            self.psd.begin_psd_load();
+            let ui_tx = self.ui_tx.clone();
+            let ctx = ctx.clone();
+            let stage_path = path.clone();
+            let loader = Arc::clone(&self.loader);
+            std::thread::spawn(move || {
+                // Single disk read for both Stage 1 and Stage 2, releasing the
+                // OS file handle immediately (AGENTS.md invariant 5).
+                let bytes = match std::fs::read(&stage_path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let cause = error.to_string();
+                        notify(
+                            &ui_tx,
+                            &ctx,
+                            UiMessage::PsdStage1Loaded {
+                                session_id: session,
+                                path: stage_path.clone(),
+                                result: Err(cause.clone()),
+                            },
+                        );
+                        notify(
+                            &ui_tx,
+                            &ctx,
+                            UiMessage::PsdStage2Loaded {
+                                session_id: session,
+                                path: stage_path,
+                                result: Err(cause),
+                            },
+                        );
+                        return;
+                    }
+                };
+                if loader.current_session_id() != session {
+                    return;
+                }
+                let file_size_bytes = bytes.len() as u64;
+                let stage1 = read_psd_composite_bytes(&bytes)
+                    .map(|buffer| psd_decoded_image_with_file_size(buffer, file_size_bytes))
+                    .map_err(|error| error.to_string());
+                notify(
+                    &ui_tx,
+                    &ctx,
+                    UiMessage::PsdStage1Loaded {
+                        session_id: session,
+                        path: stage_path.clone(),
+                        result: stage1,
+                    },
+                );
+                // Bail out before heavy multi-layer decode if the user already
+                // flipped to another file.
+                if loader.current_session_id() != session {
+                    return;
+                }
+                // Skip decoding the redundant trailing composite preview (already
+                // decoded in Stage 1) and drop the raw file bytes before
+                // precomputing layer effects so peak memory stays minimal.
+                let doc_result = read_psd_document_layers_only_bytes(&bytes);
+                drop(bytes);
+                if loader.current_session_id() != session {
+                    return;
+                }
+                let stage2 = doc_result
+                    .map(PreparedPsd::new)
+                    .map_err(|error| error.to_string());
+                if loader.current_session_id() != session {
+                    return;
+                }
+                notify(
+                    &ui_tx,
+                    &ctx,
+                    UiMessage::PsdStage2Loaded {
+                        session_id: session,
+                        path: stage_path,
+                        result: stage2,
+                    },
+                );
+            });
+        } else {
+            self.psd.clear();
+            self.state.show_layer_panel = false;
+            self.video.clear();
+            self.video_engine_session = None;
+            self.stream = None;
+            self.current_stream_frame = None;
+            self.sync_scrub_thumbnail_session();
+            self.state.video_scrubbing = false;
+            self.loader.request(path.clone(), session);
+        }
+        let target_is_video = is_video_path(&path);
+        let folder_matches_kind = self
+            .state
+            .folder
+            .paths()
+            .first()
+            .is_some_and(|first| is_video_path(first) == target_is_video);
+        if folder_matches_kind && self.state.folder.select(&path) {
+            self.prefetch_neighbors();
+        } else {
+            self.spawn_folder_scan(ctx, path);
+        }
+    }
+
+    /// Directory scanning is file I/O and must never run on the UI thread.
+    fn spawn_folder_scan(&self, ctx: &Context, path: PathBuf) {
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let message = match scan_media_folder(&path) {
+                Ok(index) => UiMessage::FolderScanned { path, index },
+                Err(error) => UiMessage::FolderScanFailed {
+                    path,
+                    cause: error.to_string(),
+                },
+            };
+            notify(&ui_tx, &ctx, message);
+        });
+    }
+
+    /// Prefetches the direct neighbours of the current folder cursor without
+    /// moving the cursor itself.
+    fn prefetch_neighbors(&self) {
+        let len = self.state.folder.len();
+        if len == 0 {
+            return;
+        }
+        let current = self.state.folder.current_index().unwrap_or(0);
+        let paths = self.state.folder.paths();
+        let next = paths[(current + 1) % len].clone();
+        let previous = paths[(current + len - 1) % len].clone();
+        let paths = [next, previous]
+            .into_iter()
+            .filter(|path| !is_psd_path(path) && !is_video_path(path))
+            .collect::<Vec<_>>();
+        if !paths.is_empty() {
+            self.loader.prefetch_neighbors(&paths);
+        }
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &Context) {
+        self.state.is_fullscreen = !self.state.is_fullscreen;
+        self.fullscreen_chrome_visible = false;
+        self.pointer_over_chrome = false;
+        self.state.note_activity(Instant::now());
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.state.is_fullscreen));
+    }
+
+    /// Fullscreen chrome is revealed only by an edge hover or by an
+    /// explicitly opened panel. Keeping this state separate from the normal
+    /// idle timer prevents an arbitrary pointer movement in the middle of
+    /// the media from bringing the chrome back.
+    fn update_fullscreen_chrome(&mut self, ctx: &Context) {
+        if !self.state.is_fullscreen {
+            self.fullscreen_chrome_visible = false;
+            return;
+        }
+        let psd_active = self.psd.document.is_some()
+            || self.psd.stage2_loading
+            || self.state.current_path.as_deref().is_some_and(is_psd_path);
+        if self.state.show_details_drawer
+            || self.state.show_settings_modal
+            || self.state.show_annotation_bar
+            || (self.state.show_layer_panel && psd_active)
+        {
+            self.fullscreen_chrome_visible = true;
+            return;
+        }
+        let Some(pointer) = ctx.pointer_hover_pos() else {
+            self.fullscreen_chrome_visible = false;
+            return;
+        };
+        let screen = ctx.screen_rect();
+        let top_trigger = screen.min.y + 64.0;
+        let bottom_trigger = screen.max.y - 88.0;
+        self.fullscreen_chrome_visible = pointer.y <= top_trigger || pointer.y >= bottom_trigger;
+    }
+
+    fn open_file_dialog(&mut self, ctx: &Context) {
+        if self.file_dialog_open {
+            return;
+        }
+        self.file_dialog_open = true;
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        let s = crate::i18n::strings(self.state.config.language);
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title(s.open_media_dialog)
+                .add_filter(s.media_files_filter, MEDIA_EXTENSIONS)
+                .pick_file();
+            notify(&ui_tx, &ctx, UiMessage::FilePicked(picked));
+        });
+    }
+
+    /// Starts the managed LGPL FFmpeg download on a background thread. The
+    /// UI thread only flips state and schedules; download, extraction, and
+    /// staging all happen off-thread and report through `UiMessage`.
+    fn start_ffmpeg_install(&mut self, ctx: &Context) {
+        if self.ffmpeg_installing {
+            return;
+        }
+        self.ffmpeg_installing = true;
+        self.set_status("Downloading FFmpeg (LGPL)...");
+        let dest = managed_ffmpeg_dir(&self.config_path);
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = install_ffmpeg_lgpl(&dest)
+                .map(|_| dest)
+                .map_err(|error| error.to_string());
+            notify(&ui_tx, &ctx, UiMessage::FfmpegInstallFinished(result));
+        });
+    }
+
+    /// Checks GitHub Releases on a background thread (never blocks UI).
+    fn start_update_check(&mut self, ctx: &Context, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            let s = crate::i18n::strings(self.state.config.language);
+            self.update_status_text = Some(s.checking_updates.to_owned());
+        }
+        let repo = crate::updater::effective_repo(self.state.config.update_repo.as_deref());
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::updater::check_latest_release(repo.as_deref());
+            notify(
+                &ui_tx,
+                &ctx,
+                UiMessage::UpdateCheckFinished { manual, result },
+            );
+        });
+    }
+
+    /// Downloads, verifies SHA-256, and launches the update on a background thread.
+    fn start_update_apply(&mut self, ctx: &Context) {
+        if self.update_applying {
+            return;
+        }
+        let Some(release) = self.available_update.clone() else {
+            return;
+        };
+        let Ok(current_exe) = std::env::current_exe() else {
+            self.update_error_text = Some("failed to resolve current executable path".to_owned());
+            return;
+        };
+        let mode = crate::updater::detect_install_mode(&current_exe);
+        self.update_applying = true;
+        self.update_error_text = None;
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::updater::download_and_apply_update(&release, mode, &current_exe);
+            notify(&ui_tx, &ctx, UiMessage::UpdateApplyFinished(result));
+        });
+    }
+
+    /// Persists the skipped release tag so automatic startup checks stay quiet.
+    fn skip_available_update(&mut self, ctx: &Context) {
+        let Some(tag) = self.available_update.as_ref().map(|r| r.tag_name.clone()) else {
+            self.update_modal_open = false;
+            return;
+        };
+        self.update_modal_open = false;
+        let mut config = self.state.config.clone();
+        config.skipped_update_version = Some(tag);
+        let path = self.config_path.clone();
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let message = match save_config(&path, &config) {
+                Ok(()) => UiMessage::ConfigSaved(Ok(config)),
+                Err(error) => UiMessage::ConfigSaved(Err(error.to_string())),
+            };
+            notify(&ui_tx, &ctx, message);
+        });
+    }
+
+    /// Persists the settings draft through `save_config` on a background
+    /// thread; the UI state only changes once the save succeeded.
+    fn save_settings(&mut self, ctx: &Context) {
+        let mut config = self.state.config.clone();
+        config.language = self.settings_draft.language;
+        config.theme = self.settings_draft.theme;
+        config.transparent_bg = self.settings_draft.transparent_bg;
+        config.scale_filter = self.settings_draft.scale_filter;
+        config.auto_check_updates = self.settings_draft.auto_check_updates;
+        config.show_full_filename = self.settings_draft.show_full_filename;
+        let screenshot_trimmed = self.settings_draft.screenshot_dir.trim();
+        config.screenshot_dir = if screenshot_trimmed.is_empty() {
+            None
+        } else {
+            Some(screenshot_trimmed.to_owned())
+        };
+        config.external_apps = self.settings_draft.external_apps.clone();
+        let path = self.config_path.clone();
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let message = match save_config(&path, &config) {
+                Ok(()) => UiMessage::ConfigSaved(Ok(config)),
+                Err(error) => UiMessage::ConfigSaved(Err(error.to_string())),
+            };
+            notify(&ui_tx, &ctx, message);
+        });
+        self.set_status("Saving configuration...".to_owned());
+    }
+
+    fn open_external_app_exe_dialog(&self, ctx: &Context) {
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Select External Application")
+                .add_filter("Executable", &["exe", "bat", "cmd"])
+                .pick_file();
+            notify(&ui_tx, &ctx, UiMessage::ExternalAppExePicked(picked));
+        });
+    }
+
+    fn open_screenshot_dir_dialog(&self, ctx: &Context) {
+        let initial = {
+            let trimmed = self.settings_draft.screenshot_dir.trim();
+            if trimmed.is_empty() {
+                default_pictures_dir()
+            } else {
+                PathBuf::from(trimmed)
+            }
+        };
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Select Screenshot Folder");
+            if initial.exists() {
+                dialog = dialog.set_directory(initial);
+            }
+            let picked = dialog.pick_folder();
+            notify(&ui_tx, &ctx, UiMessage::ScreenshotDirPicked(picked));
+        });
+    }
+
+    fn matching_external_apps(&self) -> Vec<ExternalAppPreset> {
+        let ext = self
+            .state
+            .current_path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .map(|e| e.to_string_lossy().to_lowercase());
+        self.state
+            .config
+            .external_apps
+            .iter()
+            .filter(|preset| {
+                preset.enabled
+                    && (preset.file_extensions.is_empty()
+                        || ext.as_deref().is_some_and(|e| {
+                            preset
+                                .file_extensions
+                                .iter()
+                                .any(|c| c.trim().trim_start_matches('.').eq_ignore_ascii_case(e))
+                        }))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn launch_external_app_preset(&mut self, ctx: &Context, preset: ExternalAppPreset) {
+        let Some(path) = self.state.current_path.clone() else {
+            return;
+        };
+        let launcher = self.launcher;
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let message = match launcher.launch_preset(&preset, &path) {
+                Ok(()) => UiMessage::ExternalLaunch(Ok(())),
+                Err(error) => UiMessage::ExternalLaunch(Err(error.to_string())),
+            };
+            notify(&ui_tx, &ctx, message);
+        });
+    }
+
+    /// Runs an HKCU association action on a background thread.
+    fn run_association_action(&self, ctx: &Context, action: AssociationAction) {
+        let association = Arc::clone(&self.association);
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = match action {
+                AssociationAction::Register => association.register(),
+                AssociationAction::Unregister => association.unregister(),
+                AssociationAction::OpenSettings => association.open_settings(),
+            };
+            let message = match result {
+                Ok(()) => UiMessage::AssocAction(Ok(())),
+                Err(error) => UiMessage::AssocAction(Err(error.to_string())),
+            };
+            notify(&ui_tx, &ctx, message);
+        });
+    }
+
+    fn copy_image_to_clipboard(&mut self, ctx: &Context) {
+        let s = crate::i18n::strings(self.state.config.language);
+        // An active streamed video frame wins over the still composite:
+        // copying the image copies what the canvas currently shows. A stale
+        // stream frame must not be copied after a still image is opened.
+        let active_video_frame = if self.video.active {
+            self.current_stream_frame.as_ref()
+        } else {
+            None
+        };
+        let buffer = if let Some(frame) = active_video_frame {
+            PixelBuffer {
+                width: frame.width,
+                height: frame.height,
+                rgba8: frame.rgba8.clone(),
+            }
+        } else if let Some(image) = self.state.current_image.as_ref() {
+            image.buffer.clone()
+        } else {
+            self.set_status(s.clipboard_no_image);
+            return;
+        };
+        let clipboard = Arc::clone(&self.clipboard);
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let message = match clipboard.copy_png(&buffer) {
+                Ok(()) => UiMessage::ClipboardAction(Ok(()), ClipboardActionKind::Image),
+                Err(error) => {
+                    UiMessage::ClipboardAction(Err(error.to_string()), ClipboardActionKind::Image)
+                }
+            };
+            notify(&ui_tx, &ctx, message);
+        });
+    }
+
+    fn copy_files_to_clipboard(&mut self, ctx: &Context) {
+        let Some(path) = self.state.current_path.clone() else {
+            let s = crate::i18n::strings(self.state.config.language);
+            self.set_status(s.clipboard_no_image);
+            return;
+        };
+        let clipboard = Arc::clone(&self.clipboard);
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let message = match clipboard.copy_files(std::slice::from_ref(&path)) {
+                Ok(()) => UiMessage::ClipboardAction(Ok(()), ClipboardActionKind::File),
+                Err(error) => {
+                    UiMessage::ClipboardAction(Err(error.to_string()), ClipboardActionKind::File)
+                }
+            };
+            notify(&ui_tx, &ctx, message);
+        });
+    }
+
+    /// Launches the configured external app for the current image.
+    fn launch_external_app(&mut self, ctx: &Context) {
+        let Some(path) = self.state.current_path.clone() else {
+            self.set_status("No image loaded; nothing to open externally.".to_owned());
+            return;
+        };
+        let presets = &self.state.config.external_apps;
+        if presets.is_empty() {
+            self.set_status(
+                "No external apps configured; add a preset in the config file.".to_owned(),
+            );
+            return;
+        }
+        let extension = path
+            .extension()
+            .map(|ext| ext.to_string_lossy().to_lowercase());
+        let selected = presets
+            .iter()
+            .find(|preset| {
+                preset.enabled
+                    && extension.as_deref().is_some_and(|ext| {
+                        preset.file_extensions.iter().any(|candidate| {
+                            candidate
+                                .trim()
+                                .trim_start_matches('.')
+                                .eq_ignore_ascii_case(ext)
+                        })
+                    })
+            })
+            .or_else(|| presets.iter().find(|preset| preset.enabled));
+        let Some(preset) = selected else {
+            self.set_status("No enabled external apps configured.".to_owned());
+            return;
+        };
+        let preset = preset.clone();
+        let launcher = self.launcher;
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let message = match launcher.launch_preset(&preset, &path) {
+                Ok(()) => UiMessage::ExternalLaunch(Ok(())),
+                Err(error) => UiMessage::ExternalLaunch(Err(error.to_string())),
+            };
+            notify(&ui_tx, &ctx, message);
+        });
+    }
+
+    /// Single-row 36 px top bar: 開く on the left, truncated filename plus
+    /// folder badge centered (badge only for non-video), and right groups
+    /// in guaranteed left-to-right order — zoom, interpolation, background
+    /// switcher (non-video only), copy buttons, ペン, レイヤー/詳細, 設定.
+    /// Windowed: permanently docked `TopBottomPanel::top`. Fullscreen:
+    /// floating foreground `Area` only while `fullscreen_chrome_visible`.
+    fn show_chrome(
+        &mut self,
+        ctx: &Context,
+        tokens: &theme::StudioTokens,
+        right_reserve: f32,
+    ) -> (f32, f32, f32) {
+        let now = Instant::now();
+        if self.state.is_fullscreen && !self.fullscreen_chrome_visible {
+            return (0.0, 0.0, 0.0);
+        }
+        let psd_active = self.psd.document.is_some()
+            || self.psd.stage2_loading
+            || self.state.current_path.as_deref().is_some_and(is_psd_path);
+        let s = crate::i18n::strings(self.state.config.language);
+        let video_active = self.video.active;
+        let mut outcome = TopBarOutcome::default();
+
+        // Lay out the right-side floating islands FIRST so we know their exact
+        // left edge (`right_rect.min.x`) in the same frame and can dynamically
+        // truncate the filename island before the two could ever collide.
+        let right_resp = egui::Area::new(egui::Id::new("top_right_islands"))
+            .anchor(
+                egui::Align2::RIGHT_TOP,
+                egui::vec2(-(right_reserve + 12.0), 10.0),
+            )
+            .movable(false)
+            .interactable(true)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+                ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                ui.horizontal_centered(|ui| {
+                    // Modular right-side islands in natural left-to-right order.
+                    // Append new `render_*_island` slots here for future features.
+                    self.render_view_island(ui, tokens, s, &mut outcome);
+                    if !video_active {
+                        self.render_bg_island(ui, tokens, s, &mut outcome);
+                    }
+                    self.render_copy_island(ui, tokens, s, false, &mut outcome);
+                    self.render_studio_island(ui, tokens, s, psd_active, &mut outcome);
+                });
+            });
+        let right_rect = right_resp.response.rect;
+        let has_index_badge = !video_active && !self.state.folder.is_empty();
+        let fixed_left_chrome = if has_index_badge { 104.0_f32 } else { 56.0_f32 };
+        let max_left_island_w = (right_rect.min.x - 24.0).max(0.0);
+        let max_name_w = if self.state.config.show_full_filename {
+            (max_left_island_w - fixed_left_chrome).max(24.0)
+        } else {
+            (max_left_island_w - fixed_left_chrome).clamp(24.0, 220.0)
+        };
+
+        let left_resp = egui::Area::new(egui::Id::new("top_left_island"))
+            .fixed_pos(egui::pos2(12.0, 10.0))
+            .movable(false)
+            .interactable(true)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                self.render_file_island(ui, tokens, s, video_active, max_name_w, &mut outcome);
+            });
+
+        let left_rect = left_resp.response.rect;
+        let hovered = ctx
+            .pointer_hover_pos()
+            .is_some_and(|pos| left_rect.contains(pos) || right_rect.contains(pos));
+        let overlay_bottom_y = left_rect.max.y.max(right_rect.max.y);
+        self.pointer_over_chrome = hovered;
+        if outcome.zoom_center {
+            if self.state.fit_to_window {
+                self.state.set_actual_size();
+            } else {
+                self.state.reset_view();
+            }
+            self.state.note_activity(now);
+        }
+        if outcome.zoom_in {
+            self.state.set_zoom(self.state.zoom * 1.25);
+            self.state.note_activity(now);
+        }
+        if outcome.zoom_out {
+            self.state.set_zoom(self.state.zoom / 1.25);
+            self.state.note_activity(now);
+        }
+        if outcome.interp_clicked {
+            self.state.config.scale_filter =
+                if self.state.effective_scale_filter() == ScaleFilterMode::Nearest {
+                    ScaleFilterMode::Smooth
+                } else {
+                    ScaleFilterMode::Nearest
+                };
+        }
+        if let Some(mode) = outcome.bg_mode {
+            self.state.config.transparent_bg = mode;
+        }
+        if outcome.copy_image {
+            self.copy_image_to_clipboard(ctx);
+        }
+        if outcome.copy_file {
+            self.copy_files_to_clipboard(ctx);
+        }
+        if let Some(preset) = outcome.external_app {
+            self.launch_external_app_preset(ctx, preset);
+        }
+        if outcome.open {
+            self.open_file_dialog(ctx);
+        }
+        if outcome.settings {
+            self.state.show_settings_modal = true;
+            self.fullscreen_chrome_visible = self.state.is_fullscreen;
+        }
+        if outcome.details {
+            let open_details = !self.state.show_details_drawer;
+            self.state.show_details_drawer = open_details;
+            self.state.show_layer_panel = false;
+            self.fullscreen_chrome_visible = self.state.is_fullscreen;
+            self.state.note_activity(now);
+        }
+        if outcome.pen {
+            self.state.show_annotation_bar = !self.state.show_annotation_bar;
+            if self.state.show_annotation_bar {
+                if self.annotate.active_tool == ActiveAnnotationTool::None {
+                    self.annotate.active_tool = ActiveAnnotationTool::Pen;
+                }
+            } else {
+                self.annotate.active_tool = ActiveAnnotationTool::None;
+                self.annotation_drawing = false;
+                self.clear_text_edit_state();
+                self.annotate.pending_stroke.clear();
+            }
+            self.fullscreen_chrome_visible = self.state.is_fullscreen;
+            self.state.note_activity(now);
+        }
+        if outcome.layers {
+            let open_layers = !self.state.show_layer_panel;
+            self.state.show_layer_panel = open_layers;
+            self.state.show_details_drawer = false;
+            self.fullscreen_chrome_visible = self.state.is_fullscreen;
+            self.state.note_activity(now);
+        }
+        (overlay_bottom_y, left_rect.width(), right_rect.width())
+    }
+
+    fn render_file_island(
+        &self,
+        ui: &mut Ui,
+        tokens: &theme::StudioTokens,
+        s: &crate::i18n::UiStrings,
+        video_active: bool,
+        max_name_w: f32,
+        outcome: &mut TopBarOutcome,
+    ) {
+        theme::island_group(ui, tokens, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if theme::icon_button(ui, theme::StudioIcon::FolderOpen, false, None, tokens)
+                .on_hover_text(format!("{} (Ctrl+O)", s.open))
+                .clicked()
+            {
+                outcome.open = true;
+            }
+            if let Some(path) = self.state.current_path.as_ref() {
+                theme::island_divider(ui, tokens);
+                let name = file_name_text(Some(path.as_path()));
+                ui.scope(|ui| {
+                    ui.set_max_width(max_name_w);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&name)
+                                .strong()
+                                .size(12.0)
+                                .color(tokens.text_primary),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(name);
+                });
+            }
+            if !video_active && !self.state.folder.is_empty() {
+                if let Some(index) = self.state.folder.current_index() {
+                    let badge = format!("{}/{}", index + 1, self.state.folder.len());
+                    egui::Frame::NONE
+                        .fill(tokens.hover_bg)
+                        .corner_radius(egui::CornerRadius::same(7))
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(badge)
+                                    .monospace()
+                                    .color(tokens.text_muted)
+                                    .size(11.0),
+                            );
+                        });
+                }
+            }
+        });
+    }
+
+    fn render_studio_island(
+        &self,
+        ui: &mut Ui,
+        tokens: &theme::StudioTokens,
+        s: &crate::i18n::UiStrings,
+        psd_active: bool,
+        outcome: &mut TopBarOutcome,
+    ) {
+        theme::island_group(ui, tokens, |ui| {
+            let pen_active = self.state.show_annotation_bar;
+            if theme::icon_button(
+                ui,
+                theme::StudioIcon::Pen,
+                pen_active,
+                Some(tokens.retake),
+                tokens,
+            )
+            .on_hover_text(s.annotate)
+            .clicked()
+            {
+                outcome.pen = true;
+            }
+            theme::island_divider(ui, tokens);
+            if psd_active
+                && theme::icon_button(
+                    ui,
+                    theme::StudioIcon::Layers,
+                    self.state.show_layer_panel,
+                    None,
+                    tokens,
+                )
+                .on_hover_text(s.layers)
+                .clicked()
+            {
+                outcome.layers = true;
+            }
+            if theme::icon_button(
+                ui,
+                theme::StudioIcon::Details,
+                self.state.show_details_drawer,
+                None,
+                tokens,
+            )
+            .on_hover_text(s.details)
+            .clicked()
+            {
+                outcome.details = true;
+            }
+            theme::island_divider(ui, tokens);
+            if theme::icon_button(
+                ui,
+                theme::StudioIcon::Settings,
+                self.state.show_settings_modal,
+                None,
+                tokens,
+            )
+            .on_hover_text(s.settings)
+            .clicked()
+            {
+                outcome.settings = true;
+            }
+        });
+    }
+
+    fn render_copy_island(
+        &self,
+        ui: &mut Ui,
+        tokens: &theme::StudioTokens,
+        s: &crate::i18n::UiStrings,
+        compact_width: bool,
+        outcome: &mut TopBarOutcome,
+    ) {
+        let matching = if self.state.current_path.is_some() {
+            self.matching_external_apps()
+        } else {
+            Vec::new()
+        };
+        let is_ja = matches!(self.state.config.language, UiLanguage::Ja);
+        theme::island_group(ui, tokens, |ui| {
+            if theme::icon_button(ui, theme::StudioIcon::CopyImage, false, None, tokens)
+                .on_hover_text(s.copy_image)
+                .clicked()
+            {
+                outcome.copy_image = true;
+            }
+            if !compact_width
+                && theme::icon_button(ui, theme::StudioIcon::CopyFile, false, None, tokens)
+                    .on_hover_text(s.copy_file)
+                    .clicked()
+            {
+                outcome.copy_file = true;
+            }
+            theme::island_divider(ui, tokens);
+            let ext_tip = match matching.len() {
+                0 => {
+                    if is_ja {
+                        "外部アプリで開く（設定から登録）".to_owned()
+                    } else {
+                        "Open with external app (configure in Settings)".to_owned()
+                    }
+                }
+                1 => {
+                    if is_ja {
+                        format!("{} で開く", matching[0].name)
+                    } else {
+                        format!("Open with {}", matching[0].name)
+                    }
+                }
+                n => {
+                    if is_ja {
+                        format!("外部アプリで開く（{n}件）")
+                    } else {
+                        format!("Open with external app ({n})")
+                    }
+                }
+            };
+            let ext_btn =
+                theme::icon_button(ui, theme::StudioIcon::ExternalApp, false, None, tokens)
+                    .on_hover_text(ext_tip);
+            match matching.len() {
+                0 => {
+                    if ext_btn.clicked() {
+                        outcome.settings = true;
+                    }
+                }
+                1 => {
+                    if ext_btn.clicked() {
+                        outcome.external_app = Some(matching[0].clone());
+                    }
+                }
+                _ => {
+                    egui::Popup::menu(&ext_btn).show(|ui| {
+                        for preset in &matching {
+                            let label = if is_ja {
+                                format!("{} で開く", preset.name)
+                            } else {
+                                format!("Open with {}", preset.name)
+                            };
+                            if ui.button(label).clicked() {
+                                outcome.external_app = Some(preset.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn render_bg_island(
+        &self,
+        ui: &mut Ui,
+        tokens: &theme::StudioTokens,
+        s: &crate::i18n::UiStrings,
+        outcome: &mut TopBarOutcome,
+    ) {
+        theme::island_group(ui, tokens, |ui| {
+            for (mode, icon, tip) in [
+                (
+                    TransparentBgMode::Checker,
+                    theme::StudioIcon::BgChecker,
+                    s.bg_checker,
+                ),
+                (
+                    TransparentBgMode::White,
+                    theme::StudioIcon::BgWhite,
+                    s.bg_white,
+                ),
+                (
+                    TransparentBgMode::Black,
+                    theme::StudioIcon::BgBlack,
+                    s.bg_black,
+                ),
+                (
+                    TransparentBgMode::Gray,
+                    theme::StudioIcon::BgGray,
+                    s.bg_gray,
+                ),
+            ] {
+                let active = self.state.config.transparent_bg == mode;
+                if theme::icon_button(ui, icon, active, None, tokens)
+                    .on_hover_text(format!("{}: {tip}", s.background))
+                    .clicked()
+                {
+                    outcome.bg_mode = Some(mode);
+                }
+            }
+        });
+    }
+
+    fn render_view_island(
+        &self,
+        ui: &mut Ui,
+        tokens: &theme::StudioTokens,
+        s: &crate::i18n::UiStrings,
+        outcome: &mut TopBarOutcome,
+    ) {
+        theme::island_group(ui, tokens, |ui| {
+            if theme::icon_button(ui, theme::StudioIcon::ZoomOut, false, None, tokens)
+                .on_hover_text(format!("{} − (Alt+Wheel)", s.zoom))
+                .clicked()
+            {
+                outcome.zoom_out = true;
+            }
+            let center_label = if self.state.fit_to_window {
+                s.fit.to_owned()
+            } else {
+                format!("{}%", (self.state.zoom * 100.0).round() as i32)
+            };
+            let center_tip = if self.state.fit_to_window {
+                s.actual_size_context
+            } else {
+                s.fit_context
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(center_label)
+                            .monospace()
+                            .size(11.5)
+                            .color(tokens.text_primary),
+                    )
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(egui::CornerRadius::same(
+                        theme::StudioTokens::CONTROL_RADIUS,
+                    ))
+                    .min_size(egui::vec2(0.0, 24.0)),
+                )
+                .on_hover_text(center_tip)
+                .clicked()
+            {
+                outcome.zoom_center = true;
+            }
+            if theme::icon_button(ui, theme::StudioIcon::ZoomIn, false, None, tokens)
+                .on_hover_text(format!("{} + (Alt+Wheel)", s.zoom))
+                .clicked()
+            {
+                outcome.zoom_in = true;
+            }
+            theme::island_divider(ui, tokens);
+            let pixel = self.state.effective_scale_filter() == ScaleFilterMode::Nearest;
+            let interp_icon = if pixel {
+                theme::StudioIcon::PixelInterp
+            } else {
+                theme::StudioIcon::SmoothInterp
+            };
+            let interp_tip = format!(
+                "{}: {}",
+                s.interpolation,
+                if pixel {
+                    s.interp_pixel
+                } else {
+                    s.interp_smooth
+                }
+            );
+            if theme::icon_button(ui, interp_icon, pixel, None, tokens)
+                .on_hover_text(interp_tip)
+                .clicked()
+            {
+                outcome.interp_clicked = true;
+            }
+        });
+    }
+
+    /// Transient single-row status toast & live export progress spinner:
+    /// bottom-right `Area`, foreground, non-interactive. While an export is
+    /// running, renders a spinning progress pill; once complete, auto-dismisses
+    /// after 1.8 s via one `request_repaint_after` so idle CPU returns to zero.
+    fn show_status_toast(&mut self, ctx: &Context, tokens: &theme::StudioTokens) {
+        if let Some(progress) = self.export_progress.as_ref() {
+            egui::Area::new(egui::Id::new("status_toast"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -14.0))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .movable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(tokens.floating_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, tokens.accent))
+                        .corner_radius(egui::CornerRadius::same(
+                            theme::StudioTokens::CONTROL_RADIUS,
+                        ))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.set_max_width(380.0);
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(14.0).color(tokens.accent));
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(progress)
+                                            .strong()
+                                            .size(12.0)
+                                            .color(tokens.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                });
+            return;
+        }
+        let now = Instant::now();
+        let Some(expires) = self.state.status_expires_at else {
+            return;
+        };
+        if now >= expires {
+            self.state.status_message = None;
+            self.state.status_expires_at = None;
+            return;
+        }
+        let Some(message) = self.state.status_message.clone() else {
+            return;
+        };
+        egui::Area::new(egui::Id::new("status_toast"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -14.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .movable(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(tokens.floating_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                    .corner_radius(egui::CornerRadius::same(
+                        theme::StudioTokens::CONTROL_RADIUS,
+                    ))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_width(380.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(message)
+                                        .size(12.0)
+                                        .color(tokens.text_primary),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+            });
+        let remaining = expires.saturating_duration_since(now);
+        ctx.request_repaint_after(remaining);
+    }
+
+    /// Builds the metadata rows for the unified inspector's 詳細 tab.
+    /// Pure data: no UI, no file I/O — the caller renders it. Video
+    /// StreamInfo carries no codec, rotation, or audio stream data, so
+    /// those fields are marked unavailable rather than invented.
+    fn build_details_data(&self) -> DetailsData {
+        let s = crate::i18n::strings(self.state.config.language);
+        let mut video_rows = Vec::new();
+        let mut loading_video = false;
+        if self.video.active {
+            match self.video.info.as_ref() {
+                Some(info) => {
+                    video_rows.push(MetaRow {
+                        label: s.fps,
+                        value: format!("{}/{}", info.fps.num, info.fps.den),
+                    });
+                    video_rows.push(MetaRow {
+                        label: s.total_frames,
+                        value: self.video.total_frames().to_string(),
+                    });
+                    video_rows.push(MetaRow {
+                        label: s.current_timecode,
+                        value: self.video.format_current_timecode(),
+                    });
+                    video_rows.push(MetaRow {
+                        label: s.current_frame,
+                        value: format!(
+                            "{} / {}",
+                            self.video.current_frame,
+                            self.video.max_frame_index()
+                        ),
+                    });
+                    video_rows.push(MetaRow {
+                        label: s.pixel_format,
+                        value: info.pixel_format.as_str().to_owned(),
+                    });
+                    video_rows.push(MetaRow {
+                        label: s.codec,
+                        value: s.unavailable_backend.to_owned(),
+                    });
+                    video_rows.push(MetaRow {
+                        label: s.rotation,
+                        value: s.unavailable_backend.to_owned(),
+                    });
+                    video_rows.push(MetaRow {
+                        label: s.audio,
+                        value: s.unavailable_backend.to_owned(),
+                    });
+                    if let Some(duration_ns) = info.duration_ns {
+                        video_rows.push(MetaRow {
+                            label: s.duration_ns,
+                            value: duration_ns.to_string(),
+                        });
+                    }
+                }
+                None => loading_video = true,
+            }
+        }
+        let mut image_rows = Vec::new();
+        if let Some(image) = self.state.current_image.as_ref() {
+            let path_text = self.state.current_path.as_deref().map_or_else(
+                || "—".to_owned(),
+                |path| path.to_string_lossy().into_owned(),
+            );
+            image_rows.push(MetaRow {
+                label: s.file,
+                value: file_name_text(self.state.current_path.as_deref()),
+            });
+            image_rows.push(MetaRow {
+                label: s.path,
+                value: path_text,
+            });
+            image_rows.push(MetaRow {
+                label: s.resolution,
+                value: format!("{} × {}", image.buffer.width, image.buffer.height),
+            });
+            image_rows.push(MetaRow {
+                label: s.format,
+                value: image.source_format.clone(),
+            });
+            image_rows.push(MetaRow {
+                label: s.file_size,
+                value: human_bytes(image.file_size_bytes),
+            });
+            image_rows.push(MetaRow {
+                label: s.icc_profile,
+                value: if image.has_icc_profile {
+                    s.icc_yes
+                } else {
+                    s.icc_no
+                }
+                .to_owned(),
+            });
+            image_rows.push(MetaRow {
+                label: s.color_space,
+                value: format!(
+                    "{:?} / {:?} / {:?}",
+                    image.color.matrix, image.color.range, image.color.transfer
+                ),
+            });
+            image_rows.push(MetaRow {
+                label: s.alpha,
+                value: format!("{:?}", image.color.alpha),
+            });
+            image_rows.push(MetaRow {
+                label: s.zoom,
+                value: format!("{:.0}%", self.state.zoom * 100.0),
+            });
+            image_rows.push(MetaRow {
+                label: s.interpolation,
+                value: crate::i18n::scale_filter_name(
+                    self.state.config.language,
+                    self.state.config.scale_filter,
+                )
+                .to_owned(),
+            });
+            if let Some(index) = self.state.folder.current_index() {
+                image_rows.push(MetaRow {
+                    label: s.position,
+                    value: format!("{}/{}", index + 1, self.state.folder.len()),
+                });
+            }
+        }
+        let no_image_text = if self.state.current_image.is_none() {
+            self.state
+                .status_message
+                .clone()
+                .unwrap_or_else(|| s.no_image_loaded.to_owned())
+        } else {
+            s.no_image_loaded.to_owned()
+        };
+        DetailsData {
+            video_rows,
+            loading_video,
+            image_rows,
+            no_image_text,
+        }
+    }
+
+    /// Centered settings modal (min width 440) with grouped sections —
+    /// 表示・言語, キャンバス, ファイル関連付け, 動画バックエンド — and a
+    /// primary save button.
+    fn show_settings_window(&mut self, ctx: &Context, tokens: &theme::StudioTokens) {
+        if !self.state.show_settings_modal {
+            self.settings_draft = SettingsDraft::from_config(&self.state.config);
+        }
+        let s = crate::i18n::strings(self.state.config.language);
+        let mut open = self.state.show_settings_modal;
+        let mut save_clicked = false;
+        let mut close_clicked = false;
+        let mut association_action: Option<AssociationAction> = None;
+        let installing = self.ffmpeg_installing;
+        let mut ffmpeg_download_clicked = false;
+        let mut update_check_clicked = false;
+        let mut language_changed = false;
+        egui::Window::new(s.settings)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .min_width(440.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.strong(
+                            egui::RichText::new(s.settings_display_language)
+                                .color(tokens.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(s.language);
+                            if ui
+                                .radio_value(
+                                    &mut self.settings_draft.language,
+                                    UiLanguage::Ja,
+                                    s.lang_ja,
+                                )
+                                .changed()
+                            {
+                                language_changed = true;
+                            }
+                            if ui
+                                .radio_value(
+                                    &mut self.settings_draft.language,
+                                    UiLanguage::En,
+                                    s.lang_en,
+                                )
+                                .changed()
+                            {
+                                language_changed = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(s.theme);
+                            ui.radio_value(
+                                &mut self.settings_draft.theme,
+                                ThemeMode::System,
+                                s.theme_system,
+                            );
+                            ui.radio_value(
+                                &mut self.settings_draft.theme,
+                                ThemeMode::Dark,
+                                s.theme_dark,
+                            );
+                            ui.radio_value(
+                                &mut self.settings_draft.theme,
+                                ThemeMode::Light,
+                                s.theme_light,
+                            );
+                        });
+                        ui.checkbox(
+                            &mut self.settings_draft.show_full_filename,
+                            s.show_full_filename,
+                        );
+                        ui.add_space(8.0);
+                        ui.strong(
+                            egui::RichText::new(s.settings_canvas).color(tokens.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(s.background);
+                            ui.radio_value(
+                                &mut self.settings_draft.transparent_bg,
+                                TransparentBgMode::Checker,
+                                s.bg_checker,
+                            );
+                            ui.radio_value(
+                                &mut self.settings_draft.transparent_bg,
+                                TransparentBgMode::White,
+                                s.bg_white,
+                            );
+                            ui.radio_value(
+                                &mut self.settings_draft.transparent_bg,
+                                TransparentBgMode::Black,
+                                s.bg_black,
+                            );
+                            ui.radio_value(
+                                &mut self.settings_draft.transparent_bg,
+                                TransparentBgMode::Gray,
+                                s.bg_gray,
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(s.interpolation);
+                            ui.radio_value(
+                                &mut self.settings_draft.scale_filter,
+                                ScaleFilterMode::Smooth,
+                                s.interp_smooth,
+                            );
+                            ui.radio_value(
+                                &mut self.settings_draft.scale_filter,
+                                ScaleFilterMode::Nearest,
+                                s.interp_nearest,
+                            );
+                            ui.radio_value(
+                                &mut self.settings_draft.scale_filter,
+                                ScaleFilterMode::AutoNearestAbove200,
+                                s.interp_auto,
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.strong(
+                            egui::RichText::new(s.settings_file_association)
+                                .color(tokens.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(s.register_default).clicked() {
+                                association_action = Some(AssociationAction::Register);
+                            }
+                            if ui.button(s.unregister).clicked() {
+                                association_action = Some(AssociationAction::Unregister);
+                            }
+                            if ui.button(s.open_system_settings).clicked() {
+                                association_action = Some(AssociationAction::OpenSettings);
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.strong(
+                            egui::RichText::new(s.settings_video_backend)
+                                .color(tokens.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        if self.video_worker_tx.is_some() {
+                            ui.label(s.status_ready);
+                        } else {
+                            ui.label(s.status_not_installed);
+                            let download = ui.add_enabled(
+                                !installing,
+                                egui::Button::new(if installing {
+                                    s.downloading
+                                } else {
+                                    s.download_ffmpeg
+                                }),
+                            );
+                            if download.clicked() {
+                                ffmpeg_download_clicked = true;
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.strong(
+                            egui::RichText::new(s.settings_updates).color(tokens.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "v{}",
+                                    crate::updater::CURRENT_VERSION
+                                ))
+                                .color(tokens.text_muted),
+                            );
+                            let check_btn = ui.add_enabled(
+                                !self.update_checking,
+                                egui::Button::new(if self.update_checking {
+                                    s.checking_updates
+                                } else {
+                                    s.check_updates_now
+                                }),
+                            );
+                            if check_btn.clicked() {
+                                update_check_clicked = true;
+                            }
+                        });
+                        ui.checkbox(
+                            &mut self.settings_draft.auto_check_updates,
+                            s.auto_check_updates,
+                        );
+                        if let Some(ref status) = self.update_status_text {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(status).small().color(tokens.text_muted),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        let is_ja = matches!(self.state.config.language, UiLanguage::Ja);
+                        ui.strong(
+                            egui::RichText::new(if is_ja {
+                                "スクリーンショット保存先 (Alt+I)"
+                            } else {
+                                "Screenshot Save Folder (Alt+I)"
+                            })
+                            .color(tokens.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        let mut browse_screenshot_dir = false;
+                        let default_pic_hint = default_pictures_dir().display().to_string();
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft.screenshot_dir)
+                                    .hint_text(default_pic_hint)
+                                    .desired_width(250.0),
+                            );
+                            if ui
+                                .button(if is_ja { "参照..." } else { "Browse..." })
+                                .clicked()
+                            {
+                                browse_screenshot_dir = true;
+                            }
+                            if !self.settings_draft.screenshot_dir.trim().is_empty()
+                                && ui
+                                    .button(if is_ja { "初期値" } else { "Default" })
+                                    .clicked()
+                            {
+                                self.settings_draft.screenshot_dir.clear();
+                            }
+                        });
+                        if browse_screenshot_dir {
+                            self.open_screenshot_dir_dialog(ctx);
+                        }
+                        ui.add_space(8.0);
+                        ui.strong(
+                            egui::RichText::new(if is_ja {
+                                "外部アプリ連携（拡張子別起動）"
+                            } else {
+                                "External Apps (By Extension)"
+                            })
+                            .color(tokens.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, preset) in
+                            self.settings_draft.external_apps.iter_mut().enumerate()
+                        {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut preset.enabled, "");
+                                ui.strong(&preset.name);
+                                let exts = if preset.file_extensions.is_empty() {
+                                    "*".to_owned()
+                                } else {
+                                    preset.file_extensions.join(", ")
+                                };
+                                ui.label(
+                                    egui::RichText::new(format!("[{exts}]"))
+                                        .small()
+                                        .color(tokens.accent),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&preset.executable)
+                                            .small()
+                                            .color(tokens.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        }
+                        if let Some(idx) = remove_idx {
+                            self.settings_draft.external_apps.remove(idx);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft.new_app_name)
+                                    .hint_text(if is_ja {
+                                        "アプリ名 (例: Photoshop)"
+                                    } else {
+                                        "Name (e.g. Photoshop)"
+                                    })
+                                    .desired_width(135.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft.new_app_exts)
+                                    .hint_text(if is_ja {
+                                        "拡張子 (例: psd, psb)"
+                                    } else {
+                                        "Exts (e.g. psd, psb)"
+                                    })
+                                    .desired_width(135.0),
+                            );
+                        });
+                        let mut browse_exe_clicked = false;
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_draft.new_app_exe)
+                                    .hint_text(if is_ja {
+                                        "実行ファイル (.exe) のパス"
+                                    } else {
+                                        "Executable (.exe) path"
+                                    })
+                                    .desired_width(210.0),
+                            );
+                            if ui
+                                .button(if is_ja { "参照..." } else { "Browse..." })
+                                .clicked()
+                            {
+                                browse_exe_clicked = true;
+                            }
+                            let can_add = !self.settings_draft.new_app_name.trim().is_empty()
+                                && !self.settings_draft.new_app_exe.trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    can_add,
+                                    egui::Button::new(if is_ja { "追加" } else { "Add" }),
+                                )
+                                .clicked()
+                            {
+                                let name = self.settings_draft.new_app_name.trim().to_owned();
+                                let exe = self.settings_draft.new_app_exe.trim().to_owned();
+                                let exts: Vec<String> = self
+                                    .settings_draft
+                                    .new_app_exts
+                                    .split([',', ';', ' '])
+                                    .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+                                    .filter(|e| !e.is_empty())
+                                    .collect();
+                                let id =
+                                    format!("ext-{}", self.settings_draft.external_apps.len() + 1);
+                                self.settings_draft.external_apps.push(ExternalAppPreset {
+                                    id,
+                                    name,
+                                    executable: exe,
+                                    arguments: vec!["{path}".to_owned()],
+                                    enabled: true,
+                                    file_extensions: exts,
+                                    ..ExternalAppPreset::default()
+                                });
+                                self.settings_draft.new_app_name.clear();
+                                self.settings_draft.new_app_exts.clear();
+                                self.settings_draft.new_app_exe.clear();
+                            }
+                        });
+                        if browse_exe_clicked {
+                            self.open_external_app_exe_dialog(ctx);
+                        }
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::primary_button(ui, s.save, tokens).clicked() {
+                                save_clicked = true;
+                            }
+                            if ui.button(s.close).clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+            });
+        if language_changed {
+            // Apply the language immediately so the open window switches
+            // language live; Save persists it through the config save path.
+            self.state.config.language = self.settings_draft.language;
+            ctx.request_repaint();
+        }
+        self.state.show_settings_modal = open;
+        if ffmpeg_download_clicked {
+            self.start_ffmpeg_install(ctx);
+        }
+        if update_check_clicked {
+            self.start_update_check(ctx, true);
+        }
+        if let Some(action) = association_action {
+            self.run_association_action(ctx, action);
+        }
+        if save_clicked {
+            self.save_settings(ctx);
+        }
+        if close_clicked {
+            self.state.show_settings_modal = false;
+        }
+    }
+
+    /// Centered modal shown when a newer GitHub Release is available.
+    fn show_update_modal(&mut self, ctx: &Context, tokens: &theme::StudioTokens) {
+        if !self.update_modal_open {
+            return;
+        }
+        let Some(release) = self.available_update.clone() else {
+            self.update_modal_open = false;
+            return;
+        };
+        let s = crate::i18n::strings(self.state.config.language);
+        let applying = self.update_applying;
+        let mut update_clicked = false;
+        let mut later_clicked = false;
+        let mut skip_clicked = false;
+        egui::Window::new(s.update_modal_title)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .min_width(440.0)
+            .max_width(520.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("v{}", crate::updater::CURRENT_VERSION))
+                            .color(tokens.text_muted),
+                    );
+                    ui.label(egui::RichText::new("→").color(tokens.text_muted));
+                    ui.strong(egui::RichText::new(&release.tag_name).color(tokens.accent));
+                });
+                if !release.title.is_empty() && release.title != release.tag_name {
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(&release.title).color(tokens.text_primary));
+                }
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(tokens.surface_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                    .corner_radius(egui::CornerRadius::same(
+                        theme::StudioTokens::CONTROL_RADIUS,
+                    ))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let notes = if release.body.trim().is_empty() {
+                                    s.update_no_notes
+                                } else {
+                                    release.body.trim()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(notes).color(tokens.text_primary),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    });
+                if let Some(ref err) = self.update_error_text {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(egui::RichText::new(err).color(tokens.retake)).wrap());
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!applying, egui::Button::new(s.update_skip_version))
+                        .clicked()
+                    {
+                        skip_clicked = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let update_label = if applying {
+                            s.update_applying
+                        } else {
+                            s.update_now
+                        };
+                        ui.add_enabled_ui(!applying, |ui| {
+                            if theme::primary_button(ui, update_label, tokens).clicked() {
+                                update_clicked = true;
+                            }
+                        });
+                        if ui
+                            .add_enabled(!applying, egui::Button::new(s.update_later))
+                            .clicked()
+                        {
+                            later_clicked = true;
+                        }
+                    });
+                });
+            });
+        if update_clicked {
+            self.start_update_apply(ctx);
+        }
+        if later_clicked {
+            self.update_modal_open = false;
+        }
+        if skip_clicked {
+            self.skip_available_update(ctx);
+        }
+    }
+
+    /// Modeless, centered prompt shown when a video was requested but no
+    /// FFmpeg backend is available. Offers the managed LGPL download; the
+    /// UI thread never performs any download or extraction work itself.
+    fn show_ffmpeg_prompt_window(&mut self, ctx: &Context) {
+        if !(self.ffmpeg_prompt_open && self.video_worker_tx.is_none()) {
+            return;
+        }
+        let s = crate::i18n::strings(self.state.config.language);
+        let installing = self.ffmpeg_installing;
+        let managed_dir = managed_ffmpeg_dir(&self.config_path);
+        let managed_dir_text = managed_dir.to_string_lossy().into_owned();
+        let mut download_clicked = false;
+        let mut close_clicked = false;
+        egui::Window::new(s.ffmpeg_title)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new(s.ffmpeg_body).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(managed_dir_text).weak()).wrap());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let download = ui.add_enabled(
+                        !installing,
+                        egui::Button::new(if installing {
+                            s.downloading
+                        } else {
+                            s.download_ffmpeg
+                        }),
+                    );
+                    if download.clicked() {
+                        download_clicked = true;
+                    }
+                    if ui.button(s.close).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if download_clicked {
+            self.start_ffmpeg_install(ctx);
+        }
+        if close_clicked {
+            self.ffmpeg_prompt_open = false;
+        }
+    }
+
+    /// Keeps the GPU texture in sync with the current image and the
+    /// effective interpolation filter. Re-uploads only when the image or the
+    /// resolved filter actually changes.
+    fn paint_canvas(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        bg_viewport: Rect,
+        media_viewport: Rect,
+    ) {
+        // Streamed frames win over still images: upload the Arc frame's
+        // rgba8 directly, with no per-frame Vec clone.
+        let (texture, image_size) = if let Some(frame) = self.current_stream_frame.as_ref() {
+            let width = frame.width as usize;
+            let height = frame.height as usize;
+            if width == 0 || height == 0 {
+                (self.placeholder_texture(ctx), None)
+            } else {
+                let desired = self.state.effective_scale_filter();
+                let needs_update = match &self.image_texture {
+                    None => true,
+                    Some(handle) => {
+                        self.texture_dirty
+                            || self.texture_filter != Some(desired)
+                            || handle.size()[0] != width
+                            || handle.size()[1] != height
+                    }
+                };
+                if needs_update {
+                    let pix_fmt = self.stream.as_ref().map(|s| s.info().pixel_format.as_str());
+                    let color_image = video_frame_color_image(frame, pix_fmt);
+                    let options = canvas::texture_options(desired, self.state.zoom);
+                    let same_size = self
+                        .image_texture
+                        .as_ref()
+                        .is_some_and(|handle| handle.size() == [width, height]);
+                    let updated = match self.image_texture.take() {
+                        Some(mut handle) if same_size => {
+                            handle.set(color_image, options);
+                            handle
+                        }
+                        _ => ctx.load_texture("current-image", color_image, options),
+                    };
+                    self.image_texture = Some(updated);
+                    self.texture_filter = Some(desired);
+                    self.texture_dirty = false;
+                }
+                (
+                    self.image_texture
+                        .as_ref()
+                        .expect("image texture created above")
+                        .clone(),
+                    Some((frame.width, frame.height)),
+                )
+            }
+        } else {
+            match &self.state.current_image {
+                Some(image) => {
+                    let width = image.buffer.width as usize;
+                    let height = image.buffer.height as usize;
+                    if width == 0 || height == 0 {
+                        (self.placeholder_texture(ctx), None)
+                    } else {
+                        let desired = self.state.effective_scale_filter();
+                        let needs_update = match &self.image_texture {
+                            None => true,
+                            Some(handle) => {
+                                self.texture_dirty
+                                    || self.texture_filter != Some(desired)
+                                    || handle.size()[0] != width
+                                    || handle.size()[1] != height
+                            }
+                        };
+                        if needs_update {
+                            let color_image = self
+                                .psd_color_image
+                                .as_ref()
+                                .filter(|prepared| prepared.size == [width, height])
+                                .map(|prepared| egui::ImageData::Color(Arc::clone(prepared)))
+                                .unwrap_or_else(|| {
+                                    egui::ImageData::Color(Arc::new(
+                                        egui::ColorImage::from_rgba_unmultiplied(
+                                            [width, height],
+                                            &image.buffer.rgba8,
+                                        ),
+                                    ))
+                                });
+                            let options = canvas::texture_options(desired, self.state.zoom);
+                            let same_size = self
+                                .image_texture
+                                .as_ref()
+                                .is_some_and(|handle| handle.size() == [width, height]);
+                            let updated = match self.image_texture.take() {
+                                Some(mut handle) if same_size => {
+                                    handle.set(color_image, options);
+                                    handle
+                                }
+                                _ => ctx.load_texture("current-image", color_image, options),
+                            };
+                            self.image_texture = Some(updated);
+                            self.texture_filter = Some(desired);
+                            self.texture_dirty = false;
+                        }
+                        (
+                            self.image_texture
+                                .as_ref()
+                                .expect("image texture created above")
+                                .clone(),
+                            Some((image.buffer.width, image.buffer.height)),
+                        )
+                    }
+                }
+                None => (self.placeholder_texture(ctx), None),
+            }
+        };
+        self.canvas.paint_in_rects(
+            ui,
+            &self.state,
+            &texture,
+            bg_viewport,
+            media_viewport,
+            image_size,
+            self.video.active,
+        );
+        if let Some(image_rect) = self.annotation_image_rect(media_viewport) {
+            let selected_for_draw = if self.state.show_annotation_bar
+                && self.annotate.active_tool == ActiveAnnotationTool::Text
+                && self.inline_text_anchor.is_none()
+            {
+                self.selected_text_index
+            } else {
+                None
+            };
+            crate::panels::draw_annotations_overlay(
+                ui.painter(),
+                image_rect,
+                &self.annotate,
+                self.current_frame_index(),
+                self.inline_text_editing_index,
+                selected_for_draw,
+            );
+        }
+    }
+
+    fn placeholder_texture(&mut self, ctx: &Context) -> TextureHandle {
+        if self.placeholder.is_none() {
+            let placeholder = egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0]);
+            self.placeholder =
+                Some(ctx.load_texture("placeholder", placeholder, egui::TextureOptions::default()));
+        }
+        self.placeholder
+            .as_ref()
+            .expect("placeholder texture created above")
+            .clone()
+    }
+
+    /// Schedules the chrome auto-hide deadline while fullscreen chrome is
+    /// pending to disappear. In windowed mode chrome stays visible, so no
+    /// idle timer wakeup is scheduled; idle CPU remains ~0%.
+    fn schedule_chrome_repaint(&self, ctx: &Context) {
+        if !self.state.is_fullscreen || !self.fullscreen_chrome_visible {
+            return;
+        }
+        if self.pointer_over_chrome
+            || self.state.video_scrubbing
+            || self.state.show_details_drawer
+            || self.state.show_settings_modal
+            || self.state.show_annotation_bar
+            || self.state.show_layer_panel
+        {
+            return;
+        }
+        let idle = Duration::from_millis(self.state.config.ui_idle_hide_ms.max(1));
+        let now = Instant::now();
+        let Some(elapsed) = now.checked_duration_since(self.state.last_pointer_activity) else {
+            return;
+        };
+        if elapsed >= idle {
+            return;
+        }
+        if let Some(remaining) = idle.checked_sub(elapsed) {
+            ctx.request_repaint_after(remaining);
+        }
+    }
+
+    /// Schedules the next playback wake from the current video state.
+    /// Paused, scrubbing, loading, and still-image states return `None`
+    /// from `next_wake_delay`, so no repaint is requested while idle.
+    fn schedule_video_repaint(&self, ctx: &Context) {
+        if let Some(delay) = self.video.next_wake_delay() {
+            ctx.request_repaint_after(delay);
+        }
+    }
+
+    /// Batch I (P1): drops the thumbnail worker, cache and texture as soon
+    /// as the active stream session changes (or closes).
+    fn sync_scrub_thumbnail_session(&mut self) {
+        let live = self.stream.as_ref().map(|stream| stream.session_id());
+        if live != self.thumb_session {
+            self.thumb_session = live;
+            self.thumb_worker = None;
+            self.thumb_cache.clear();
+            self.thumb_texture = None;
+            self.thumb_texture_frame = None;
+            self.thumb_debounce.reset();
+        }
+    }
+
+    /// Batch I (P1): hover thumbnail driver. Without a hover this resets the
+    /// debounce and cancels any in-flight thumbnail extraction so the worker
+    /// parks immediately at 0% CPU.
+    fn update_scrub_thumbnail(
+        &mut self,
+        ctx: &Context,
+        tokens: &theme::StudioTokens,
+        hover: Option<ScrubHover>,
+        right_reserve: f32,
+    ) {
+        let hover = hover.filter(|_| !self.video.scrubber_dragging);
+        let (Some(hover), Some(stream)) = (hover, self.stream.clone()) else {
+            self.thumb_debounce.reset();
+            if let Some(worker) = self.thumb_worker.as_ref() {
+                worker.cancel();
+            }
+            return;
+        };
+        let bucket = thumbnail_bucket(hover.frame, self.video.total_frames(), stream.info().fps);
+        if let Some(image) = self.thumb_cache.get(bucket) {
+            self.thumb_debounce.satisfy(bucket);
+            self.set_thumb_texture(ctx, &image);
+        } else {
+            match self.thumb_debounce.observe(Some(bucket), Instant::now()) {
+                DebounceDecision::Idle => {}
+                DebounceDecision::Wait(delay) => ctx.request_repaint_after(delay),
+                DebounceDecision::Fire(target) => {
+                    self.ensure_thumb_worker(ctx, &stream);
+                    if let Some(worker) = self.thumb_worker.as_ref() {
+                        worker.request(target);
+                    }
+                }
+            }
+        }
+        let timecode = self.video.format_timecode_at(hover.frame);
+        crate::panels::show_scrub_thumbnail(
+            ctx,
+            tokens,
+            &hover,
+            self.thumb_texture.as_ref(),
+            &timecode,
+            right_reserve,
+        );
+    }
+
+    /// Lazily spawns the parked thumbnail worker on the first settled hover.
+    fn ensure_thumb_worker(&mut self, ctx: &Context, stream: &StreamingVideoSession) {
+        if self
+            .thumb_worker
+            .as_ref()
+            .is_some_and(|worker| worker.session_id() == stream.session_id())
+        {
+            return;
+        }
+        let tx = self.ui_tx.clone();
+        let repaint = ctx.clone();
+        let deliver: Arc<dyn Fn(ThumbnailImage) + Send + Sync> = Arc::new(move |image| {
+            if tx.send(UiMessage::ScrubThumbnailReady(image)).is_ok() {
+                repaint.request_repaint();
+            }
+        });
+        self.thumb_worker = ThumbnailWorker::spawn_with_color(
+            stream.ffmpeg_path().to_path_buf(),
+            stream.media_path().to_path_buf(),
+            stream.info(),
+            stream.color_info(),
+            stream.session_id(),
+            deliver,
+        )
+        .ok();
+    }
+
+    /// Updates the single thumbnail texture in place (`TextureHandle::set`).
+    fn set_thumb_texture(&mut self, ctx: &Context, image: &ThumbnailImage) {
+        if self.thumb_texture.is_some() && self.thumb_texture_frame == Some(image.frame_index) {
+            return;
+        }
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [image.width as usize, image.height as usize],
+            &image.rgba,
+        );
+        match self.thumb_texture.as_mut() {
+            Some(handle) => handle.set(color, egui::TextureOptions::LINEAR),
+            None => {
+                self.thumb_texture =
+                    Some(ctx.load_texture("scrub_thumbnail", color, egui::TextureOptions::LINEAR));
+            }
+        }
+        self.thumb_texture_frame = Some(image.frame_index);
+    }
+}
+
+impl Drop for StudioViewer {
+    fn drop(&mut self) {
+        // Kill any live ffmpeg children (thumbnail + streaming) immediately
+        // before joining other workers so shutdown never lingers.
+        self.thumb_worker = None;
+        self.thumb_cache.clear();
+        self.stream = None;
+        self.current_stream_frame = None;
+        self.video_worker_tx = None;
+        self.loader.clear_cache();
+        self.loader.shutdown();
+        let _ = self.dir_tx.send(None);
+        // Cleanly stop and join the compositor so no worker outlives the UI.
+        if let Some(queue) = self.psd_worker.take() {
+            queue.shutdown();
+        }
+        if let Some(handle) = self.psd_worker_handle.take() {
+            if handle.join().is_err() {
+                eprintln!("stanish-view: PSD compositor worker panicked during shutdown");
+            }
+        }
+    }
+}
+
+impl eframe::App for StudioViewer {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let system_dark = matches!(ctx.system_theme(), Some(egui::Theme::Dark));
+        let tokens = theme::apply_studio_style_cached(
+            ctx,
+            self.state.config.theme,
+            system_dark,
+            &mut self.style_key,
+        );
+        if !self.update_startup_checked {
+            self.update_startup_checked = true;
+            if self.state.config.auto_check_updates
+                && crate::updater::effective_repo(self.state.config.update_repo.as_deref())
+                    .is_some()
+            {
+                self.start_update_check(ctx, false);
+            }
+        }
+        self.drain_ui_messages(ctx);
+        self.sync_scrub_thumbnail_session();
+        self.tick_video_playback(Instant::now());
+        self.handle_hotkeys(ctx);
+        self.handle_dropped_files(ctx);
+        let fullscreen = self.state.is_fullscreen;
+        self.update_fullscreen_chrome(ctx);
+        let s = crate::i18n::strings(self.state.config.language);
+        // Windowed registration order: top bar -> optional pen sub-toolbar ->
+        // optional video bottom bar -> right inspector -> CentralPanel.
+        // In fullscreen, measured outer rects drive exact inspector offsets.
+        let psd_active = self.psd.document.is_some()
+            || self.psd.stage2_loading
+            || self.state.current_path.as_deref().is_some_and(is_psd_path);
+        let inspector_open =
+            (self.state.show_layer_panel && psd_active) || self.state.show_details_drawer;
+        // In windowed mode, lay out the docked right inspector FIRST so we get
+        // its exact measured outer width (including borders/margins) and snap
+        // all floating islands strictly to its left edge with zero overlap.
+        // Fixed minimum width for the left file island ("開く" + truncated name +
+        // folder badge) so MinInnerSize and inspector max-width never oscillate.
+        const MIN_LEFT_ISLAND_W: f32 = 188.0;
+        let mut right_reserve = 0.0_f32;
+        if !fullscreen && inspector_open {
+            let details = self.build_details_data();
+            let dynamic_inspector_max = if self.last_top_right_width > 0.0 {
+                let min_top_bar_w = MIN_LEFT_ISLAND_W + self.last_top_right_width + 36.0;
+                (ctx.screen_rect().width() - min_top_bar_w).clamp(
+                    theme::StudioTokens::INSPECTOR_MIN_WIDTH,
+                    theme::StudioTokens::INSPECTOR_MAX_WIDTH,
+                )
+            } else {
+                theme::StudioTokens::INSPECTOR_MAX_WIDTH
+            };
+            let (tab_click, actions, outer_w) = crate::panels::show_unified_inspector(
+                ctx,
+                &mut self.psd,
+                self.state.show_layer_panel,
+                &details,
+                s,
+                &tokens,
+                crate::panels::UnifiedInspectorLayout {
+                    docked: true,
+                    top_offset: 0.0,
+                    bottom_offset: 0.0,
+                    max_width: dynamic_inspector_max,
+                },
+            );
+            right_reserve = outer_w;
+            if let Some(is_layers) = tab_click {
+                self.state.show_layer_panel = is_layers;
+                self.state.show_details_drawer = !is_layers;
+                self.state.note_activity(Instant::now());
+            }
+            for action in actions {
+                self.handle_layer_action(action);
+            }
+        }
+        let mut fs_top_edge = 0.0_f32;
+        let mut fs_bottom_edge = 0.0_f32;
+        let mut scrub_hover: Option<ScrubHover> = None;
+        if !fullscreen || self.fullscreen_chrome_visible {
+            let (top_y, _left_w, right_w) = self.show_chrome(ctx, &tokens, right_reserve);
+            fs_top_edge = top_y;
+            if right_w > 0.0 {
+                self.last_top_right_width = right_w;
+            }
+            // Dynamically clamp OS window minimum width so the left and right
+            // floating islands never collide even with the inspector open.
+            if !fullscreen && right_w > 0.0 {
+                let required_min_w = (MIN_LEFT_ISLAND_W + right_w + 36.0 + right_reserve)
+                    .ceil()
+                    .max(640.0);
+                if (required_min_w - self.last_min_inner_width).abs() > 2.0 {
+                    self.last_min_inner_width = required_min_w;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                        required_min_w,
+                        400.0,
+                    )));
+                    // If opening the inspector made the current window narrower
+                    // than required_min_w, expand the window once to fit cleanly.
+                    let screen = ctx.screen_rect();
+                    if inspector_open && screen.width() + 2.0 < required_min_w {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                            required_min_w,
+                            screen.height().max(400.0),
+                        )));
+                    }
+                }
+            }
+            if self.state.show_annotation_bar {
+                let annotated_count = if self.video.active {
+                    self.annotated_frame_indices().len()
+                } else {
+                    0
+                };
+                let (actions, pen_bottom_y, pen_hovered) = crate::panels::show_annotation_bar(
+                    ctx,
+                    &mut self.annotate,
+                    s,
+                    &tokens,
+                    right_reserve,
+                    fs_top_edge,
+                    self.video.active,
+                    annotated_count,
+                );
+                if pen_hovered {
+                    self.pointer_over_chrome = true;
+                }
+                fs_top_edge = pen_bottom_y;
+                for action in actions {
+                    self.handle_annotation_action(ctx, action);
+                }
+            }
+            if self.video.active {
+                let annotation_ticks: Vec<u64> = self
+                    .annotate
+                    .doc
+                    .items
+                    .iter()
+                    .map(|item| item.start)
+                    .collect();
+                let data = crate::panels::BottomBarData {
+                    video_active: true,
+                    video_loading: self.video.loading,
+                    annotation_ticks: &annotation_ticks,
+                };
+                let (actions, hovered, bottom_reserve, hover) = crate::panels::show_bottom_bar(
+                    ctx,
+                    &self.video,
+                    s,
+                    &tokens,
+                    &data,
+                    right_reserve,
+                );
+                scrub_hover = hover;
+                if hovered {
+                    self.pointer_over_chrome = true;
+                }
+                fs_bottom_edge = bottom_reserve;
+                for action in actions {
+                    self.handle_video_action(action);
+                }
+            }
+        }
+        self.update_scrub_thumbnail(ctx, &tokens, scrub_hover, right_reserve);
+        self.show_status_toast(ctx, &tokens);
+        // In fullscreen the inspector is a foreground overlay below the top islands.
+        let fs_inspector_open =
+            (self.state.show_layer_panel && psd_active) || self.state.show_details_drawer;
+        if fullscreen && fs_inspector_open {
+            let details = self.build_details_data();
+            let (tab_click, actions, _) = crate::panels::show_unified_inspector(
+                ctx,
+                &mut self.psd,
+                self.state.show_layer_panel,
+                &details,
+                s,
+                &tokens,
+                crate::panels::UnifiedInspectorLayout {
+                    docked: false,
+                    top_offset: fs_top_edge,
+                    bottom_offset: fs_bottom_edge,
+                    max_width: theme::StudioTokens::INSPECTOR_MAX_WIDTH,
+                },
+            );
+            if let Some(is_layers) = tab_click {
+                self.state.show_layer_panel = is_layers;
+                self.state.show_details_drawer = !is_layers;
+                self.fullscreen_chrome_visible = self.state.is_fullscreen;
+                self.state.note_activity(Instant::now());
+            }
+            for action in actions {
+                self.handle_layer_action(action);
+            }
+        }
+        self.show_settings_window(ctx, &tokens);
+        self.show_ffmpeg_prompt_window(ctx);
+        self.show_update_modal(ctx, &tokens);
+        self.show_sequence_export_modal(ctx, &tokens);
+        let dark = match self.state.config.theme {
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+            ThemeMode::System => system_dark,
+        };
+        let canvas_bg = canvas::background_color(self.state.config.transparent_bg, dark);
+        let central = egui::CentralPanel::default().frame(egui::Frame::NONE.fill(canvas_bg));
+        let mut menu_actions: Vec<ChromeAction> = Vec::new();
+        let pointer_over_inline_text = self
+            .inline_text_rect
+            .zip(ctx.pointer_hover_pos())
+            .is_some_and(|(rect, pos)| rect.contains(pos));
+        let pointer_blocked = self.pointer_over_chrome
+            || pointer_over_inline_text
+            || self.state.video_scrubbing
+            || self.state.show_settings_modal
+            || self.update_modal_open
+            || self.sequence_export_modal_open
+            || ctx.is_using_pointer();
+        let mut canvas_viewport = Rect::NOTHING;
+        let response = central.show(ctx, |ui| {
+            let full_viewport = ui.max_rect();
+            // In windowed mode, frame media cleanly between the floating top
+            // islands and bottom video island while keeping the full-bleed
+            // canvas background edge-to-edge (zero underlay bars).
+            let viewport = if !fullscreen {
+                let top_inset = if fs_top_edge > 0.0 {
+                    (fs_top_edge - full_viewport.min.y + 8.0).max(0.0)
+                } else {
+                    0.0
+                };
+                let bottom_inset = if self.video.active && fs_bottom_edge > 0.0 {
+                    (fs_bottom_edge + 8.0).max(0.0)
+                } else {
+                    0.0
+                };
+                let min_y = (full_viewport.min.y + top_inset).min(full_viewport.max.y - 40.0);
+                let max_y = (full_viewport.max.y - bottom_inset).max(min_y + 40.0);
+                egui::Rect::from_min_max(
+                    egui::pos2(full_viewport.min.x, min_y),
+                    egui::pos2(full_viewport.max.x, max_y),
+                )
+            } else {
+                full_viewport
+            };
+            let annotation_active =
+                self.state.show_annotation_bar && self.annotate.is_tool_active();
+            if pointer_blocked {
+                self.canvas.cancel_drag();
+            } else {
+                if annotation_active {
+                    self.handle_annotation_input(ui, viewport);
+                }
+                let input = self.canvas.handle_input_with_annotation(
+                    ui,
+                    &mut self.state,
+                    viewport,
+                    annotation_active,
+                );
+                if input.folder_step != 0 {
+                    self.navigate(ctx, input.folder_step);
+                }
+                // Single click toggles playback only for an active video and
+                // no active annotation tool; a double click toggles
+                // fullscreen and reverts the first click's toggle, so the
+                // playback state survives the gesture.
+                if input.single_click && self.video.active && !annotation_active {
+                    self.toggle_video_play_pause();
+                    self.state.note_activity(Instant::now());
+                }
+                if input.fullscreen {
+                    if input.revert_single_click && self.video.active && !annotation_active {
+                        self.toggle_video_play_pause();
+                    }
+                    self.toggle_fullscreen(ctx);
+                }
+            }
+            canvas_viewport = viewport;
+            self.paint_canvas(ui, ctx, full_viewport, viewport);
+        });
+        if canvas_viewport != Rect::NOTHING {
+            self.show_inline_text_editor(ctx, &tokens, canvas_viewport);
+        }
+        // Canvas right-click menu: image copy, file copy, external apps,
+        // separator, then fit / 100% / fullscreen.
+        let matching_external_apps = self.matching_external_apps();
+        let mut launch_preset: Option<ExternalAppPreset> = None;
+        response.response.context_menu(|ui| {
+            if ui.button(s.copy_image).clicked() {
+                menu_actions.push(ChromeAction::CopyImage);
+            }
+            if ui.button(s.copy_file).clicked() {
+                menu_actions.push(ChromeAction::CopyFile);
+            }
+            if !matching_external_apps.is_empty() && self.state.current_path.is_some() {
+                ui.separator();
+                for preset in &matching_external_apps {
+                    let label = if matches!(self.state.config.language, UiLanguage::Ja) {
+                        format!("{} で開く", preset.name)
+                    } else {
+                        format!("Open with {}", preset.name)
+                    };
+                    if ui.button(label).clicked() {
+                        launch_preset = Some(preset.clone());
+                    }
+                }
+            }
+            ui.separator();
+            if ui.button(s.fit_context).clicked() {
+                menu_actions.push(ChromeAction::Fit);
+            }
+            if ui.button(s.actual_size_context).clicked() {
+                menu_actions.push(ChromeAction::ActualSize);
+            }
+            if ui.button(s.fullscreen).clicked() {
+                menu_actions.push(ChromeAction::Fullscreen);
+            }
+        });
+        if let Some(preset) = launch_preset {
+            self.launch_external_app_preset(ctx, preset);
+        }
+        for action in menu_actions {
+            match action {
+                ChromeAction::CopyImage => self.copy_image_to_clipboard(ctx),
+                ChromeAction::CopyFile => self.copy_files_to_clipboard(ctx),
+                ChromeAction::Fit => {
+                    self.state.reset_view();
+                    self.state.note_activity(Instant::now());
+                }
+                ChromeAction::ActualSize => {
+                    self.state.set_actual_size();
+                    self.state.note_activity(Instant::now());
+                }
+                ChromeAction::Fullscreen => self.toggle_fullscreen(ctx),
+            }
+        }
+        self.schedule_chrome_repaint(ctx);
+        self.schedule_video_repaint(ctx);
+    }
+}
+
+/// Formats the current system time as `YYYYMMDD_HHMMSS` (UTC) without
+/// external date/time dependencies.
+fn screenshot_timestamp_compact() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}_{hour:02}{min:02}{sec:02}")
+}
+
+/// Builds a registry binding string such as `Ctrl+Shift+C` or `Alt+Enter`.
+/// `Modifiers::command` is the Ctrl key on Windows and Linux.
+fn key_binding(key: egui::Key, modifiers: egui::Modifiers) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if modifiers.command {
+        parts.push("Ctrl".to_owned());
+    }
+    if modifiers.alt {
+        parts.push("Alt".to_owned());
+    }
+    if modifiers.shift {
+        parts.push("Shift".to_owned());
+    }
+    let key_name = match key {
+        egui::Key::ArrowRight => "Right",
+        egui::Key::ArrowLeft => "Left",
+        egui::Key::ArrowUp => "Up",
+        egui::Key::ArrowDown => "Down",
+        egui::Key::Space => "Space",
+        egui::Key::Enter => "Enter",
+        egui::Key::Tab => "Tab",
+        _ => key.name(),
+    };
+    parts.push(key_name.to_owned());
+    parts.join("+")
+}
+
+fn file_name_text(path: Option<&Path>) -> String {
+    match path {
+        Some(path) => path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+        None => "—".to_owned(),
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 1usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use viewer_core::command::CommandRegistry;
+
+    fn assert_binding(
+        registry: &CommandRegistry,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+        expected: &str,
+    ) {
+        let binding = key_binding(key, modifiers);
+        assert_eq!(
+            registry
+                .find_by_binding(&binding)
+                .map(|meta| meta.id.as_str()),
+            Some(expected),
+            "unexpected command for {binding}"
+        );
+    }
+
+    #[test]
+    fn pixel_format_has_alpha_classifies_opaque_and_alpha_streams() {
+        assert!(!pixel_format_has_alpha("yuv420p"));
+        assert!(!pixel_format_has_alpha("nv12"));
+        assert!(!pixel_format_has_alpha("p010le"));
+        assert!(!pixel_format_has_alpha("yuv444p10le"));
+        assert!(pixel_format_has_alpha("yuva420p"));
+        assert!(pixel_format_has_alpha("rgba"));
+        assert!(pixel_format_has_alpha("bgra"));
+        assert!(pixel_format_has_alpha("gbrap"));
+    }
+
+    #[test]
+    fn select_renderer_is_case_insensitive_for_glow() {
+        assert!(matches!(
+            select_renderer(Some("glow")),
+            eframe::Renderer::Glow
+        ));
+        assert!(matches!(
+            select_renderer(Some("GLOW")),
+            eframe::Renderer::Glow
+        ));
+        assert!(matches!(
+            select_renderer(Some("Glow")),
+            eframe::Renderer::Glow
+        ));
+    }
+
+    #[test]
+    fn select_renderer_defaults_to_wgpu() {
+        assert!(matches!(select_renderer(None), eframe::Renderer::Wgpu));
+        assert!(matches!(
+            select_renderer(Some("other")),
+            eframe::Renderer::Wgpu
+        ));
+        assert!(matches!(
+            select_renderer(Some("wgpu")),
+            eframe::Renderer::Wgpu
+        ));
+        assert!(matches!(select_renderer(Some("")), eframe::Renderer::Wgpu));
+    }
+
+    #[test]
+    fn key_bindings_hit_default_commands() {
+        let registry = CommandRegistry::default();
+        assert_binding(
+            &registry,
+            egui::Key::ArrowRight,
+            egui::Modifiers::default(),
+            "mpc-be.seek_forward",
+        );
+        assert_binding(
+            &registry,
+            egui::Key::ArrowLeft,
+            egui::Modifiers::default(),
+            "mpc-be.seek_back",
+        );
+        assert_binding(
+            &registry,
+            egui::Key::C,
+            egui::Modifiers {
+                command: true,
+                ..egui::Modifiers::default()
+            },
+            "mpc-be.copy_image",
+        );
+        assert_binding(
+            &registry,
+            egui::Key::C,
+            egui::Modifiers {
+                command: true,
+                shift: true,
+                ..egui::Modifiers::default()
+            },
+            "mpc-be.copy_files",
+        );
+        assert_binding(
+            &registry,
+            egui::Key::Enter,
+            egui::Modifiers {
+                alt: true,
+                ..egui::Modifiers::default()
+            },
+            "mpc-be.fullscreen",
+        );
+        assert_binding(
+            &registry,
+            egui::Key::N,
+            egui::Modifiers::default(),
+            "mpc-be.interpolation_toggle",
+        );
+        assert_binding(
+            &registry,
+            egui::Key::Tab,
+            egui::Modifiers::default(),
+            "mpc-be.details_panel",
+        );
+        assert_binding(
+            &registry,
+            egui::Key::E,
+            egui::Modifiers::default(),
+            "mpc-be.external_app",
+        );
+    }
+
+    fn empty_psd_document() -> PsdDocument {
+        PsdDocument {
+            header: media_psd::PsdHeader {
+                width: 1,
+                height: 1,
+                channels: 3,
+                depth: 8,
+                color_mode: 3,
+            },
+            layers: Vec::new(),
+            composite_preview: None,
+            icc_profile: None,
+        }
+    }
+
+    #[test]
+    fn psd_queue_coalesces_pending_requests_and_supersedes_active_result() {
+        let queue = PsdCompositorQueue::default();
+        let session = SessionId::new(42);
+        assert!(queue.set_document(session, Arc::new(PreparedPsd::new(empty_psd_document()))));
+        assert!(queue.recomposite(session, 1, vec![(true, 255)]));
+        let (active_session, active_revision, active_overrides, _) =
+            queue.next_request().expect("first request");
+        assert_eq!((active_session, active_revision), (session, 1));
+        assert_eq!(active_overrides, vec![(true, 255)]);
+
+        // These replace one slot rather than forming an mpsc backlog.
+        assert!(queue.recomposite(session, 2, vec![(false, 255)]));
+        assert!(queue.recomposite(session, 3, vec![(true, 128)]));
+        assert!(queue.is_superseded(session, active_revision));
+        let (next_session, next_revision, next_overrides, _) =
+            queue.next_request().expect("latest request");
+        assert_eq!((next_session, next_revision), (session, 3));
+        assert_eq!(next_overrides, vec![(true, 128)]);
+        assert!(!queue.is_superseded(session, next_revision));
+        queue.shutdown();
+        assert!(queue.next_request().is_none());
+    }
+
+    #[test]
+    fn psd_queue_clear_document_releases_document_and_pending() {
+        // Batch F (P0-2): opening another file must drop the stored
+        // PreparedPsd so its layer pixels are not retained.
+        let queue = PsdCompositorQueue::default();
+        let session = SessionId::new(44);
+        let prepared = Arc::new(PreparedPsd::new(empty_psd_document()));
+        assert!(queue.set_document(session, Arc::clone(&prepared)));
+        assert!(queue.recomposite(session, 1, vec![(true, 255)]));
+        queue.discard(session, 0);
+        assert_eq!(Arc::strong_count(&prepared), 2);
+        queue.clear_document();
+        assert_eq!(Arc::strong_count(&prepared), 1);
+        {
+            let state = queue.lock_state();
+            assert!(state.document.is_none());
+            assert!(state.pending.is_none());
+            assert!(state.discard_watermarks.is_empty());
+        }
+        queue.shutdown();
+    }
+
+    #[test]
+    fn psd_queue_discard_barrier_keeps_only_later_edits() {
+        let queue = PsdCompositorQueue::default();
+        let session = SessionId::new(43);
+        assert!(queue.set_document(session, Arc::new(PreparedPsd::new(empty_psd_document()))));
+        assert!(queue.recomposite(session, 4, vec![(true, 255)]));
+        let (_, active_revision, _, _) = queue.next_request().expect("active request");
+        queue.discard(session, active_revision);
+        assert!(queue.is_superseded(session, active_revision));
+
+        // A queued edit at the reset barrier is removed; a later edit survives.
+        assert!(queue.recomposite(session, 5, vec![(true, 255)]));
+        queue.discard(session, 5);
+        assert!(queue.lock_state().pending.is_none());
+        assert!(queue.recomposite(session, 6, vec![(true, 255)]));
+        let (_, revision, _, _) = queue.next_request().expect("later edit");
+        assert_eq!(revision, 6);
+        queue.shutdown();
+    }
+}

@@ -1,0 +1,19 @@
+// Windows icon resources embedded into stanish-view.exe.
+// Resource IDs MUST stay in sync with
+// `crates/external-bridge/src/platform/win_assoc.rs::icon_resource_id`
+// and `installer/StAnishView.iss`.
+
+1   ICON "app.ico"
+101 ICON "ext_png.ico"
+102 ICON "ext_jpg.ico"
+103 ICON "ext_webp.ico"
+104 ICON "ext_gif.ico"
+105 ICON "ext_bmp.ico"
+106 ICON "ext_tga.ico"
+107 ICON "ext_tif.ico"
+108 ICON "ext_psd.ico"
+109 ICON "ext_mp4.ico"
+110 ICON "ext_mov.ico"
+111 ICON "ext_mkv.ico"
+112 ICON "ext_webm.ico"
+113 ICON "ext_avi.ico"

@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/viewer-core",
+    "crates/external-bridge",
+    "crates/media-image",
+    "crates/media-annotate",
+    "crates/media-psd",
+    "crates/media-video",
+    "crates/viewer-app",
+]
+resolver = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

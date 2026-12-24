@@ -1,0 +1,661 @@
+#![forbid(unsafe_code)]
+//! Zero-dependency GitHub Releases update checker and self-updater.
+//!
+//! All network and process work runs strictly on background threads spawned by
+//! `app.rs` (AGENTS.md invariant #1: 0% idle CPU, non-blocking UI thread).
+//!
+//! To enable automatic updates once your GitHub repository is created, either:
+//! 1. Set [`GITHUB_OWNER`] below (and rebuild), or
+//! 2. Set `update_repo = "owner/repo"` in `config.toml`.
+
+use std::path::{Path, PathBuf};
+
+/// GitHub repository owner.
+pub const GITHUB_OWNER: &str = "Eochang-PM";
+
+/// GitHub repository name.
+pub const GITHUB_REPO: &str = "stanish-view";
+
+/// Compile-time application version from `Cargo.toml`.
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Parsed `major.minor.patch` semantic version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+/// How the running binary was installed, used to pick the matching update asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallMode {
+    /// Installed via Inno Setup (`unins000.exe` present next to the EXE).
+    Installer,
+    /// Standalone portable executable.
+    Portable,
+}
+
+/// One downloadable release artifact from GitHub Releases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+}
+
+/// Metadata for a newer GitHub Release.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub tag_name: String,
+    pub version: String,
+    pub title: String,
+    pub body: String,
+    pub html_url: String,
+    pub installer_asset: Option<ReleaseAsset>,
+    pub portable_asset: Option<ReleaseAsset>,
+    pub checksum_url: Option<String>,
+}
+
+/// Result of checking GitHub Releases for a newer version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    /// Neither [`GITHUB_OWNER`] nor `config.update_repo` is configured yet.
+    NotConfigured,
+    /// Running version is already equal to or newer than the latest release.
+    UpToDate { latest_tag: String },
+    /// A newer release is available.
+    Available(Box<ReleaseInfo>),
+}
+
+/// Result of downloading and starting an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateApplyOutcome {
+    /// Installer or portable swapper has been launched; app should exit cleanly.
+    RestartPending,
+    /// No direct binary asset was found; opened the release page in the browser.
+    OpenedReleasePage,
+}
+
+/// Resolves `"owner/repo"` from `override_repo` (in `config.toml`) or the
+/// compile-time [`GITHUB_OWNER`] / [`GITHUB_REPO`] constants.
+/// Returns `None` when still unconfigured (dummy state).
+pub fn effective_repo(override_repo: Option<&str>) -> Option<String> {
+    if let Some(raw) = override_repo {
+        let trimmed = raw.trim();
+        if is_valid_owner_repo(trimmed) {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let owner = GITHUB_OWNER.trim();
+    let repo = GITHUB_REPO.trim();
+    if !owner.is_empty() && !repo.is_empty() {
+        let combined = format!("{owner}/{repo}");
+        if is_valid_owner_repo(&combined) {
+            return Some(combined);
+        }
+    }
+    None
+}
+
+fn is_valid_owner_repo(value: &str) -> bool {
+    let Some((owner, repo)) = value.split_once('/') else {
+        return false;
+    };
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return false;
+    }
+    owner
+        .chars()
+        .chain(repo.chars())
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Parses `"v1.2.3"`, `"1.2.3"`, or `"v1.2.3-rc.1"` into [`SemVer`].
+pub fn parse_semver(tag: &str) -> Option<SemVer> {
+    let stripped = tag.trim().trim_start_matches(['v', 'V']);
+    let core = stripped.split(['-', '+']).next().unwrap_or(stripped);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+    })
+}
+
+/// Returns `true` strictly when `latest` is a higher `major.minor.patch` than `current`.
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+/// Detects whether the current executable lives in an Inno Setup install folder.
+pub fn detect_install_mode(current_exe: &Path) -> InstallMode {
+    if let Some(dir) = current_exe.parent() {
+        if dir.join("unins000.exe").exists() {
+            return InstallMode::Installer;
+        }
+    }
+    InstallMode::Portable
+}
+
+/// Looks up the expected lowercase hex SHA-256 for `filename` inside a standard
+/// `SHA256SUMS.txt` (`<hash>  <filename>` or `<hash> *<filename>`).
+pub fn lookup_sha256_in_sums(sums_text: &str, filename: &str) -> Option<String> {
+    let target = filename.to_ascii_lowercase();
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let rest = parts.next()?;
+        let entry_name = rest.trim_start_matches('*').to_ascii_lowercase();
+        if entry_name == target && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Parses the line-oriented key=value payload emitted by the Windows helper script.
+pub fn parse_release_payload(payload: &str) -> Result<ReleaseInfo, String> {
+    let mut tag_name = String::new();
+    let mut title = String::new();
+    let mut html_url = String::new();
+    let mut installer_name = String::new();
+    let mut installer_url = String::new();
+    let mut portable_name = String::new();
+    let mut portable_url = String::new();
+    let mut checksum_url = String::new();
+    let mut body_b64 = String::new();
+
+    for line in payload.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let val = val.trim();
+        match key.trim() {
+            "TAG" => tag_name = val.to_owned(),
+            "TITLE" => title = val.to_owned(),
+            "HTML_URL" => html_url = val.to_owned(),
+            "INSTALLER_NAME" => installer_name = val.to_owned(),
+            "INSTALLER_URL" => installer_url = val.to_owned(),
+            "PORTABLE_NAME" => portable_name = val.to_owned(),
+            "PORTABLE_URL" => portable_url = val.to_owned(),
+            "CHECKSUM_URL" => checksum_url = val.to_owned(),
+            "BODY_B64" => body_b64 = val.to_owned(),
+            _ => {}
+        }
+    }
+
+    if tag_name.is_empty() {
+        return Err("GitHub release response did not contain a tag name".to_owned());
+    }
+    let version = tag_name.trim_start_matches(['v', 'V']).to_owned();
+    let body = if body_b64.is_empty() {
+        String::new()
+    } else {
+        decode_base64_utf8(&body_b64).unwrap_or_default()
+    };
+
+    let installer_asset = if !installer_name.is_empty() && !installer_url.is_empty() {
+        Some(ReleaseAsset {
+            name: installer_name,
+            download_url: installer_url,
+        })
+    } else {
+        None
+    };
+    let portable_asset = if !portable_name.is_empty() && !portable_url.is_empty() {
+        Some(ReleaseAsset {
+            name: portable_name,
+            download_url: portable_url,
+        })
+    } else {
+        None
+    };
+
+    Ok(ReleaseInfo {
+        tag_name,
+        version,
+        title,
+        body,
+        html_url,
+        installer_asset,
+        portable_asset,
+        checksum_url: (!checksum_url.is_empty()).then_some(checksum_url),
+    })
+}
+
+/// Minimal zero-dependency RFC 4648 base64 decoder for UTF-8 release notes.
+pub fn decode_base64_utf8(input: &str) -> Result<String, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_owned());
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for chunk in cleaned.as_chunks::<4>().0 {
+        let a = val(chunk[0]).ok_or_else(|| "invalid base64 byte".to_owned())?;
+        let b = val(chunk[1]).ok_or_else(|| "invalid base64 byte".to_owned())?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).ok_or_else(|| "invalid base64 byte".to_owned())?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).ok_or_else(|| "invalid base64 byte".to_owned())?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("invalid UTF-8 in release notes: {e}"))
+}
+
+/// Checks GitHub Releases for the latest release of `repo` (`"owner/repo"`).
+/// Call only from a background thread.
+pub fn check_latest_release(repo: Option<&str>) -> Result<UpdateCheckOutcome, String> {
+    let Some(repo) = repo else {
+        return Ok(UpdateCheckOutcome::NotConfigured);
+    };
+    if !is_valid_owner_repo(repo) {
+        return Err(format!("invalid update_repo format: {repo}"));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let user_agent = format!("StAnishView/{CURRENT_VERSION}");
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$headers = @{ 'User-Agent' = $env:SVS_UA; 'Accept' = 'application/vnd.github+json' }
+$rel = Invoke-RestMethod -Uri $env:SVS_URL -Headers $headers -TimeoutSec 15
+$inst = $rel.assets | Where-Object { $_.name -match 'Setup.*\.exe$' } | Select-Object -First 1
+$port = $rel.assets | Where-Object { $_.name -match 'portable.*\.zip$' } | Select-Object -First 1
+$sums = $rel.assets | Where-Object { $_.name -ieq 'SHA256SUMS.txt' } | Select-Object -First 1
+$bodyText = if ($null -ne $rel.body) { [string]$rel.body } else { '' }
+$bodyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($bodyText))
+"TAG=$($rel.tag_name)"
+"TITLE=$($rel.name)"
+"HTML_URL=$($rel.html_url)"
+"INSTALLER_NAME=$(if ($inst) { $inst.name } else { '' })"
+"INSTALLER_URL=$(if ($inst) { $inst.browser_download_url } else { '' })"
+"PORTABLE_NAME=$(if ($port) { $port.name } else { '' })"
+"PORTABLE_URL=$(if ($port) { $port.browser_download_url } else { '' })"
+"CHECKSUM_URL=$(if ($sums) { $sums.browser_download_url } else { '' })"
+"BODY_B64=$bodyB64"
+"#;
+
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .env("SVS_URL", &api_url)
+            .env("SVS_UA", &user_agent)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("failed to run update check: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = stderr.lines().next().unwrap_or("request failed").trim();
+            return Err(format!("update check failed: {msg}"));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let release = parse_release_payload(&stdout)?;
+        if is_newer_version(CURRENT_VERSION, &release.tag_name) {
+            Ok(UpdateCheckOutcome::Available(Box::new(release)))
+        } else {
+            Ok(UpdateCheckOutcome::UpToDate {
+                latest_tag: release.tag_name,
+            })
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = repo;
+        Err("in-app updates are currently supported on Windows".to_owned())
+    }
+}
+
+/// Downloads the matching release asset, verifies SHA-256 when `SHA256SUMS.txt`
+/// is provided, and launches the silent installer or portable swapper.
+/// Call only from a background thread.
+pub fn download_and_apply_update(
+    release: &ReleaseInfo,
+    mode: InstallMode,
+    current_exe: &Path,
+) -> Result<UpdateApplyOutcome, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let chosen = match mode {
+            InstallMode::Installer => release
+                .installer_asset
+                .as_ref()
+                .or(release.portable_asset.as_ref()),
+            InstallMode::Portable => release
+                .portable_asset
+                .as_ref()
+                .or(release.installer_asset.as_ref()),
+        };
+
+        let Some(asset) = chosen else {
+            if !release.html_url.is_empty() {
+                let _ = std::process::Command::new("cmd.exe")
+                    .args(["/C", "start", "", &release.html_url])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+                return Ok(UpdateApplyOutcome::OpenedReleasePage);
+            }
+            return Err("no downloadable Windows asset found in this release".to_owned());
+        };
+
+        let work_dir = make_update_temp_dir(&release.version)?;
+        let asset_path = work_dir.join(&asset.name);
+
+        run_curl_download(&asset.download_url, &asset_path)?;
+
+        // Verify SHA-256 against SHA256SUMS.txt when available in the release.
+        if let Some(ref sums_url) = release.checksum_url {
+            let sums_path = work_dir.join("SHA256SUMS.txt");
+            run_curl_download(sums_url, &sums_path)?;
+            let sums_text = std::fs::read_to_string(&sums_path)
+                .map_err(|e| format!("failed to read SHA256SUMS.txt: {e}"))?;
+            if let Some(expected) = lookup_sha256_in_sums(&sums_text, &asset.name) {
+                let actual = compute_file_sha256_windows(&asset_path)?;
+                if actual != expected {
+                    let _ = std::fs::remove_file(&asset_path);
+                    return Err(format!(
+                        "SHA-256 verification failed for {} (expected {expected}, got {actual})",
+                        asset.name
+                    ));
+                }
+            }
+        }
+
+        let lower_name = asset.name.to_ascii_lowercase();
+        if lower_name.ends_with(".exe") {
+            std::process::Command::new(&asset_path)
+                .args(["/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+                .spawn()
+                .map_err(|e| format!("failed to launch installer: {e}"))?;
+            return Ok(UpdateApplyOutcome::RestartPending);
+        }
+
+        if lower_name.ends_with(".zip") {
+            let extract_dir = work_dir.join("extracted");
+            std::fs::create_dir_all(&extract_dir)
+                .map_err(|e| format!("failed to create extract dir: {e}"))?;
+            let expand = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Expand-Archive -LiteralPath $env:SVS_ZIP -DestinationPath $env:SVS_DST -Force",
+                ])
+                .env("SVS_ZIP", &asset_path)
+                .env("SVS_DST", &extract_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("failed to extract update zip: {e}"))?;
+            if !expand.status.success() {
+                return Err(format!(
+                    "failed to extract update zip: {}",
+                    String::from_utf8_lossy(&expand.stderr).trim()
+                ));
+            }
+            let new_exe = find_exe_recursive(&extract_dir, "stanish-view.exe")
+                .ok_or_else(|| "stanish-view.exe not found inside update zip".to_owned())?;
+            launch_portable_swap_script(&work_dir, &new_exe, current_exe)?;
+            return Ok(UpdateApplyOutcome::RestartPending);
+        }
+
+        Err(format!("unsupported update asset type: {}", asset.name))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (release, mode, current_exe);
+        Err("in-app updates are currently supported on Windows".to_owned())
+    }
+}
+
+#[cfg(windows)]
+fn make_update_temp_dir(version: &str) -> Result<PathBuf, String> {
+    let safe_ver: String = version
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = std::env::temp_dir().join(format!(
+        "stanish-view-update-{safe_ver}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create temp update dir: {e}"))?;
+    Ok(dir)
+}
+
+#[cfg(windows)]
+fn run_curl_download(url: &str, dest: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = std::process::Command::new("curl.exe")
+        .args(["-fSL", "--retry", "2", "--connect-timeout", "20", "-o"])
+        .arg(dest)
+        .arg(url)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("failed to run curl.exe: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.lines().last().unwrap_or("download failed").trim();
+        return Err(format!("download failed: {msg}"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn compute_file_sha256_windows(path: &Path) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-FileHash -LiteralPath $env:SVS_FILE -Algorithm SHA256).Hash.ToLowerInvariant()",
+        ])
+        .env("SVS_FILE", path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("failed to compute SHA-256: {e}"))?;
+    if !output.status.success() {
+        return Err("failed to compute SHA-256".to_owned());
+    }
+    let hash = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if hash.len() != 64 {
+        return Err(format!("unexpected SHA-256 output: {hash}"));
+    }
+    Ok(hash)
+}
+
+#[cfg(windows)]
+fn find_exe_recursive(dir: &Path, target_lower: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_exe_recursive(&path, target_lower) {
+                return Some(found);
+            }
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.to_ascii_lowercase() == target_lower {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn launch_portable_swap_script(
+    work_dir: &Path,
+    new_exe: &Path,
+    current_exe: &Path,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let pid = std::process::id();
+    let script_path = work_dir.join("apply_update.cmd");
+    let script = format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         :waitloop\r\n\
+         tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n\
+         if not errorlevel 1 (\r\n\
+           ping -n 2 127.0.0.1 >NUL\r\n\
+           goto waitloop\r\n\
+         )\r\n\
+         move /Y \"{}\" \"{}\" >NUL\r\n\
+         start \"\" \"{}\"\r\n\
+         del \"%~f0\" >NUL 2>&1\r\n",
+        new_exe.display(),
+        current_exe.display(),
+        current_exe.display()
+    );
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("failed to write portable update script: {e}"))?;
+    std::process::Command::new("cmd.exe")
+        .args(["/C"])
+        .arg(&script_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("failed to start portable update script: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_semver_handles_v_prefix_and_prerelease() {
+        assert_eq!(
+            parse_semver("v1.2.3"),
+            Some(SemVer {
+                major: 1,
+                minor: 2,
+                patch: 3
+            })
+        );
+        assert_eq!(
+            parse_semver("0.10.2-beta.1"),
+            Some(SemVer {
+                major: 0,
+                minor: 10,
+                patch: 2
+            })
+        );
+        assert_eq!(
+            parse_semver("2.0"),
+            Some(SemVer {
+                major: 2,
+                minor: 0,
+                patch: 0
+            })
+        );
+        assert_eq!(parse_semver("not-a-version"), None);
+    }
+
+    #[test]
+    fn is_newer_version_compares_numeric_components() {
+        assert!(is_newer_version("0.1.0", "v0.2.0"));
+        assert!(is_newer_version("0.9.9", "0.10.0"));
+        assert!(!is_newer_version("0.2.0", "v0.2.0"));
+        assert!(!is_newer_version("0.2.1", "v0.2.0"));
+    }
+
+    #[test]
+    fn effective_repo_handles_default_and_override() {
+        let default_repo = Some("Eochang-PM/stanish-view".to_owned());
+        assert_eq!(effective_repo(None), default_repo);
+        assert_eq!(
+            effective_repo(Some("acme-studio/stanish-view")),
+            Some("acme-studio/stanish-view".to_owned())
+        );
+        assert_eq!(effective_repo(Some("invalid-no-slash")), default_repo);
+        assert_eq!(effective_repo(Some("a/b/c")), default_repo);
+    }
+
+    #[test]
+    fn lookup_sha256_matches_case_insensitively() {
+        let hash = "a".repeat(64);
+        let sums = format!("# comment\n{hash}  StAnishView-Setup-v0.2.0.exe\n");
+        assert_eq!(
+            lookup_sha256_in_sums(&sums, "stanishview-setup-v0.2.0.exe"),
+            Some(hash)
+        );
+        assert_eq!(lookup_sha256_in_sums(&sums, "other.exe"), None);
+    }
+
+    #[test]
+    fn parse_release_payload_decodes_notes_and_assets() {
+        // "Hello\nWorld" in base64 = "SGVsbG8KV29ybGQ="
+        let payload = "\
+TAG=v0.2.0
+TITLE=StAnish View v0.2.0
+HTML_URL=https://example.invalid/releases/v0.2.0
+INSTALLER_NAME=StAnishView-Setup-v0.2.0.exe
+INSTALLER_URL=https://example.invalid/setup.exe
+PORTABLE_NAME=StAnishView-v0.2.0-win64-portable.zip
+PORTABLE_URL=https://example.invalid/portable.zip
+CHECKSUM_URL=https://example.invalid/SHA256SUMS.txt
+BODY_B64=SGVsbG8KV29ybGQ=
+";
+        let info = parse_release_payload(payload).unwrap();
+        assert_eq!(info.tag_name, "v0.2.0");
+        assert_eq!(info.version, "0.2.0");
+        assert_eq!(info.body, "Hello\nWorld");
+        assert_eq!(
+            info.installer_asset.as_ref().map(|a| a.name.as_str()),
+            Some("StAnishView-Setup-v0.2.0.exe")
+        );
+        assert_eq!(
+            info.portable_asset.as_ref().map(|a| a.name.as_str()),
+            Some("StAnishView-v0.2.0-win64-portable.zip")
+        );
+        assert!(info.checksum_url.is_some());
+    }
+}
