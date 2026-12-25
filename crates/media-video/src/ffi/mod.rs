@@ -1,20 +1,26 @@
-//! FFmpeg shared-library probing via `libloading`.
+//! FFmpeg LGPL shared-library runtime loader (`libloading`) and direct FFI
+//! video decoder backend.
 //!
 //! This is the only module in `media-video` permitted `unsafe` code
-//! (AGENTS.md invariant 6). Only ABI-stable, layout-independent entry
-//! points are called (`avutil_version`, `av_version_info`, `av_license`,
-//! `avcodec_version`, `avformat_version`, `swscale_version`), so no
-//! FFmpeg struct layout is ever assumed. Every `unsafe` block is
-//! preceded by a `// SAFETY:` comment, NULL pointers returned by the
-//! C API are checked before use, and every failure (missing directory,
-//! missing `avutil`, unloadable file, missing symbol, NULL string)
-//! becomes `MediaError::External` instead of a panic.
+//! (AGENTS.md invariant 6). License compliance is enforced at runtime: only
+//! LGPL-compatible shared libraries with verified ABI major versions are
+//! accepted for direct FFI; missing libraries, GPL builds, or ABI mismatches
+//! return `MediaError::External` so callers automatically fall back to
+//! `FfmpegProcessBackend`.
+
+mod decoder;
+mod sys;
+
+pub use decoder::{FfiFrameOutcome, FfmpegFfiBackend, FfmpegFfiDecoder};
+pub use sys::{
+    is_supported_abi, FfmpegFfiApi, SUPPORTED_AVCODEC_MAJORS, SUPPORTED_AVFORMAT_MAJORS,
+    SUPPORTED_AVUTIL_MAJORS, SUPPORTED_SWSCALE_MAJORS,
+};
 
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 
-use libloading::Library;
 use viewer_core::error::{MediaError, Result};
 
 /// One FFmpeg library version, unpacked from the packed `u32` returned
@@ -46,6 +52,7 @@ pub struct FfmpegDllReport {
     pub avcodec: Option<FfmpegLibraryVersion>,
     pub avformat: Option<FfmpegLibraryVersion>,
     pub swscale: Option<FfmpegLibraryVersion>,
+    pub swresample: Option<FfmpegLibraryVersion>,
     pub version_info: String,
     pub license: String,
 }
@@ -83,17 +90,18 @@ fn contains_standalone_gpl_version(lower: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LibraryKind {
+pub(crate) enum LibraryKind {
     Avutil,
     Avcodec,
     Avformat,
     Swscale,
+    Swresample,
 }
 
 /// Classifies a file name as one of the FFmpeg libraries, covering the
 /// Windows `.dll`, Linux `.so*`, and macOS `.dylib` naming schemes.
 /// Matching is case-insensitive on the name.
-fn classify_library_name(file_name: &str) -> Option<LibraryKind> {
+pub(crate) fn classify_library_name(file_name: &str) -> Option<LibraryKind> {
     let name = file_name.to_ascii_lowercase();
     let dll = |prefix: &str| name.starts_with(prefix) && name.ends_with(".dll");
     let so = |prefix: &str| {
@@ -110,12 +118,14 @@ fn classify_library_name(file_name: &str) -> Option<LibraryKind> {
         Some(LibraryKind::Avformat)
     } else if dll("swscale-") || so("libswscale.so") || dylib("libswscale") {
         Some(LibraryKind::Swscale)
+    } else if dll("swresample-") || so("libswresample.so") || dylib("libswresample") {
+        Some(LibraryKind::Swresample)
     } else {
         None
     }
 }
 
-fn external(message: impl Into<String>) -> MediaError {
+pub(crate) fn external(message: impl Into<String>) -> MediaError {
     MediaError::External(message.into())
 }
 
@@ -123,12 +133,7 @@ fn external(message: impl Into<String>) -> MediaError {
 /// `Library` is dropped before this function returns, so no symbol or
 /// handle outlives the call.
 fn load_version(path: &Path, symbol: &'static [u8]) -> Result<u32> {
-    // SAFETY: `path` was found by `read_dir` in the probed directory and
-    // is passed as an explicit path; loading it only runs the library's
-    // own initializers, which is the intended probe behaviour. The
-    // returned `Library` is dropped before this function returns.
-    let library = unsafe { Library::new(path) }
-        .map_err(|error| external(format!("failed to load {}: {error}", path.display())))?;
+    let library = sys::load_shared_library(path)?;
     // SAFETY: `symbol` is a NUL-terminated FFmpeg ABI-stable version
     // function name (`avutil_version` etc.) with the exact signature
     // `unsafe extern "C" fn() -> u32`; the `Library` is alive for the
@@ -147,12 +152,7 @@ fn load_version(path: &Path, symbol: &'static [u8]) -> Result<u32> {
 /// Loads `avutil` and reads its version, version-info string, and
 /// license string. The `Library` is dropped before returning.
 fn load_avutil(path: &Path) -> Result<(FfmpegLibraryVersion, String, String)> {
-    // SAFETY: `path` was found by `read_dir` in the probed directory and
-    // is passed as an explicit path; loading it only runs the library's
-    // own initializers, which is the intended probe behaviour. The
-    // returned `Library` is dropped before this function returns.
-    let library = unsafe { Library::new(path) }
-        .map_err(|error| external(format!("failed to load {}: {error}", path.display())))?;
+    let library = sys::load_shared_library(path)?;
 
     // SAFETY: `avutil_version` is an ABI-stable FFmpeg entry point with
     // signature `unsafe extern "C" fn() -> u32`; the `Library` is alive
@@ -185,18 +185,21 @@ fn load_avutil(path: &Path) -> Result<(FfmpegLibraryVersion, String, String)> {
     // before any dereference.
     let version_info = c_string_from(unsafe { info_fn() }, "av_version_info")?;
 
-    // SAFETY: `av_license` is an ABI-stable FFmpeg entry point with
+    // SAFETY: `avutil_license` is an ABI-stable FFmpeg entry point with
     // signature `unsafe extern "C" fn() -> *const c_char`; the
     // `Library` is alive for the whole call.
     let license_fn: libloading::Symbol<unsafe extern "C" fn() -> *const c_char> = unsafe {
-        library.get(b"av_license\0").map_err(|error| {
-            external(format!("missing av_license in {}: {error}", path.display()))
+        library.get(b"avutil_license\0").map_err(|error| {
+            external(format!(
+                "missing avutil_license in {}: {error}",
+                path.display()
+            ))
         })?
     };
     // SAFETY: `license_fn` was just resolved from a live `Library` with
     // the documented signature; the returned pointer is NULL-checked
     // before any dereference.
-    let license = c_string_from(unsafe { license_fn() }, "av_license")?;
+    let license = c_string_from(unsafe { license_fn() }, "avutil_license")?;
 
     Ok((version, version_info, license))
 }
@@ -274,6 +277,7 @@ pub fn probe_ffmpeg_dlls(dir: &Path) -> Result<FfmpegDllReport> {
     let avcodec = optional(LibraryKind::Avcodec, b"avcodec_version\0")?;
     let avformat = optional(LibraryKind::Avformat, b"avformat_version\0")?;
     let swscale = optional(LibraryKind::Swscale, b"swscale_version\0")?;
+    let swresample = optional(LibraryKind::Swresample, b"swresample_version\0")?;
 
     Ok(FfmpegDllReport {
         directory: dir.to_path_buf(),
@@ -281,6 +285,7 @@ pub fn probe_ffmpeg_dlls(dir: &Path) -> Result<FfmpegDllReport> {
         avcodec,
         avformat,
         swscale,
+        swresample,
         version_info,
         license,
     })
@@ -311,6 +316,7 @@ mod tests {
             avcodec: None,
             avformat: None,
             swscale: None,
+            swresample: None,
             version_info: String::new(),
             license: license.to_string(),
         }
@@ -434,5 +440,299 @@ mod tests {
         fs::write(dir.join("avcodec-999.dll"), b"not a shared library").unwrap();
         assert_external(probe_ffmpeg_dlls(&dir));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn classify_library_name_detects_all_platforms_including_swresample() {
+        assert_eq!(
+            classify_library_name("avutil-60.dll"),
+            Some(LibraryKind::Avutil)
+        );
+        assert_eq!(
+            classify_library_name("avcodec-62.dll"),
+            Some(LibraryKind::Avcodec)
+        );
+        assert_eq!(
+            classify_library_name("avformat-62.dll"),
+            Some(LibraryKind::Avformat)
+        );
+        assert_eq!(
+            classify_library_name("swscale-9.dll"),
+            Some(LibraryKind::Swscale)
+        );
+        assert_eq!(
+            classify_library_name("swresample-6.dll"),
+            Some(LibraryKind::Swresample)
+        );
+        assert_eq!(
+            classify_library_name("libswresample.5.dylib"),
+            Some(LibraryKind::Swresample)
+        );
+        assert_eq!(
+            classify_library_name("libswresample.so.5"),
+            Some(LibraryKind::Swresample)
+        );
+        assert_eq!(classify_library_name("random.dll"), None);
+    }
+
+    #[test]
+    fn abi_gate_accepts_verified_lgpl_versions_and_rejects_gpl_or_mismatch() {
+        let ver = |major| FfmpegLibraryVersion {
+            major,
+            minor: 0,
+            micro: 100,
+        };
+        let mut ok = FfmpegDllReport {
+            directory: PathBuf::from("unused"),
+            avutil: ver(60),
+            avcodec: Some(ver(62)),
+            avformat: Some(ver(62)),
+            swscale: Some(ver(9)),
+            swresample: Some(ver(6)),
+            version_info: "8.0".into(),
+            license: "LGPL version 2.1 or later".into(),
+        };
+        assert!(is_supported_abi(&ok).is_ok());
+
+        // FFmpeg 7.x and master majors are also accepted.
+        ok.avutil = ver(59);
+        ok.avcodec = Some(ver(61));
+        ok.avformat = Some(ver(61));
+        ok.swscale = Some(ver(8));
+        assert!(is_supported_abi(&ok).is_ok());
+
+        ok.avutil = ver(61);
+        ok.avcodec = Some(ver(63));
+        ok.avformat = Some(ver(63));
+        ok.swscale = Some(ver(10));
+        assert!(is_supported_abi(&ok).is_ok());
+
+        // GPL license is strictly rejected.
+        let mut gpl = ok.clone();
+        gpl.license = "GPL version 3 or later".into();
+        assert!(is_supported_abi(&gpl).is_err());
+
+        // Unsupported ABI major triggers safe fallback error.
+        let mut old = ok.clone();
+        old.avcodec = Some(ver(58));
+        assert!(is_supported_abi(&old).is_err());
+
+        // Missing required library triggers safe fallback error.
+        let mut missing = ok;
+        missing.swscale = None;
+        assert!(is_supported_abi(&missing).is_err());
+    }
+
+    #[test]
+    fn ffi_api_load_from_missing_dir_fails_cleanly_for_fallback() {
+        let dir = unique_temp_dir("ffi-empty");
+        assert!(FfmpegFfiApi::load_from_dir(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn timestamp_integer_conversions_are_exact() {
+        let tb = sys::AvRational {
+            num: 1,
+            den: 90_000,
+        };
+        assert_eq!(decoder::ts_to_ns(90_000, tb), Some(1_000_000_000));
+        assert_eq!(decoder::ts_to_ns(3_750, tb), Some(41_666_666));
+        assert_eq!(decoder::ts_to_ns(sys::AV_NOPTS_VALUE, tb), None);
+        assert_eq!(decoder::ns_to_ts(1_000_000_000, tb), Some(90_000));
+        assert_eq!(decoder::ns_to_ts(500_000_000, tb), Some(45_000));
+    }
+
+    #[test]
+    fn direct_nv12_and_yuv420p_packers_handle_padded_strides() {
+        // 4x2 NV12 with stride 6 (2 bytes padding per row).
+        let mut y_plane = vec![
+            10, 11, 12, 13, 99, 99, // row 0 + padding
+            20, 21, 22, 23, 88, 88, // row 1 + padding
+        ];
+        let mut uv_plane = vec![100, 150, 110, 160, 77, 77];
+        let inspected = sys::InspectedFrame {
+            data: [
+                y_plane.as_mut_ptr(),
+                uv_plane.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+            linesize: [6, 6, 0, 0, 0, 0, 0, 0],
+            width: 4,
+            height: 2,
+            format: 0,
+            pts: 0,
+        };
+        let mut out = Vec::new();
+        decoder::pack_nv12_direct(&inspected, 4, 2, &mut out).unwrap();
+        assert_eq!(
+            out,
+            vec![10, 11, 12, 13, 20, 21, 22, 23, 100, 150, 110, 160]
+        );
+
+        // 4x2 YUV420P with padded U/V strides -> interleaved NV12.
+        let mut u_plane = vec![100, 110, 55];
+        let mut v_plane = vec![150, 160, 66];
+        let inspected_420 = sys::InspectedFrame {
+            data: [
+                y_plane.as_mut_ptr(),
+                u_plane.as_mut_ptr(),
+                v_plane.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+            linesize: [6, 3, 3, 0, 0, 0, 0, 0],
+            width: 4,
+            height: 2,
+            format: 0,
+            pts: 0,
+        };
+        decoder::pack_yuv420p_to_nv12_direct(&inspected_420, 4, 2, &mut out).unwrap();
+        assert_eq!(
+            out,
+            vec![10, 11, 12, 13, 20, 21, 22, 23, 100, 150, 110, 160]
+        );
+    }
+
+    /// Live end-to-end smoke test against real BtbN LGPL shared libraries.
+    /// Run manually with:
+    /// `SMV_TEST_FFMPEG_DLL_DIR=<dir> SMV_TEST_VIDEO=<mp4> cargo test -p media-video ffi::tests::live_lgpl_ffi_decode_seek_thumbnail_and_dual_instance -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires real LGPL FFmpeg DLLs via SMV_TEST_FFMPEG_DLL_DIR and SMV_TEST_VIDEO"]
+    fn live_lgpl_ffi_decode_seek_thumbnail_and_dual_instance() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use viewer_core::config::HardwareProfilePref;
+        use viewer_core::media::{SessionId, VideoFrameFormat};
+
+        let dll_dir = PathBuf::from(
+            std::env::var("SMV_TEST_FFMPEG_DLL_DIR").expect("SMV_TEST_FFMPEG_DLL_DIR must be set"),
+        );
+        let video_path =
+            PathBuf::from(std::env::var("SMV_TEST_VIDEO").expect("SMV_TEST_VIDEO must be set"));
+
+        let api = Arc::new(FfmpegFfiApi::load_from_dir(&dll_dir).expect("FFI load_from_dir"));
+        assert!(api.report().is_lgpl_compatible());
+
+        let (info, _color) = api
+            .probe_stream_fast_with_color(&video_path)
+            .expect("FFI probe");
+        assert!(info.width > 0 && info.height > 0);
+        assert!(info.total_frames.unwrap_or(0) >= 10);
+
+        // 1) Direct decoder: NV12 decode, accurate seek, keyframe seek, thumbnail.
+        let mut dec_nv12 =
+            FfmpegFfiDecoder::open(Arc::clone(&api), &video_path, VideoFrameFormat::Nv12, 2)
+                .expect("open NV12 decoder");
+        let mut buf = Vec::new();
+        let first = dec_nv12
+            .decode_next_frame_into(&mut buf)
+            .expect("decode frame 0");
+        assert!(matches!(first, FfiFrameOutcome::Frame { .. }));
+        assert_eq!(
+            buf.len(),
+            (info.width as usize) * (info.height as usize) * 3 / 2
+        );
+
+        dec_nv12
+            .seek_to_frame(12, true, None)
+            .expect("accurate seek to frame 12");
+        let after_seek = dec_nv12
+            .decode_next_frame_into(&mut buf)
+            .expect("decode frame 12");
+        assert!(matches!(after_seek, FfiFrameOutcome::Frame { .. }));
+
+        let mut thumb = Vec::new();
+        let got_thumb = dec_nv12
+            .extract_thumbnail_rgba_into(10, 160, 90, &mut thumb, None)
+            .expect("thumbnail extract");
+        assert!(got_thumb);
+        assert_eq!(thumb.len(), 160 * 90 * 4);
+
+        // 2) StreamingVideoSession over direct FFI: request frame 0, step, seek, finish scrub.
+        let session = crate::stream::StreamingVideoSession::open_with_ffi(
+            Arc::clone(&api),
+            None,
+            video_path.clone(),
+            VideoFrameFormat::Nv12,
+            HardwareProfilePref::Auto,
+            SessionId::new(7),
+            Arc::new(|| {}),
+        )
+        .expect("open FFI streaming session");
+        assert!(session.is_ffi_backed());
+        assert_eq!(session.backend_id(), "ffmpeg-ffi");
+        assert_eq!(session.output_format(), VideoFrameFormat::Nv12);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame0 = loop {
+            if let Some(f) = session.request_frame(0) {
+                if f.frame_index == 0 {
+                    break f;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for FFI frame 0"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(frame0.session_id, SessionId::new(7));
+        assert_eq!(frame0.format, VideoFrameFormat::Nv12);
+
+        // Seek forward to frame 20 and wait for exact hit.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame20 = loop {
+            if let Some(f) = session.request_frame(20) {
+                if f.frame_index == 20 {
+                    break f;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for FFI frame 20"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(frame20.frame_index, 20);
+        drop(session);
+
+        // 3) Concurrent dual-instance test (Stage 3 AB comparison readiness).
+        let api_a = Arc::clone(&api);
+        let api_b = Arc::clone(&api);
+        let path_a = video_path.clone();
+        let path_b = video_path;
+        let t_a = std::thread::spawn(move || {
+            let mut dec =
+                FfmpegFfiDecoder::open(api_a, &path_a, VideoFrameFormat::Nv12, 2).unwrap();
+            let mut b = Vec::new();
+            for _ in 0..12 {
+                assert!(matches!(
+                    dec.decode_next_frame_into(&mut b).unwrap(),
+                    FfiFrameOutcome::Frame { .. }
+                ));
+            }
+        });
+        let t_b = std::thread::spawn(move || {
+            let mut dec =
+                FfmpegFfiDecoder::open(api_b, &path_b, VideoFrameFormat::Rgba8, 2).unwrap();
+            let mut b = Vec::new();
+            for _ in 0..12 {
+                assert!(matches!(
+                    dec.decode_next_frame_into(&mut b).unwrap(),
+                    FfiFrameOutcome::Frame { .. }
+                ));
+            }
+        });
+        t_a.join().expect("decoder A thread");
+        t_b.join().expect("decoder B thread");
     }
 }

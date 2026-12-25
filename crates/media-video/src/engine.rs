@@ -515,6 +515,11 @@ impl StudioVideoEngine {
         )
     }
 
+    /// Releases all cached GOP frames immediately to reclaim memory.
+    pub fn clear_cache(&self) {
+        lock_recover(&self.cache).clear();
+    }
+
     /// Returns the most recent background prefetch error, if one occurred.
     pub fn last_prefetch_error(&self) -> Option<String> {
         lock_recover(&self.idle.last_error).clone()

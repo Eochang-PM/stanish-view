@@ -24,6 +24,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,6 +37,7 @@ use viewer_core::media::{
 };
 
 use crate::color::VideoColorInfo;
+use crate::ffi::{FfiFrameOutcome, FfmpegFfiApi, FfmpegFfiDecoder};
 use crate::ffmpeg::{configure_hidden_command, FfmpegToolchain};
 use crate::ring_buffer::resolve_budget_bytes;
 
@@ -739,6 +741,9 @@ struct Shared {
     /// blocked in `read_exact_frame`. Killing closes the pipe; the reader
     /// then takes ownership and performs the blocking wait off the UI thread.
     child: Option<Child>,
+    /// Lock-free cancel flag checked by an in-process FFI decoder during
+    /// accurate-seek pre-roll discards so rapid seeks preempt within 1 frame.
+    ffi_cancel: Arc<AtomicBool>,
 }
 
 /// Decides whether a new seek should kill the currently running `ffmpeg` child
@@ -761,9 +766,10 @@ pub(crate) fn should_preempt_running_child(
     spawned_at.is_none_or(|started| now.saturating_duration_since(started) >= SCRUB_PREEMPT_DELAY)
 }
 
-/// Nonblockingly kills `shared.child` in place if present and marks the kill
-/// as an intentional seek preemption so the reader ignores pipe EOF/short read.
+/// Nonblockingly kills `shared.child` in place if present and signals the FFI
+/// seek-cancel flag so both process and FFI backends preempt promptly.
 fn preempt_running_child(shared: &mut Shared) {
+    shared.ffi_cancel.store(true, Ordering::Relaxed);
     if let Some(child) = shared.child.as_mut() {
         let _ = child.kill();
         shared.killed_for_seek = true;
@@ -928,15 +934,18 @@ fn read_exact_frame(
     (status, buf)
 }
 
-/// A persistent streaming video session backed by one long-lived
-/// `ffmpeg.exe` child process.
+/// A persistent streaming video session backed by either an in-process FFmpeg
+/// LGPL FFI decoder (zero child process, zero pipe copy) or a fallback
+/// long-lived `ffmpeg` child process.
 pub struct StreamingVideoSession {
     info: VideoStreamInfo,
     color: VideoColorInfo,
     output_format: VideoFrameFormat,
     session_id: SessionId,
-    /// Batch I (P1): kept so the hover-thumbnail worker can reuse the
-    /// same toolchain and media path without another probe.
+    /// Shared FFI runtime when this session runs via direct LGPL FFI.
+    ffi_api: Option<Arc<FfmpegFfiApi>>,
+    /// `ffmpeg` executable path when available (used by process fallback and
+    /// external export tools).
     ffmpeg: PathBuf,
     media_path: PathBuf,
     max_frames: usize,
@@ -1084,6 +1093,7 @@ impl StreamingVideoSession {
             decoder_running: false,
             child_spawned_at: None,
             child: None,
+            ffi_cancel: Arc::new(AtomicBool::new(false)),
         }));
         let info_for_reader = info.clone();
         let color_for_session = color;
@@ -1127,6 +1137,7 @@ impl StreamingVideoSession {
             color: color_for_session,
             output_format,
             session_id,
+            ffi_api: None,
             ffmpeg: ffmpeg_for_session,
             media_path,
             max_frames,
@@ -1138,19 +1149,183 @@ impl StreamingVideoSession {
         })
     }
 
+    /// Opens an in-process streaming session directly over FFmpeg LGPL shared
+    /// libraries (`avformat`/`avcodec`/`avutil`/`swscale`).
+    ///
+    /// Opens the decoder synchronously (intended to be called from the video
+    /// worker thread) so any codec/format incompatibility returns `Err`
+    /// immediately and lets [`Self::open_auto`] fall back to the CLI backend.
+    /// Each session owns an independent [`FfmpegFfiDecoder`], so multiple
+    /// sessions can run concurrently for side-by-side AB comparison.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_ffi(
+        ffi_api: Arc<FfmpegFfiApi>,
+        fallback_ffmpeg: Option<PathBuf>,
+        path: PathBuf,
+        requested_format: VideoFrameFormat,
+        profile: HardwareProfilePref,
+        session_id: SessionId,
+        frame_ready: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        if path.as_os_str().is_empty() {
+            return Err(MediaError::Config(
+                "streaming session: file path must not be empty".into(),
+            ));
+        }
+        let (probed_info, probed_color) = ffi_api.probe_stream_fast_with_color(&path)?;
+        let output_format = match requested_format {
+            VideoFrameFormat::Nv12 if supports_nv12_stream_output(&probed_info) => {
+                VideoFrameFormat::Nv12
+            }
+            _ => VideoFrameFormat::Rgba8,
+        };
+        let tuning = profile.tuning();
+        let decoder = FfmpegFfiDecoder::open(
+            Arc::clone(&ffi_api),
+            &path,
+            output_format,
+            tuning.ffmpeg_decode_threads,
+        )?;
+        let info = decoder.info().clone();
+        let color = *decoder.color_info();
+        // Keep the probed rotation/color fallback if decoder metadata matched.
+        let _ = (probed_info, probed_color);
+        let frame_bytes = match output_format {
+            VideoFrameFormat::Nv12 => nv12_byte_len(info.width, info.height)?,
+            VideoFrameFormat::Rgba8 => (info.width as usize)
+                .checked_mul(info.height as usize)
+                .and_then(|bytes| bytes.checked_mul(4))
+                .ok_or_else(|| {
+                    MediaError::Config(format!(
+                        "streaming session: {}x{} overflows the RGBA8 frame size",
+                        info.width, info.height
+                    ))
+                })?,
+        };
+        let (max_frames, margin) = compute_window(profile, frame_bytes)?;
+        let child_cond = Arc::new(Condvar::new());
+        let ffi_cancel = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(Shared {
+            frames: BTreeMap::new(),
+            loop_head: BTreeMap::new(),
+            loop_enabled: true,
+            loop_prefetching: false,
+            window_mode: WindowMode::Forward,
+            free_buffers: Vec::new(),
+            max_free_buffers: tuning.video_max_free_buffers,
+            frame_bytes,
+            preview_frame: None,
+            preview_active: false,
+            playhead: 0,
+            next_frame: 0,
+            generation: 0,
+            shutdown: false,
+            error: None,
+            pending_seek: None,
+            killed_for_seek: false,
+            active_decode_mode: DecodeMode::Playback,
+            decoder_running: true,
+            child_spawned_at: None,
+            child: None,
+            ffi_cancel: Arc::clone(&ffi_cancel),
+        }));
+        let info_for_reader = info.clone();
+        let media_path = path.clone();
+        let reader = std::thread::Builder::new()
+            .name(READER_THREAD_NAME.to_owned())
+            .spawn({
+                let shared = Arc::clone(&shared);
+                let child_cond = Arc::clone(&child_cond);
+                move || {
+                    ffi_reader_loop(
+                        shared,
+                        child_cond,
+                        ffi_cancel,
+                        decoder,
+                        FfiReaderConfig {
+                            info: info_for_reader,
+                            output_format,
+                            session_id,
+                            frame_bytes,
+                            max_frames,
+                            prefetch_ahead: margin,
+                            keep_behind: margin,
+                            max_loop_head_frames: tuning.video_max_loop_head_frames,
+                            frame_ready,
+                        },
+                    );
+                }
+            })
+            .map_err(|error| {
+                MediaError::External(format!(
+                    "streaming session: failed to start FFI reader thread: {error}"
+                ))
+            })?;
+        Ok(Self {
+            info,
+            color,
+            output_format,
+            session_id,
+            ffi_api: Some(ffi_api),
+            ffmpeg: fallback_ffmpeg.unwrap_or_default(),
+            media_path,
+            max_frames,
+            prefetch_ahead: margin,
+            keep_behind: margin,
+            shared,
+            child_cond,
+            reader: Some(reader),
+        })
+    }
+
+    /// True when this session decodes directly via FFmpeg LGPL shared libraries.
+    pub fn is_ffi_backed(&self) -> bool {
+        self.ffi_api.is_some()
+    }
+
+    /// Stable backend identifier (`"ffmpeg-ffi"` or `"ffmpeg-process"`).
+    pub fn backend_id(&self) -> &'static str {
+        if self.ffi_api.is_some() {
+            "ffmpeg-ffi"
+        } else {
+            "ffmpeg-process"
+        }
+    }
+
+    /// Loaded FFmpeg FFI runtime handle when this session uses direct FFI.
+    pub fn ffi_api(&self) -> Option<&Arc<FfmpegFfiApi>> {
+        self.ffi_api.as_ref()
+    }
+
     /// Output pixel format produced by this streaming session (`Nv12` or `Rgba8`).
     pub fn output_format(&self) -> VideoFrameFormat {
         self.output_format
     }
 
-    /// Releases pooled scratch buffers (and idle `loop_head` frames) on window
-    /// minimize or prolonged pause so background memory stays minimal.
+    /// Releases pooled scratch buffers, idle `loop_head` frames, and distant
+    /// buffered frames on window minimize or prolonged pause while preserving
+    /// `[playhead - 2 ..= playhead + 2]` for instant +/-1 frame stepping.
     pub fn trim_idle_buffers(&self) {
         let mut guard = lock_shared(&self.shared);
         guard.free_buffers.clear();
         guard.free_buffers.shrink_to_fit();
         if !guard.loop_prefetching {
             guard.loop_head.clear();
+        }
+        if guard.frames.len() > 5 && guard.pending_seek.is_none() {
+            let playhead = guard.playhead;
+            let min_keep = playhead.saturating_sub(2);
+            let max_keep = playhead.saturating_add(2);
+            guard
+                .frames
+                .retain(|&idx, _| idx >= min_keep && idx <= max_keep);
+            if let Some(&last_kept) = guard.frames.keys().next_back() {
+                // Keep `next_frame` coherent if we trimmed ahead of the playhead.
+                if guard.next_frame > last_kept.saturating_add(1) {
+                    guard.next_frame = last_kept.saturating_add(1);
+                    guard.decoder_running = false;
+                }
+            }
         }
     }
 
@@ -1423,6 +1598,7 @@ impl Drop for StreamingVideoSession {
             guard.shutdown = true;
             guard.pending_seek = None;
             guard.loop_prefetching = false;
+            guard.ffi_cancel.store(true, Ordering::Relaxed);
             guard.frames.clear();
             guard.loop_head.clear();
             guard.free_buffers.clear();
@@ -1856,6 +2032,32 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                         let playhead = guard.playhead;
                         let preview_active = guard.preview_active;
                         if guard.loop_prefetching && !pending_seek && !preview_active {
+                            // Keep total buffered frames (`frames` + `loop_head`)
+                            // within `max_frames` by shedding distant history behind
+                            // the playhead before inserting into `loop_head`.
+                            while guard.frames.len() + guard.loop_head.len() >= max_frames
+                                && guard.frames.len() > 2
+                            {
+                                let Some((&oldest, _)) = guard.frames.iter().next() else {
+                                    break;
+                                };
+                                if oldest >= playhead.saturating_sub(1) {
+                                    break;
+                                }
+                                if let Some(evicted) = guard.frames.remove(&oldest) {
+                                    let frame_bytes = guard.frame_bytes;
+                                    let max_free = guard.max_free_buffers;
+                                    let live = guard.frames.len() + guard.loop_head.len();
+                                    reclaim_frame(
+                                        evicted,
+                                        &mut guard.free_buffers,
+                                        live,
+                                        max_frames,
+                                        max_free,
+                                        frame_bytes,
+                                    );
+                                }
+                            }
                             if let Some(replaced) = guard.loop_head.insert(frame_index, frame) {
                                 let frame_bytes = guard.frame_bytes;
                                 let max_free = guard.max_free_buffers;
@@ -2062,6 +2264,420 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
     }
     drop(stdout);
     let _ = join_stderr(&mut stderr_drain);
+}
+
+/// Immutable configuration for the direct FFmpeg LGPL FFI reader thread.
+struct FfiReaderConfig {
+    info: VideoStreamInfo,
+    output_format: VideoFrameFormat,
+    session_id: SessionId,
+    frame_bytes: usize,
+    max_frames: usize,
+    prefetch_ahead: usize,
+    keep_behind: usize,
+    max_loop_head_frames: usize,
+    frame_ready: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Dedicated reader loop backed directly by an in-process [`FfmpegFfiDecoder`].
+///
+/// Reuses one decoder instance across the whole session (zero process spawns on
+/// seek, scrub, or loop wrap-around), decodes straight into recycled buffers
+/// from `Shared::free_buffers`, and parks on `child_cond` whenever the prefetch
+/// watermark is satisfied so paused/idle CPU stays ~0%.
+fn ffi_reader_loop(
+    shared: Arc<Mutex<Shared>>,
+    child_cond: Arc<Condvar>,
+    ffi_cancel: Arc<AtomicBool>,
+    mut decoder: FfmpegFfiDecoder,
+    config: FfiReaderConfig,
+) {
+    let FfiReaderConfig {
+        info,
+        output_format,
+        session_id,
+        frame_bytes,
+        max_frames,
+        prefetch_ahead,
+        keep_behind,
+        max_loop_head_frames,
+        frame_ready,
+    } = config;
+    let loop_head_target = prefetch_ahead.clamp(1, max_loop_head_frames.max(1));
+    let frame_ns = u64::try_from(info.fps.frame_duration_ns()).unwrap_or(u64::MAX);
+    let mut next_frame: u64 = 0;
+    let mut eof = false;
+    let mut current_mode = DecodeMode::Playback;
+    let mut scrub_frame_emitted = false;
+
+    loop {
+        // 1) Process shutdown or pending seeks in-place (zero process respawn).
+        let seek_req = {
+            let mut guard = lock_shared(&shared);
+            if guard.shutdown {
+                break;
+            }
+            if let Some(target) = guard.pending_seek.take() {
+                let preview = guard.preview_active;
+                let mode = if preview {
+                    DecodeMode::ScrubKeyframe
+                } else {
+                    DecodeMode::Playback
+                };
+                let win_mode = if preview {
+                    WindowMode::Forward
+                } else {
+                    guard.window_mode
+                };
+                guard.loop_prefetching = false;
+                clear_loop_head(&mut guard, max_frames);
+                if !preview {
+                    clear_frames(&mut guard, max_frames);
+                    clear_preview_frame(&mut guard, max_frames);
+                }
+                guard.error = None;
+                guard.killed_for_seek = false;
+                guard.active_decode_mode = mode;
+                guard.decoder_running = mode == DecodeMode::Playback;
+                guard.child_spawned_at = Some(Instant::now());
+                guard.generation = guard.generation.wrapping_add(1);
+                let (_, restart_keep_behind) =
+                    window_margins(win_mode, max_frames, prefetch_ahead, keep_behind);
+                let start_frame = if preview {
+                    target
+                } else {
+                    restart_start_frame_for_budget(
+                        target,
+                        restart_keep_behind,
+                        frame_bytes,
+                        win_mode,
+                    )
+                };
+                guard.next_frame = start_frame;
+                ffi_cancel.store(false, Ordering::Relaxed);
+                Some((start_frame, mode))
+            } else {
+                None
+            }
+        };
+
+        if let Some((start_frame, mode)) = seek_req {
+            current_mode = mode;
+            next_frame = start_frame;
+            eof = false;
+            scrub_frame_emitted = false;
+            let accurate = mode == DecodeMode::Playback;
+            if let Err(err) = decoder.seek_to_frame(start_frame, accurate, Some(&ffi_cancel)) {
+                let mut guard = lock_shared(&shared);
+                if !guard.shutdown && guard.pending_seek.is_none() {
+                    guard.error = Some(err.to_string());
+                    guard.decoder_running = false;
+                    drop(guard);
+                    frame_ready();
+                }
+                eof = true;
+                continue;
+            }
+            // If another seek arrived during pre-roll discard, immediately
+            // loop back to handle the newer target.
+            if lock_shared(&shared).pending_seek.is_some() {
+                continue;
+            }
+        }
+
+        // 2) Park on condvar when idle (EOF, scrub finished, or prefetch full).
+        let can_decode = {
+            let mut guard = lock_shared(&shared);
+            while !guard.shutdown && guard.pending_seek.is_none() {
+                let allowed = if eof {
+                    false
+                } else if current_mode == DecodeMode::ScrubKeyframe {
+                    !scrub_frame_emitted && guard.preview_active
+                } else if guard.loop_prefetching {
+                    let limit = u64::try_from(loop_head_target).unwrap_or(u64::MAX);
+                    guard.loop_head.len() < loop_head_target && next_frame < limit
+                } else {
+                    reader_can_decode(
+                        next_frame,
+                        guard.playhead,
+                        ahead_limit_for_mode(
+                            guard.window_mode,
+                            max_frames,
+                            prefetch_ahead,
+                            keep_behind,
+                        ),
+                        guard.frames.len(),
+                        max_frames,
+                    )
+                };
+                if allowed {
+                    break;
+                }
+                guard = child_cond
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            !guard.shutdown && guard.pending_seek.is_none() && !eof
+        };
+        if !can_decode {
+            continue;
+        }
+
+        // 3) Pop a reusable buffer from the pool and decode one frame directly.
+        let mut buf = {
+            let mut guard = lock_shared(&shared);
+            guard
+                .free_buffers
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(frame_bytes))
+        };
+        let decode_result = decoder.decode_next_frame_into(&mut buf);
+        match decode_result {
+            Ok(FfiFrameOutcome::Frame { pts_ns }) => {
+                let resolved_pts = pts_ns.unwrap_or_else(|| frame_pts_ns(frame_ns, next_frame));
+                let built = match output_format {
+                    VideoFrameFormat::Nv12 => DecodedVideoFrame::new_nv12(
+                        session_id,
+                        next_frame,
+                        resolved_pts,
+                        info.width,
+                        info.height,
+                        buf,
+                    ),
+                    VideoFrameFormat::Rgba8 => DecodedVideoFrame::new(
+                        session_id,
+                        next_frame,
+                        resolved_pts,
+                        info.width,
+                        info.height,
+                        buf,
+                    ),
+                };
+                match built {
+                    Ok(frame) => {
+                        let frame = Arc::new(frame);
+                        if current_mode == DecodeMode::ScrubKeyframe {
+                            scrub_frame_emitted = true;
+                            let notify = {
+                                let mut guard = lock_shared(&shared);
+                                if guard.shutdown {
+                                    break;
+                                }
+                                let generation = guard.generation;
+                                if guard.preview_active {
+                                    install_preview_frame(
+                                        &mut guard, generation, frame, max_frames,
+                                    );
+                                    true
+                                } else {
+                                    let live = guard.frames.len();
+                                    let max_free = guard.max_free_buffers;
+                                    reclaim_frame(
+                                        frame,
+                                        &mut guard.free_buffers,
+                                        live,
+                                        max_frames,
+                                        max_free,
+                                        frame_bytes,
+                                    );
+                                    false
+                                }
+                            };
+                            if notify {
+                                frame_ready();
+                            }
+                            continue;
+                        }
+
+                        let notify = {
+                            let mut guard = lock_shared(&shared);
+                            if guard.shutdown {
+                                break;
+                            }
+                            let pending_seek = guard.pending_seek.is_some();
+                            let generation = guard.generation;
+                            let frame_index = next_frame;
+                            let playhead = guard.playhead;
+                            let preview_active = guard.preview_active;
+                            if guard.loop_prefetching && !pending_seek && !preview_active {
+                                while guard.frames.len() + guard.loop_head.len() >= max_frames
+                                    && guard.frames.len() > 2
+                                {
+                                    let Some((&oldest, _)) = guard.frames.iter().next() else {
+                                        break;
+                                    };
+                                    if oldest >= playhead.saturating_sub(1) {
+                                        break;
+                                    }
+                                    if let Some(evicted) = guard.frames.remove(&oldest) {
+                                        let frame_bytes = guard.frame_bytes;
+                                        let max_free = guard.max_free_buffers;
+                                        let live = guard.frames.len() + guard.loop_head.len();
+                                        reclaim_frame(
+                                            evicted,
+                                            &mut guard.free_buffers,
+                                            live,
+                                            max_frames,
+                                            max_free,
+                                            frame_bytes,
+                                        );
+                                    }
+                                }
+                                if let Some(replaced) = guard.loop_head.insert(frame_index, frame) {
+                                    let frame_bytes = guard.frame_bytes;
+                                    let max_free = guard.max_free_buffers;
+                                    let live = guard.frames.len() + guard.loop_head.len();
+                                    reclaim_frame(
+                                        replaced,
+                                        &mut guard.free_buffers,
+                                        live,
+                                        max_frames,
+                                        max_free,
+                                        frame_bytes,
+                                    );
+                                }
+                                next_frame = next_frame.wrapping_add(1);
+                                guard.next_frame = next_frame;
+                                false
+                            } else {
+                                let preview = if pending_seek || preview_active {
+                                    Some(Arc::clone(&frame))
+                                } else {
+                                    None
+                                };
+                                if let Some(replaced) = guard.frames.insert(frame_index, frame) {
+                                    let frame_bytes = guard.frame_bytes;
+                                    let max_free = guard.max_free_buffers;
+                                    let live = guard.frames.len();
+                                    reclaim_frame(
+                                        replaced,
+                                        &mut guard.free_buffers,
+                                        live,
+                                        max_frames,
+                                        max_free,
+                                        frame_bytes,
+                                    );
+                                }
+                                let (_, keep) = window_margins(
+                                    guard.window_mode,
+                                    max_frames,
+                                    prefetch_ahead,
+                                    keep_behind,
+                                );
+                                let mode = guard.window_mode;
+                                let evicted = evict_stale_frames_in_mode(
+                                    &mut guard.frames,
+                                    playhead,
+                                    keep,
+                                    max_frames,
+                                    mode,
+                                );
+                                reclaim_frames(&mut guard, evicted, max_frames);
+                                next_frame = next_frame.wrapping_add(1);
+                                guard.next_frame = next_frame;
+                                if let Some(preview) = preview {
+                                    install_preview_frame(
+                                        &mut guard, generation, preview, max_frames,
+                                    );
+                                }
+                                pending_seek
+                                    || preview_active
+                                    || should_notify_frame(frame_index, playhead)
+                            }
+                        };
+                        if notify {
+                            frame_ready();
+                        }
+                    }
+                    Err(err) => {
+                        let mut guard = lock_shared(&shared);
+                        if guard.error.is_none() {
+                            guard.error = Some(err.to_string());
+                        }
+                        guard.decoder_running = false;
+                        eof = true;
+                        let notify = !guard.shutdown && guard.pending_seek.is_none();
+                        drop(guard);
+                        if notify {
+                            frame_ready();
+                        }
+                    }
+                }
+            }
+            Ok(FfiFrameOutcome::Eof) => {
+                let start_loop_prefetch = {
+                    let mut guard = lock_shared(&shared);
+                    let live = guard.frames.len();
+                    let max_free = guard.max_free_buffers;
+                    return_raw_buffer(
+                        buf,
+                        &mut guard.free_buffers,
+                        live,
+                        max_frames,
+                        max_free,
+                        frame_bytes,
+                    );
+                    let should_prefetch_loop = current_mode == DecodeMode::Playback
+                        && guard.loop_enabled
+                        && !guard.shutdown
+                        && !guard.preview_active
+                        && guard.pending_seek.is_none()
+                        && !guard.loop_prefetching
+                        && !guard.frames.contains_key(&0);
+                    if should_prefetch_loop {
+                        clear_loop_head(&mut guard, max_frames);
+                        guard.loop_prefetching = true;
+                        guard.next_frame = 0;
+                        true
+                    } else {
+                        guard.decoder_running = false;
+                        false
+                    }
+                };
+                if start_loop_prefetch {
+                    next_frame = 0;
+                    ffi_cancel.store(false, Ordering::Relaxed);
+                    if decoder.seek_to_frame(0, true, Some(&ffi_cancel)).is_ok() {
+                        eof = false;
+                    } else {
+                        let mut guard = lock_shared(&shared);
+                        guard.loop_prefetching = false;
+                        guard.decoder_running = false;
+                        eof = true;
+                    }
+                } else {
+                    eof = true;
+                }
+            }
+            Err(err) => {
+                let notify = {
+                    let mut guard = lock_shared(&shared);
+                    let live = guard.frames.len();
+                    let max_free = guard.max_free_buffers;
+                    return_raw_buffer(
+                        buf,
+                        &mut guard.free_buffers,
+                        live,
+                        max_frames,
+                        max_free,
+                        frame_bytes,
+                    );
+                    guard.decoder_running = false;
+                    let interrupted = guard.shutdown || guard.pending_seek.is_some();
+                    if !interrupted && guard.error.is_none() {
+                        guard.error = Some(err.to_string());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                eof = true;
+                if notify {
+                    frame_ready();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2547,6 +3163,7 @@ mod tests {
             decoder_running: true,
             child_spawned_at: None,
             child: None,
+            ffi_cancel: Arc::new(AtomicBool::new(false)),
         };
         // Small backward step (<= BACKWARD_STEP_THRESHOLD) enters Backward mode.
         advance_playhead(&mut shared, 99, 8, 16);
@@ -2586,6 +3203,7 @@ mod tests {
             decoder_running: true,
             child_spawned_at: None,
             child: None,
+            ffi_cancel: Arc::new(AtomicBool::new(false)),
         });
         let expected_ptr = {
             let mut guard = shared.lock().unwrap();
@@ -2708,6 +3326,7 @@ mod tests {
             decoder_running: true,
             child_spawned_at: None,
             child: None,
+            ffi_cancel: Arc::new(AtomicBool::new(false)),
         };
         advance_playhead(&mut shared, 9, 2, 16);
         assert_eq!(shared.playhead, 9);
@@ -2919,5 +3538,44 @@ mod tests {
         .err()
         .expect("empty path must be rejected");
         assert!(error.to_string().contains("file path must not be empty"));
+    }
+
+    #[test]
+    fn trim_idle_buffers_keeps_immediate_step_neighborhood_and_drops_distant_frames() {
+        let ready: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let session = StreamingVideoSession::open(
+            FfmpegToolchain {
+                ffmpeg: PathBuf::from("definitely-not-ffmpeg.exe"),
+                ffprobe: PathBuf::from("definitely-not-ffprobe.exe"),
+            },
+            PathBuf::from("nonexistent-clip.mp4"),
+            info_16x16(Some(60)),
+            HardwareProfilePref::Auto,
+            ready,
+        )
+        .unwrap();
+        assert!(!session.is_ffi_backed());
+        assert_eq!(session.backend_id(), "ffmpeg-process");
+        {
+            let mut guard = lock_shared(&session.shared);
+            guard.playhead = 10;
+            guard.next_frame = 20;
+            guard.decoder_running = true;
+            for idx in 0..20 {
+                guard.frames.insert(idx, make_frame(idx));
+            }
+            guard.loop_head.insert(0, make_frame(0));
+            guard.free_buffers.push(Vec::with_capacity(64));
+        }
+        session.trim_idle_buffers();
+        let guard = lock_shared(&session.shared);
+        assert!(guard.free_buffers.is_empty());
+        assert!(guard.loop_head.is_empty());
+        assert_eq!(guard.frames.len(), 5);
+        for idx in 8..=12 {
+            assert!(guard.frames.contains_key(&idx), "frame {idx} must be kept");
+        }
+        assert_eq!(guard.next_frame, 13);
+        assert!(!guard.decoder_running);
     }
 }

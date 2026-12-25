@@ -30,9 +30,10 @@ use media_psd::{
 };
 use media_video::{
     decoded_frame_to_pixel_buffer, install_ffmpeg_lgpl, managed_ffmpeg_dir,
-    supports_nv12_stream_output, thumbnail_bucket, DebounceDecision, FfmpegProcessBackend,
-    HoverDebounce, StreamingVideoSession, StudioVideoEngine, ThumbnailCache, ThumbnailImage,
-    ThumbnailWorker, VideoColorInfo, VideoDecodeBackend,
+    supports_nv12_stream_output, thumbnail_bucket, DebounceDecision, FfmpegFfiApi,
+    FfmpegFfiBackend, FfmpegProcessBackend, HoverDebounce, StreamingVideoSession,
+    StudioVideoEngine, ThumbnailCache, ThumbnailImage, ThumbnailWorker, VideoColorInfo,
+    VideoDecodeBackend,
 };
 use viewer_core::annotation::AnnotationKind;
 use viewer_core::color::ColorMetadata;
@@ -980,13 +981,56 @@ fn spawn_psd_compositor_worker(
         })
 }
 
+/// Available video backends detected at runtime: direct LGPL FFI (preferred)
+/// and/or `FfmpegProcessBackend` CLI fallback.
+struct DetectedVideoBackends {
+    ffi: Option<Arc<FfmpegFfiApi>>,
+    process: Option<Arc<FfmpegProcessBackend>>,
+}
+
+/// Probes available video backends in priority order:
+/// 1. Direct FFmpeg LGPL shared-library FFI (`FfmpegFfiApi`) — zero child
+///    processes, lowest RAM & fastest seeks.
+/// 2. `FfmpegProcessBackend` CLI fallback — used when LGPL shared libraries are
+///    absent, ABI-mismatched, or fail to decode a specific file (including
+///    static-binary macOS installs).
+fn detect_video_backends(managed_dir: &Path) -> std::result::Result<DetectedVideoBackends, String> {
+    let ffi = if managed_dir.is_dir() {
+        FfmpegFfiApi::detect(Some(managed_dir))
+            .or_else(|_| FfmpegFfiApi::detect(None))
+            .ok()
+            .map(Arc::new)
+    } else {
+        FfmpegFfiApi::detect(None).ok().map(Arc::new)
+    };
+    let process_res = if managed_dir.is_dir() {
+        FfmpegProcessBackend::detect(Some(managed_dir))
+            .or_else(|_| FfmpegProcessBackend::detect(None))
+    } else {
+        FfmpegProcessBackend::detect(None)
+    };
+    let process = process_res.as_ref().ok().map(|_| ());
+    if ffi.is_some() || process.is_some() {
+        Ok(DetectedVideoBackends {
+            ffi,
+            process: process_res.ok().map(Arc::new),
+        })
+    } else {
+        Err(process_res.err().map_or_else(
+            || "FFmpeg backend unavailable".to_owned(),
+            |e| e.to_string(),
+        ))
+    }
+}
+
 /// Dedicated video worker: blocks on `cmd_rx` while idle (0% CPU) and
-/// performs all probing / decoding off the UI thread. Queued steps for
-/// the same session are coalesced to the latest frame, and any steps
-/// queued before a newer `Open` are dropped as stale.
+/// performs all probing / decoding off the UI thread. Prefers direct LGPL FFI
+/// (`FfmpegFfiApi`) and automatically falls back to `FfmpegProcessBackend` on
+/// any failure. `StudioVideoEngine` (and its prefetch thread) is created lazily
+/// only if a legacy `Step` command is ever dispatched.
 fn spawn_video_worker(
-    engine: Arc<StudioVideoEngine>,
-    backend: Arc<FfmpegProcessBackend>,
+    ffi_api: Option<Arc<FfmpegFfiApi>>,
+    process_backend: Option<Arc<FfmpegProcessBackend>>,
     hardware_profile: HardwareProfilePref,
     prefer_nv12: bool,
     ui_tx: Sender<UiMessage>,
@@ -996,6 +1040,7 @@ fn spawn_video_worker(
     let _ = std::thread::Builder::new()
         .name("studio-video-worker".to_owned())
         .spawn(move || {
+            let mut lazy_engine: Option<Arc<StudioVideoEngine>> = None;
             while let Ok(first) = cmd_rx.recv() {
                 let mut pending = vec![first];
                 while let Ok(next) = cmd_rx.try_recv() {
@@ -1042,72 +1087,89 @@ fn spawn_video_worker(
                 for command in effective {
                     match command {
                         VideoWorkerCommand::OpenStream { ui_session, path } => {
-                            // Header-only probe: no packet table, no
-                            // full-file scan. A probe failure is surfaced
-                            // as-is (the UI clears the video state and
-                            // shows the cause); there is deliberately no
-                            // slow packet-scan fallback (Batch D).
-                            match backend.probe_stream_fast_with_color(&path) {
-                                Ok((info, color)) => {
-                                    let frame_tx = ui_tx.clone();
-                                    let frame_ctx = ctx.clone();
-                                    let frame_ready: Arc<dyn Fn() + Send + Sync> =
-                                        Arc::new(move || {
-                                            if frame_tx
-                                                .send(UiMessage::VideoStreamFrameReady {
+                            let make_frame_ready = || -> Arc<dyn Fn() + Send + Sync> {
+                                let frame_tx = ui_tx.clone();
+                                let frame_ctx = ctx.clone();
+                                Arc::new(move || {
+                                    if frame_tx
+                                        .send(UiMessage::VideoStreamFrameReady { ui_session })
+                                        .is_ok()
+                                    {
+                                        frame_ctx.request_repaint();
+                                    }
+                                })
+                            };
+
+                            // 1) Try direct in-process FFmpeg LGPL FFI first.
+                            let requested_format = if prefer_nv12 {
+                                VideoFrameFormat::Nv12
+                            } else {
+                                VideoFrameFormat::Rgba8
+                            };
+                            let fallback_ffmpeg = process_backend
+                                .as_ref()
+                                .map(|b| b.toolchain().ffmpeg.clone());
+                            let ffi_attempt = ffi_api.as_ref().map(|api| {
+                                StreamingVideoSession::open_with_ffi(
+                                    Arc::clone(api),
+                                    fallback_ffmpeg,
+                                    path.clone(),
+                                    requested_format,
+                                    hardware_profile,
+                                    ui_session,
+                                    make_frame_ready(),
+                                )
+                                .map(Arc::new)
+                            });
+
+                            let result = match ffi_attempt {
+                                Some(Ok(session)) => Ok(session),
+                                ffi_err => {
+                                    // 2) Automatic fallback to `FfmpegProcessBackend` when
+                                    // FFI is unavailable, ABI-incompatible, or failed to
+                                    // open this stream.
+                                    if let Some(backend) = process_backend.as_ref() {
+                                        match backend.probe_stream_fast_with_color(&path) {
+                                            Ok((info, color)) => {
+                                                let process_format = if prefer_nv12
+                                                    && supports_nv12_stream_output(&info)
+                                                {
+                                                    VideoFrameFormat::Nv12
+                                                } else {
+                                                    VideoFrameFormat::Rgba8
+                                                };
+                                                StreamingVideoSession::open_with_session_color_and_format(
+                                                    backend.toolchain().clone(),
+                                                    path.clone(),
+                                                    info,
+                                                    color,
+                                                    process_format,
+                                                    hardware_profile,
                                                     ui_session,
-                                                })
-                                                .is_ok()
-                                            {
-                                                frame_ctx.request_repaint();
+                                                    make_frame_ready(),
+                                                )
+                                                .map(Arc::new)
+                                                .map_err(|error| error.to_string())
                                             }
-                                        });
-                                    // Prefer NV12 (1.5 bytes/px, GPU shader conversion)
-                                    // when wgpu is active and the stream is opaque YUV;
-                                    // fall back to RGBA8 for alpha streams or Glow.
-                                    let requested_format =
-                                        if prefer_nv12 && supports_nv12_stream_output(&info) {
-                                            VideoFrameFormat::Nv12
-                                        } else {
-                                            VideoFrameFormat::Rgba8
-                                        };
-                                    let result =
-                                        StreamingVideoSession::open_with_session_color_and_format(
-                                            backend.toolchain().clone(),
-                                            path.clone(),
-                                            info,
-                                            color,
-                                            requested_format,
-                                            hardware_profile,
-                                            ui_session,
-                                            frame_ready,
-                                        )
-                                        .map(Arc::new)
-                                        .map_err(|error| error.to_string());
-                                    notify(
-                                        &ui_tx,
-                                        &ctx,
-                                        UiMessage::VideoStreamOpened {
-                                            ui_session,
-                                            path,
-                                            result,
-                                        },
-                                    );
+                                            Err(probe_error) => Err(probe_error.to_string()),
+                                        }
+                                    } else {
+                                        match ffi_err {
+                                            Some(Err(err)) => Err(err.to_string()),
+                                            _ => Err("no FFmpeg backend available".to_owned()),
+                                        }
+                                    }
                                 }
-                                Err(probe_error) => {
-                                    // Surface the probe failure cleanly;
-                                    // no full-file packet-scan fallback.
-                                    notify(
-                                        &ui_tx,
-                                        &ctx,
-                                        UiMessage::VideoStreamOpened {
-                                            ui_session,
-                                            path,
-                                            result: Err(probe_error.to_string()),
-                                        },
-                                    );
-                                }
-                            }
+                            };
+                            notify(
+                                &ui_tx,
+                                &ctx,
+                                UiMessage::VideoStreamOpened {
+                                    ui_session,
+                                    path,
+                                    result,
+                                },
+                            );
                         }
                         VideoWorkerCommand::Step {
                             ui_session,
@@ -1116,6 +1178,23 @@ fn spawn_video_worker(
                             frame_index,
                             seek_generation,
                         } => {
+                            let engine = lazy_engine.get_or_insert_with(|| {
+                                let decode_backend: Arc<dyn VideoDecodeBackend> =
+                                    if let Some(api) = ffi_api.as_ref() {
+                                        Arc::new(FfmpegFfiBackend::new(Arc::clone(api)))
+                                    } else if let Some(backend) = process_backend.as_ref() {
+                                        Arc::clone(backend) as Arc<dyn VideoDecodeBackend>
+                                    } else {
+                                        unreachable!(
+                                            "video worker is only spawned when a backend exists"
+                                        )
+                                    };
+                                Arc::new(StudioVideoEngine::new(
+                                    decode_backend,
+                                    hardware_profile,
+                                    None,
+                                ))
+                            });
                             let result = engine
                                 .step_to_frame(engine_session, &path, frame_index)
                                 .map(|step| step.frame)
@@ -1558,13 +1637,14 @@ impl StudioViewer {
         }
     }
 
-    /// Toggles play/pause. `play()` resets `last_tick`, and the current
-    /// frame is requested when playback resumes so the wake schedule
-    /// starts from the displayed frame.
+    /// Toggles play/pause. `play()` resets `last_tick`, releases any stale
+    /// still/mip/thumbnail caches when playback starts, and requests the
+    /// current frame so the wake schedule starts cleanly.
     fn toggle_video_play_pause(&mut self) {
         if self.video.active && !self.video.loading {
             self.video.toggle_play_pause(Instant::now());
             if self.video.is_playing_intent() {
+                self.release_still_and_transient_caches_on_play();
                 self.request_video_frame(self.video.current_frame);
             }
         }
@@ -1949,6 +2029,9 @@ impl StudioViewer {
                             session.set_loop_enabled(self.video.loop_enabled);
                             self.stream = Some(session);
                             self.current_stream_frame = None;
+                            // Ensure still-image, mip, and thumbnail caches are
+                            // completely empty right as video playback begins.
+                            self.release_caches_for_video(false);
                             // Auto-play newly opened videos (initial open, drop,
                             // and folder next/prev navigation).
                             self.video.play(Instant::now());
@@ -2109,20 +2192,12 @@ impl StudioViewer {
                 UiMessage::FfmpegInstallFinished(result) => {
                     self.ffmpeg_installing = false;
                     match result {
-                        Ok(dir) => match FfmpegProcessBackend::detect(Some(&dir)) {
-                            Ok(backend) => {
-                                // Mirror the startup wiring exactly: engine +
-                                // dedicated worker on a fresh channel.
-                                let backend = Arc::new(backend);
-                                let engine = Arc::new(StudioVideoEngine::new(
-                                    Arc::clone(&backend) as Arc<dyn VideoDecodeBackend>,
-                                    self.effective_hardware_profile,
-                                    None,
-                                ));
+                        Ok(dir) => match detect_video_backends(&dir) {
+                            Ok(detected) => {
                                 let (tx, rx) = mpsc::channel::<VideoWorkerCommand>();
                                 spawn_video_worker(
-                                    engine,
-                                    backend,
+                                    detected.ffi,
+                                    detected.process,
                                     self.effective_hardware_profile,
                                     self.wgpu_render_state.is_some(),
                                     self.ui_tx.clone(),
@@ -2142,7 +2217,7 @@ impl StudioViewer {
                                 // Installed files exist but are not usable;
                                 // record the concrete cause and keep the
                                 // prompt available for a retry.
-                                self.video_backend_error = Some(error.to_string());
+                                self.video_backend_error = Some(error.clone());
                                 self.set_status(format!(
                                     "FFmpeg installed but detection failed: {error}"
                                 ));
@@ -4174,23 +4249,15 @@ impl StudioViewer {
             }
         }
         if is_video_path(&path) {
-            self.state.current_image = None;
             self.state.reset_view();
-            self.image_texture = None;
-            self.nearest_blend_texture = None;
-            self.mip_cache.clear();
-            self.mip_cache.shrink_to_fit();
-            self.image_texture_mip_level = 0;
-            self.psd_color_image = None;
-            self.texture_filter = None;
-            self.psd.clear();
-            self.release_wgpu_still_textures();
             self.state.show_layer_panel = false;
             self.state.video_scrubbing = false;
-            // Release cached still-image RAM when entering video playback.
-            self.loader.clear_cache();
-            // Drop any previous streaming session and its thumbnail worker
-            // immediately so old ffmpeg children and frame buffers are freed.
+            // Immediately drop all still-image, PSD, CPU mip, GPU still, and
+            // hover-thumbnail caches before starting video decoding so RAM
+            // never spikes during still -> video transitions.
+            self.release_caches_for_video(true);
+            // Drop any previous streaming session immediately so old decoders
+            // and frame ring buffers are freed before opening the new stream.
             self.stream = None;
             self.current_stream_frame = None;
             self.sync_scrub_thumbnail_session();
@@ -4404,6 +4471,57 @@ impl StudioViewer {
         }
     }
 
+    /// Immediately frees still-image LRU cache, PSD documents, CPU mip cache,
+    /// GPU still textures, and scrub-thumbnail cache when entering or starting
+    /// video playback so switching from stills to video never stacks memory.
+    fn release_caches_for_video(&mut self, drop_thumb_worker: bool) {
+        self.loader.clear_cache();
+        self.state.current_image = None;
+        self.psd.clear();
+        if let Some(queue) = self.psd_worker.as_ref() {
+            queue.clear_document();
+        }
+        self.psd_color_image = None;
+        self.image_texture = None;
+        self.nearest_blend_texture = None;
+        self.texture_filter = None;
+        self.mip_cache.clear();
+        self.mip_cache.shrink_to_fit();
+        self.image_texture_mip_level = 0;
+        self.release_wgpu_still_textures();
+        self.thumb_cache.clear();
+        self.thumb_texture = None;
+        self.thumb_texture_frame = None;
+        if drop_thumb_worker {
+            self.thumb_worker = None;
+            self.thumb_session = None;
+            self.thumb_debounce.reset();
+        }
+        self.deferred_neighbor_prefetch = false;
+        self.full_res_upgrade_in_flight = None;
+    }
+
+    /// Lightweight cache trim executed whenever video playback resumes from
+    /// pause: flushes any lingering still-image, CPU mip, GPU still, and hover
+    /// thumbnail caches without dropping the active video texture or session.
+    fn release_still_and_transient_caches_on_play(&mut self) {
+        self.loader.clear_cache();
+        if !self.mip_cache.is_empty() {
+            self.mip_cache.clear();
+            self.mip_cache.shrink_to_fit();
+        }
+        self.psd_color_image = None;
+        self.release_wgpu_still_textures();
+        if !self.thumb_cache.is_empty() {
+            self.thumb_cache.clear();
+        }
+        self.thumb_texture = None;
+        self.thumb_texture_frame = None;
+        if let Some(worker) = self.thumb_worker.as_ref() {
+            worker.cancel();
+        }
+    }
+
     /// Evicts resident CPU pixel bytes for large still / PSD Stage-1 images
     /// once they have been uploaded to the persistent GPU texture, so large
     /// files (e.g. 9000x10000 PSD = 360 MB) stay well below reference RAM.
@@ -4563,34 +4681,21 @@ impl StudioViewer {
         }
     }
 
-    /// Lazily probes FFmpeg and spawns the video worker thread the first time
-    /// a video is opened or Settings inspects the backend status.
+    /// Lazily probes FFmpeg (preferring direct LGPL FFI with automatic CLI
+    /// fallback) and spawns the video worker thread the first time a video is
+    /// opened or Settings inspects the backend status.
     fn ensure_video_backend(&mut self, ctx: &Context) {
         if self.video_worker_tx.is_some() || self.video_backend_probed {
             return;
         }
         self.video_backend_probed = true;
         let managed_dir = managed_ffmpeg_dir(&self.config_path);
-        let detection = if managed_dir.is_dir() {
-            match FfmpegProcessBackend::detect(Some(&managed_dir)) {
-                Ok(backend) => Ok(backend),
-                Err(_) => FfmpegProcessBackend::detect(None),
-            }
-        } else {
-            FfmpegProcessBackend::detect(None)
-        };
-        match detection {
-            Ok(backend) => {
-                let backend = Arc::new(backend);
-                let engine = Arc::new(StudioVideoEngine::new(
-                    Arc::clone(&backend) as Arc<dyn VideoDecodeBackend>,
-                    self.effective_hardware_profile,
-                    None,
-                ));
+        match detect_video_backends(&managed_dir) {
+            Ok(detected) => {
                 let (tx, rx) = mpsc::channel::<VideoWorkerCommand>();
                 spawn_video_worker(
-                    engine,
-                    backend,
+                    detected.ffi,
+                    detected.process,
                     self.effective_hardware_profile,
                     self.wgpu_render_state.is_some(),
                     self.ui_tx.clone(),
@@ -4603,7 +4708,7 @@ impl StudioViewer {
             Err(error) => {
                 eprintln!("stanish-view: FFmpeg backend unavailable: {error}");
                 self.video_worker_tx = None;
-                self.video_backend_error = Some(error.to_string());
+                self.video_backend_error = Some(error);
             }
         }
     }
@@ -7615,6 +7720,8 @@ impl StudioViewer {
     }
 
     /// Lazily spawns the parked thumbnail worker on the first settled hover.
+    /// Uses direct in-process FFmpeg LGPL FFI when available, with automatic
+    /// CLI fallback.
     fn ensure_thumb_worker(&mut self, ctx: &Context, stream: &StreamingVideoSession) {
         if self
             .thumb_worker
@@ -7630,15 +7737,30 @@ impl StudioViewer {
                 repaint.request_repaint();
             }
         });
-        self.thumb_worker = ThumbnailWorker::spawn_with_color(
-            stream.ffmpeg_path().to_path_buf(),
-            stream.media_path().to_path_buf(),
-            stream.info(),
-            stream.color_info(),
-            stream.session_id(),
-            deliver,
-        )
-        .ok();
+        self.thumb_worker = if let Some(ffi) = stream.ffi_api() {
+            let fallback = (!stream.ffmpeg_path().as_os_str().is_empty())
+                .then(|| stream.ffmpeg_path().to_path_buf());
+            ThumbnailWorker::spawn_with_ffi(
+                Arc::clone(ffi),
+                fallback,
+                stream.media_path().to_path_buf(),
+                stream.info(),
+                stream.color_info(),
+                stream.session_id(),
+                deliver,
+            )
+            .ok()
+        } else {
+            ThumbnailWorker::spawn_with_color(
+                stream.ffmpeg_path().to_path_buf(),
+                stream.media_path().to_path_buf(),
+                stream.info(),
+                stream.color_info(),
+                stream.session_id(),
+                deliver,
+            )
+            .ok()
+        };
     }
 
     /// Updates the single thumbnail texture in place (`TextureHandle::set`).
@@ -8626,5 +8748,88 @@ mod tests {
             is_layered: true,
         });
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn release_caches_for_video_clears_loader_mip_psd_and_thumb_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("still.png");
+        let src_buf = PixelBuffer::new(4, 4, [255, 128, 64, 255].repeat(16)).unwrap();
+        FlatPngExporter::new()
+            .export(
+                &viewer_core::annotation::AnnotationDoc::new(),
+                0,
+                &src_buf,
+                &png_path,
+            )
+            .unwrap();
+
+        let config = AppConfig::default();
+        let loader = Arc::new(AsyncImageLoader::new(&config).unwrap());
+        let _sid = loader.request_load(png_path.clone());
+        let loaded = loader
+            .recv_timeout(Duration::from_secs(5))
+            .expect("still image should load")
+            .result
+            .expect("still decode ok");
+        assert_eq!(loader.cache_len(), 1);
+        assert!(loader.cache_total_bytes() > 0);
+
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (dir_tx, _dir_rx) = mpsc::channel();
+        let psd_queue = Arc::new(PsdCompositorQueue::default());
+        let prepared = Arc::new(PreparedPsd::new(empty_psd_document()));
+        psd_queue.set_document(SessionId::new(1), Arc::clone(&prepared));
+        let mut viewer = StudioViewer::new(Startup {
+            config,
+            effective_hardware_profile: HardwareProfilePref::Auto,
+            config_path: dir.path().join("config.toml"),
+            loader: Arc::clone(&loader),
+            ui_tx,
+            ui_rx,
+            dir_tx,
+            shared: Arc::new(Mutex::new(WatcherShared::default())),
+            launcher: ExternalAppLauncher::new(),
+            clipboard: Arc::from(clipboard_bridge()),
+            association: Arc::from(association_bridge()),
+            initial_path: None,
+            video_worker_tx: None,
+            psd_worker: Some(Arc::clone(&psd_queue)),
+            psd_worker_handle: None,
+            video_backend_error: None,
+            wgpu_render_state: None,
+        });
+
+        viewer.state.current_image = Some(loaded);
+        viewer.mip_cache.insert(1, (2, 2, vec![0u8; 16]));
+        viewer.thumb_cache.insert(Arc::new(ThumbnailImage {
+            session_id: SessionId::new(1),
+            frame_index: 0,
+            width: 4,
+            height: 2,
+            rgba: vec![0u8; 32],
+        }));
+
+        viewer.release_caches_for_video(true);
+
+        assert_eq!(loader.cache_len(), 0);
+        assert_eq!(loader.cache_total_bytes(), 0);
+        assert!(viewer.state.current_image.is_none());
+        assert!(viewer.mip_cache.is_empty());
+        assert!(viewer.thumb_cache.is_empty());
+        assert_eq!(Arc::strong_count(&prepared), 1);
+
+        // Also verify `release_still_and_transient_caches_on_play` trims caches on resume.
+        viewer.mip_cache.insert(1, (2, 2, vec![0u8; 16]));
+        viewer.thumb_cache.insert(Arc::new(ThumbnailImage {
+            session_id: SessionId::new(2),
+            frame_index: 24,
+            width: 4,
+            height: 2,
+            rgba: vec![0u8; 32],
+        }));
+        viewer.release_still_and_transient_caches_on_play();
+        assert!(viewer.mip_cache.is_empty());
+        assert!(viewer.thumb_cache.is_empty());
     }
 }

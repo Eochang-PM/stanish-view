@@ -9,6 +9,7 @@
 //! blending in a single fragment shader pass.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -217,19 +218,136 @@ pub fn build_low_ram_wgpu_options() -> WgpuConfiguration {
     }
 }
 
-/// Persistent GPU resources stored inside `egui_wgpu::Renderer::callback_resources`.
-pub struct Nv12VideoResources {
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+/// Per-video GPU texture and uniform slot so multiple independent videos
+/// (e.g. side-by-side AB comparison) can render within the same frame without
+/// overwriting each other's textures or uniform buffer.
+struct Nv12Slot {
     uniform_buffer: wgpu::Buffer,
-    linear_sampler: wgpu::Sampler,
-    nearest_sampler: wgpu::Sampler,
-    target_is_srgb: bool,
     y_texture: Option<wgpu::Texture>,
     uv_texture: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
     texture_dims: (u32, u32),
-    uploaded_key: Option<(usize, u64, u64)>,
+    uploaded_key: Option<(usize, u64, u64, u64)>,
+}
+
+impl Nv12Slot {
+    fn new(device: &wgpu::Device) -> Self {
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stanish-nv12-uniforms"),
+            size: UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            uniform_buffer,
+            y_texture: None,
+            uv_texture: None,
+            bind_group: None,
+            texture_dims: (0, 0),
+            uploaded_key: None,
+        }
+    }
+
+    fn ensure_textures(
+        &mut self,
+        device: &wgpu::Device,
+        bind_group_layout: &wgpu::BindGroupLayout,
+        linear_sampler: &wgpu::Sampler,
+        nearest_sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+    ) {
+        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return;
+        }
+        if self.texture_dims == (width, height) && self.bind_group.is_some() {
+            return;
+        }
+        self.release_textures();
+        let y_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("stanish-nv12-y"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let uv_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("stanish-nv12-uv"),
+            size: wgpu::Extent3d {
+                width: width / 2,
+                height: height / 2,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stanish-nv12-bg"),
+            layout: bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(nearest_sampler),
+                },
+            ],
+        });
+        self.y_texture = Some(y_tex);
+        self.uv_texture = Some(uv_tex);
+        self.bind_group = Some(bind_group);
+        self.texture_dims = (width, height);
+        self.uploaded_key = None;
+    }
+
+    fn release_textures(&mut self) {
+        if let Some(tex) = self.y_texture.take() {
+            tex.destroy();
+        }
+        if let Some(tex) = self.uv_texture.take() {
+            tex.destroy();
+        }
+        self.bind_group = None;
+        self.texture_dims = (0, 0);
+        self.uploaded_key = None;
+    }
+}
+
+/// Persistent GPU resources stored inside `egui_wgpu::Renderer::callback_resources`.
+pub struct Nv12VideoResources {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    linear_sampler: wgpu::Sampler,
+    nearest_sampler: wgpu::Sampler,
+    target_is_srgb: bool,
+    slots: HashMap<u64, Nv12Slot>,
 }
 
 impl Nv12VideoResources {
@@ -242,12 +360,6 @@ impl Nv12VideoResources {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("stanish-nv12-shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(NV12_SHADER_WGSL)),
-        });
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stanish-nv12-uniforms"),
-            size: UNIFORM_BYTES as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
         });
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("stanish-nv12-linear"),
@@ -350,97 +462,27 @@ impl Nv12VideoResources {
         Self {
             pipeline,
             bind_group_layout,
-            uniform_buffer,
             linear_sampler,
             nearest_sampler,
             target_is_srgb: target_format.is_srgb(),
-            y_texture: None,
-            uv_texture: None,
-            bind_group: None,
-            texture_dims: (0, 0),
-            uploaded_key: None,
+            slots: HashMap::new(),
         }
     }
 
-    fn ensure_textures(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        if self.texture_dims == (width, height) && self.bind_group.is_some() {
-            return;
+    /// Destroys GPU textures for a single video slot and removes it.
+    pub fn release_slot(&mut self, slot_id: u64) {
+        if let Some(mut slot) = self.slots.remove(&slot_id) {
+            slot.release_textures();
+            slot.uniform_buffer.destroy();
         }
-        self.release_textures();
-        let y_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("stanish-nv12-y"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let uv_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("stanish-nv12-uv"),
-            size: wgpu::Extent3d {
-                width: width / 2,
-                height: height / 2,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("stanish-nv12-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&uv_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
-                },
-            ],
-        });
-        self.y_texture = Some(y_tex);
-        self.uv_texture = Some(uv_tex);
-        self.bind_group = Some(bind_group);
-        self.texture_dims = (width, height);
-        self.uploaded_key = None;
     }
 
-    /// Destroys the GPU Y and UV textures immediately when leaving video playback.
+    /// Destroys all active GPU Y and UV textures immediately when leaving video playback.
     pub fn release_textures(&mut self) {
-        if let Some(tex) = self.y_texture.take() {
-            tex.destroy();
+        for (_, mut slot) in self.slots.drain() {
+            slot.release_textures();
+            slot.uniform_buffer.destroy();
         }
-        if let Some(tex) = self.uv_texture.take() {
-            tex.destroy();
-        }
-        self.bind_group = None;
-        self.texture_dims = (0, 0);
-        self.uploaded_key = None;
     }
 }
 
@@ -454,12 +496,25 @@ pub fn init_nv12_renderer(render_state: &RenderState) {
         .insert(resources);
 }
 
-/// Releases active NV12 GPU textures (e.g. when switching back to still images).
+/// Releases active NV12 GPU textures (e.g. when switching back to still images)
+/// and polls the device so DX12/Vulkan/Metal reclaim VRAM immediately.
 pub fn release_nv12_textures(render_state: &RenderState) {
     let mut renderer = render_state.renderer.write();
     if let Some(resources) = renderer.callback_resources.get_mut::<Nv12VideoResources>() {
         resources.release_textures();
     }
+    let _ = render_state.device.poll(wgpu::PollType::Poll);
+}
+
+/// Releases GPU textures for a single NV12 video slot (e.g. closing side B of
+/// dual-video AB comparison) without disturbing other active slots.
+#[allow(dead_code)]
+pub fn release_nv12_slot(render_state: &RenderState, slot_id: u64) {
+    let mut renderer = render_state.renderer.write();
+    if let Some(resources) = renderer.callback_resources.get_mut::<Nv12VideoResources>() {
+        resources.release_slot(slot_id);
+    }
+    let _ = render_state.device.poll(wgpu::PollType::Poll);
 }
 
 /// Computes the clipped on-screen rectangle and corresponding normalized UV
@@ -532,6 +587,7 @@ pub fn pack_nv12_uniforms(
 }
 
 struct Nv12PaintCallback {
+    slot_id: u64,
     frame: Arc<DecodedVideoFrame>,
     color: VideoColorInfo,
     uv_rect: [f32; 4],
@@ -556,16 +612,31 @@ impl CallbackTrait for Nv12PaintCallback {
         };
         let width = self.frame.width;
         let height = self.frame.height;
-        resources.ensure_textures(device, width, height);
+        let bind_group_layout = &resources.bind_group_layout;
+        let linear_sampler = &resources.linear_sampler;
+        let nearest_sampler = &resources.nearest_sampler;
+        let target_is_srgb = resources.target_is_srgb;
+        let slot = resources
+            .slots
+            .entry(self.slot_id)
+            .or_insert_with(|| Nv12Slot::new(device));
+        slot.ensure_textures(
+            device,
+            bind_group_layout,
+            linear_sampler,
+            nearest_sampler,
+            width,
+            height,
+        );
 
         let key = (
             Arc::as_ptr(&self.frame) as usize,
             self.frame.session_id.get(),
             self.frame.frame_index,
+            self.frame.pts_ns,
         );
-        if resources.uploaded_key != Some(key) {
-            if let (Some(y_tex), Some(uv_tex)) =
-                (resources.y_texture.as_ref(), resources.uv_texture.as_ref())
+        if slot.uploaded_key != Some(key) {
+            if let (Some(y_tex), Some(uv_tex)) = (slot.y_texture.as_ref(), slot.uv_texture.as_ref())
             {
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -605,7 +676,7 @@ impl CallbackTrait for Nv12PaintCallback {
                         depth_or_array_layers: 1,
                     },
                 );
-                resources.uploaded_key = Some(key);
+                slot.uploaded_key = Some(key);
             }
         }
         let uniform_bytes = pack_nv12_uniforms(
@@ -613,9 +684,9 @@ impl CallbackTrait for Nv12PaintCallback {
             self.color,
             self.pixel_blend,
             self.effective_scale,
-            resources.target_is_srgb,
+            target_is_srgb,
         );
-        queue.write_buffer(&resources.uniform_buffer, 0, &uniform_bytes);
+        queue.write_buffer(&slot.uniform_buffer, 0, &uniform_bytes);
         Vec::new()
     }
 
@@ -628,7 +699,11 @@ impl CallbackTrait for Nv12PaintCallback {
         let Some(resources) = callback_resources.get::<Nv12VideoResources>() else {
             return;
         };
-        let Some(bind_group) = resources.bind_group.as_ref() else {
+        let Some(bind_group) = resources
+            .slots
+            .get(&self.slot_id)
+            .and_then(|slot| slot.bind_group.as_ref())
+        else {
             return;
         };
         render_pass.set_pipeline(&resources.pipeline);
@@ -638,10 +713,36 @@ impl CallbackTrait for Nv12PaintCallback {
 }
 
 /// Issues an `egui_wgpu` paint callback rendering `frame` (NV12) inside
-/// `image_rect` clipped to `bg_viewport`.
+/// `image_rect` clipped to `bg_viewport` using the primary video slot (`0`).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_nv12_frame(
     painter: &egui::Painter,
+    frame: Arc<DecodedVideoFrame>,
+    color: VideoColorInfo,
+    image_rect: Rect,
+    bg_viewport: Rect,
+    pixel_blend: f32,
+    effective_scale: f32,
+) {
+    paint_nv12_frame_in_slot(
+        painter,
+        0,
+        frame,
+        color,
+        image_rect,
+        bg_viewport,
+        pixel_blend,
+        effective_scale,
+    );
+}
+
+/// Issues an `egui_wgpu` paint callback rendering `frame` (NV12) in an
+/// explicit `slot_id` so two independent videos can render side-by-side in one
+/// frame without overwriting each other's textures or uniforms.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_nv12_frame_in_slot(
+    painter: &egui::Painter,
+    slot_id: u64,
     frame: Arc<DecodedVideoFrame>,
     color: VideoColorInfo,
     image_rect: Rect,
@@ -655,6 +756,7 @@ pub fn paint_nv12_frame(
     let callback = Callback::new_paint_callback(
         visible_rect,
         Nv12PaintCallback {
+            slot_id,
             frame,
             color,
             uv_rect,

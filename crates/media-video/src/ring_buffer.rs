@@ -186,7 +186,34 @@ impl GopRingBuffer {
 
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.frames.shrink_to_fit();
         self.bytes_used = 0;
+    }
+
+    /// Updates the byte budget and immediately evicts frames farthest from
+    /// `anchor_frame` to honor the new limit (useful when multiple videos
+    /// share memory in dual-video AB comparison).
+    pub fn set_max_bytes(&mut self, max_bytes: usize, anchor_frame: Option<u64>) {
+        self.max_bytes = max_bytes.max(1);
+        self.evict_over_budget(anchor_frame);
+        self.frames.shrink_to_fit();
+    }
+
+    /// Trims cached frames outside `[anchor - keep_behind ..= anchor + keep_ahead]`
+    /// to reclaim memory while paused/idle without sacrificing instant +/-1
+    /// frame stepping. Returns the number of evicted frames.
+    pub fn trim_to_window(&mut self, anchor: u64, keep_behind: u64, keep_ahead: u64) -> usize {
+        let min_keep = anchor.saturating_sub(keep_behind);
+        let max_keep = anchor.saturating_add(keep_ahead);
+        let before = self.frames.len();
+        self.frames
+            .retain(|frame| frame.frame_index >= min_keep && frame.frame_index <= max_keep);
+        let removed = before.saturating_sub(self.frames.len());
+        if removed > 0 {
+            self.bytes_used = self.frames.iter().map(|f| Self::frame_bytes(f)).sum();
+            self.frames.shrink_to_fit();
+        }
+        removed
     }
 
     pub fn needs_prev_gop_prefetch(&self, current_frame: u64, margin_frames: usize) -> bool {
@@ -351,5 +378,27 @@ mod tests {
         assert!(cache.needs_forward_prefetch(50, 20, Some(100)));
         assert!(!cache.needs_forward_prefetch(50, 20, Some(51)));
         assert!(!cache.needs_forward_prefetch(50, 20, Some(50)));
+    }
+
+    #[test]
+    fn trim_to_window_and_set_max_bytes_reclaim_distant_frames() {
+        let mut cache = GopRingBuffer::new(1024);
+        for index in 0..10 {
+            cache.insert(frame(index, index as u8), Some(5));
+        }
+        assert_eq!(cache.len(), 10);
+        assert_eq!(cache.bytes_used(), 40);
+
+        let removed = cache.trim_to_window(5, 2, 2);
+        assert_eq!(removed, 5);
+        assert_eq!(cache.len(), 5);
+        assert_eq!(cache.first_frame_index(), Some(3));
+        assert_eq!(cache.last_frame_index(), Some(7));
+        assert_eq!(cache.bytes_used(), 20);
+
+        cache.set_max_bytes(12, Some(5));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.bytes_used(), 12);
+        assert!(cache.contains(5));
     }
 }

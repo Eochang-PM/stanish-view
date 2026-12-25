@@ -49,7 +49,10 @@ pub use color::{
     yuv_to_rgb, VideoColorInfo, VideoRotation,
 };
 pub use engine::{FrameStepResult, StudioVideoEngine};
-pub use ffi::{probe_ffmpeg_dlls, FfmpegDllReport, FfmpegLibraryVersion};
+pub use ffi::{
+    is_supported_abi, probe_ffmpeg_dlls, FfiFrameOutcome, FfmpegDllReport, FfmpegFfiApi,
+    FfmpegFfiBackend, FfmpegFfiDecoder, FfmpegLibraryVersion,
+};
 pub use ffmpeg::{
     install_ffmpeg_lgpl, managed_ffmpeg_dir, parse_ffprobe_packets_csv, parse_ffprobe_stream_json,
     parse_rational_fps, FfmpegProcessBackend, FfmpegToolchain, IndexedVideoStream,
