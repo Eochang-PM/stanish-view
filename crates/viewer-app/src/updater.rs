@@ -8,7 +8,9 @@
 //! 1. Set [`GITHUB_OWNER`] below (and rebuild), or
 //! 2. Set `update_repo = "owner/repo"` in `config.toml`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 /// GitHub repository owner.
 pub const GITHUB_OWNER: &str = "Eochang-PM";

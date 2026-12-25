@@ -241,6 +241,7 @@ fn find_tool(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
 const FFMPEG_DLL_PREFIXES: [&str; 4] = ["avcodec-", "avformat-", "avutil-", "swscale-"];
 
 /// Smallest plausible size of the downloaded LGPL archive (1 MiB).
+#[cfg(windows)]
 const MIN_INSTALL_ZIP_BYTES: u64 = 1024 * 1024;
 
 fn bin_dir_has_tools(dir: &Path) -> bool {
@@ -249,6 +250,7 @@ fn bin_dir_has_tools(dir: &Path) -> bool {
 
 /// Runs a child tool with output captured and a hidden console, mapping a
 /// non-zero exit to `MediaError::External` with its status and stderr.
+#[cfg(windows)]
 fn run_hidden_tool(tool: &str, command: &mut Command) -> Result<()> {
     let output = command
         .output()
@@ -305,6 +307,7 @@ impl Drop for RemoveDirOnDrop {
 /// single quotes PowerShell treats a doubled quote (`''`) as one literal
 /// quote, so embedded `'` characters in a path cannot terminate the
 /// literal early.
+#[cfg(windows)]
 fn powershell_single_quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }

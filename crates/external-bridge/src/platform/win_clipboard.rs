@@ -100,6 +100,7 @@ fn validate_rgba8(width: u32, height: u32, rgba: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn encode_utf16le_with_nul(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len().saturating_mul(2) + 2);
     for unit in text.encode_utf16() {
