@@ -13,6 +13,9 @@
 #define AppName "StAnish View"
 #define AppId "StAnishView"
 #define AppExeName "stanish-view.exe"
+#define ThumbDllName "stanish_thumb.dll"
+#define ThumbClsid "{{4C8B6E2A-9D31-4F75-A618-3E5B2D9C7A41}"
+#define ThumbHandlerIid "{{E357FCCD-A995-4576-B01F-234630154E96}"
 #define AppPublisher "StAnish View"
 
 [Setup]
@@ -48,20 +51,25 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
 japanese.AssocGroupImages=画像ファイルの関連付け（既定アプリ候補に登録）
-japanese.AssocGroupPsd=PSD ファイルの関連付け
+japanese.AssocGroupPsd=PSD / CLIP ファイルの関連付け
 japanese.AssocGroupVideos=動画ファイルの関連付け（既定アプリ候補に登録）
+japanese.ThumbGroup=エクスプローラーのサムネイル表示
+japanese.ThumbTask=Windows 標準で非対応の形式のサムネイルを有効化（.clip / .psd / .tga / .webp）
 japanese.OpenDefaultApps=Windows の「既定のアプリ」設定を開いて StAnish View を既定に設定する
 japanese.LaunchApp=StAnish View を起動する
 japanese.DesktopIcon=デスクトップにショートカットを作成する
 english.AssocGroupImages=Associate image files (register for Default Apps)
-english.AssocGroupPsd=Associate Photoshop (.psd) files
+english.AssocGroupPsd=Associate Photoshop (.psd) & CLIP STUDIO (.clip) files
 english.AssocGroupVideos=Associate video files (register for Default Apps)
+english.ThumbGroup=Windows Explorer Thumbnails
+english.ThumbTask=Enable Explorer thumbnails for non-native formats (.clip / .psd / .tga / .webp)
 english.OpenDefaultApps=Open Windows Default Apps settings to set StAnish View as default
 english.LaunchApp=Launch StAnish View
 english.DesktopIcon=Create a desktop shortcut
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopIcon}"; Flags: unchecked
+Name: "thumb_handler"; Description: "{cm:ThumbTask}"; GroupDescription: "{cm:ThumbGroup}"
 
 ; --- Image extensions ---
 Name: "assoc_png";  Description: "PNG (.png)";          GroupDescription: "{cm:AssocGroupImages}"
@@ -72,8 +80,9 @@ Name: "assoc_bmp";  Description: "BMP (.bmp)";          GroupDescription: "{cm:A
 Name: "assoc_tga";  Description: "TGA (.tga)";          GroupDescription: "{cm:AssocGroupImages}"
 Name: "assoc_tif";  Description: "TIFF (.tif, .tiff)";  GroupDescription: "{cm:AssocGroupImages}"
 
-; --- PSD ---
-Name: "assoc_psd";  Description: "Photoshop (.psd)";    GroupDescription: "{cm:AssocGroupPsd}"
+; --- PSD / CLIP ---
+Name: "assoc_psd";  Description: "Photoshop (.psd)";          GroupDescription: "{cm:AssocGroupPsd}"
+Name: "assoc_clip"; Description: "CLIP STUDIO PAINT (.clip)";  GroupDescription: "{cm:AssocGroupPsd}"
 
 ; --- Video extensions ---
 Name: "assoc_mp4";  Description: "MP4 (.mp4)";          GroupDescription: "{cm:AssocGroupVideos}"
@@ -84,6 +93,7 @@ Name: "assoc_avi";  Description: "AVI (.avi)";          GroupDescription: "{cm:A
 
 [Files]
 Source: "..\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\{#ThumbDllName}"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\LICENSE*"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
@@ -97,7 +107,7 @@ Root: HKCU; Subkey: "Software\{#AppId}\Capabilities"; ValueType: string; ValueNa
 Root: HKCU; Subkey: "Software\{#AppId}\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "StAnish View - image and video viewer"
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#AppId}"; ValueData: "Software\{#AppId}\Capabilities"; Flags: uninsdeletevalue
 
-; --- Per-extension ProgIDs, dedicated resource icons (-101..-113), OpenWithProgids, Capabilities ---
+; --- Per-extension ProgIDs, dedicated resource icons (-101..-114), OpenWithProgids, Capabilities ---
 ; PNG (-101)
 Root: HKCU; Subkey: "Software\Classes\{#AppId}.png"; ValueType: string; ValueData: "PNG Image ({#AppName})"; Tasks: assoc_png; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\{#AppId}.png\DefaultIcon"; ValueType: string; ValueData: """{app}\{#AppExeName}"",-101"; Tasks: assoc_png
@@ -200,6 +210,27 @@ Root: HKCU; Subkey: "Software\Classes\{#AppId}.avi\DefaultIcon"; ValueType: stri
 Root: HKCU; Subkey: "Software\Classes\{#AppId}.avi\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: assoc_avi
 Root: HKCU; Subkey: "Software\Classes\.avi\OpenWithProgids"; ValueType: string; ValueName: "{#AppId}.avi"; ValueData: ""; Tasks: assoc_avi; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\{#AppId}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".avi"; ValueData: "{#AppId}.avi"; Tasks: assoc_avi; Flags: uninsdeletevalue
+
+; CLIP (-114)
+Root: HKCU; Subkey: "Software\Classes\{#AppId}.clip"; ValueType: string; ValueData: "CLIP STUDIO PAINT Document ({#AppName})"; Tasks: assoc_clip; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#AppId}.clip\DefaultIcon"; ValueType: string; ValueData: """{app}\{#AppExeName}"",-114"; Tasks: assoc_clip
+Root: HKCU; Subkey: "Software\Classes\{#AppId}.clip\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: assoc_clip
+Root: HKCU; Subkey: "Software\Classes\.clip\OpenWithProgids"; ValueType: string; ValueName: "{#AppId}.clip"; ValueData: ""; Tasks: assoc_clip; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\{#AppId}\Capabilities\FileAssociations"; ValueType: string; ValueName: ".clip"; ValueData: "{#AppId}.clip"; Tasks: assoc_clip; Flags: uninsdeletevalue
+
+; --- Explorer Thumbnail Provider (HKCU; DisableProcessIsolation=1 for %LOCALAPPDATA% per-user install) ---
+Root: HKCU; Subkey: "Software\Classes\CLSID\{#ThumbClsid}"; ValueType: string; ValueData: "StAnish View Thumbnail Provider"; Tasks: thumb_handler; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\CLSID\{#ThumbClsid}"; ValueType: dword; ValueName: "DisableProcessIsolation"; ValueData: "1"; Tasks: thumb_handler
+Root: HKCU; Subkey: "Software\Classes\CLSID\{#ThumbClsid}\InprocServer32"; ValueType: string; ValueData: "{app}\{#ThumbDllName}"; Tasks: thumb_handler
+Root: HKCU; Subkey: "Software\Classes\CLSID\{#ThumbClsid}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"; Tasks: thumb_handler
+Root: HKCU; Subkey: "Software\Classes\.clip\ShellEx\{#ThumbHandlerIid}"; ValueType: string; ValueData: "{#ThumbClsid}"; Tasks: thumb_handler; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\.psd\ShellEx\{#ThumbHandlerIid}"; ValueType: string; ValueData: "{#ThumbClsid}"; Tasks: thumb_handler; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\.tga\ShellEx\{#ThumbHandlerIid}"; ValueType: string; ValueData: "{#ThumbClsid}"; Tasks: thumb_handler; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\.webp\ShellEx\{#ThumbHandlerIid}"; ValueType: string; ValueData: "{#ThumbClsid}"; Tasks: thumb_handler; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#AppId}.clip\ShellEx\{#ThumbHandlerIid}"; ValueType: string; ValueData: "{#ThumbClsid}"; Tasks: thumb_handler; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#AppId}.psd\ShellEx\{#ThumbHandlerIid}"; ValueType: string; ValueData: "{#ThumbClsid}"; Tasks: thumb_handler; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#AppId}.tga\ShellEx\{#ThumbHandlerIid}"; ValueType: string; ValueData: "{#ThumbClsid}"; Tasks: thumb_handler; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\{#AppId}.webp\ShellEx\{#ThumbHandlerIid}"; ValueType: string; ValueData: "{#ThumbClsid}"; Tasks: thumb_handler; Flags: uninsdeletekey
 
 [Run]
 Filename: "ms-settings:defaultapps?registeredAppUser={#AppId}"; Description: "{cm:OpenDefaultApps}"; Flags: shellexec postinstall skipifsilent

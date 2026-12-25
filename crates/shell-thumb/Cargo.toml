@@ -1,0 +1,25 @@
+[package]
+name = "shell-thumb"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "stanish_thumb"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+viewer-core = { path = "../viewer-core" }
+media-image = { path = "../media-image" }
+media-psd = { path = "../media-psd" }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+] }

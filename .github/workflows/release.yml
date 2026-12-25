@@ -62,6 +62,7 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
           cargo build --release --bin stanish-view
+          cargo build --release -p shell-thumb
 
       - name: Build Inno Setup installer
         shell: pwsh

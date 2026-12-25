@@ -487,6 +487,46 @@ fn select_renderer(env_value: Option<&str>) -> eframe::Renderer {
 
 /// Launches the native event loop. Compatible with
 /// `let _ = viewer_app::app::run();` in `main.rs`.
+/// Decodes the highest-resolution embedded PNG frame from `assets/icons/app.ico`
+/// into an [`egui::IconData`] so debug/test builds and runtime window titlebars /
+/// taskbars always display the StAnish View app icon.
+fn load_window_icon() -> Option<egui::IconData> {
+    const APP_ICO_BYTES: &[u8] = include_bytes!("../assets/icons/app.ico");
+    const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if APP_ICO_BYTES.len() < 6 {
+        return None;
+    }
+    let count = usize::from(u16::from_le_bytes([APP_ICO_BYTES[4], APP_ICO_BYTES[5]]));
+    let mut best: Option<(u32, &[u8])> = None;
+    for idx in 0..count {
+        let entry_off = 6usize.checked_add(idx.checked_mul(16)?)?;
+        let entry = APP_ICO_BYTES.get(entry_off..entry_off.checked_add(16)?)?;
+        let width = if entry[0] == 0 {
+            256u32
+        } else {
+            u32::from(entry[0])
+        };
+        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        let Some(payload) = APP_ICO_BYTES.get(offset..offset.checked_add(size)?) else {
+            continue;
+        };
+        if !payload.starts_with(PNG_MAGIC) {
+            continue;
+        }
+        if best.is_none_or(|(best_w, _)| width > best_w) {
+            best = Some((width, payload));
+        }
+    }
+    let (_, png_bytes) = best?;
+    let decoded = media_image::decode_bytes(png_bytes).ok()?;
+    Some(egui::IconData {
+        rgba: decoded.buffer.rgba8.clone(),
+        width: decoded.buffer.width,
+        height: decoded.buffer.height,
+    })
+}
+
 pub fn run() -> eframe::Result<()> {
     let exe_dir = match std::env::current_exe() {
         Ok(path) => path
@@ -564,11 +604,15 @@ pub fn run() -> eframe::Result<()> {
         wgpu_render_state: None,
     };
     let renderer = select_renderer(std::env::var("SMV_RENDERER").ok().as_deref());
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("StAnish View")
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([640.0, 400.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("StAnish View")
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([640.0, 400.0]),
+        viewport,
         renderer,
         wgpu_options: crate::video_wgpu::build_low_ram_wgpu_options(),
         ..eframe::NativeOptions::default()

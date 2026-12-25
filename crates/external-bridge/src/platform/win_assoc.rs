@@ -16,8 +16,8 @@ use viewer_core::traits::OsAssociationBridge;
 /// Extensions this application registers as a default handler for.
 /// Exactly the set required by the Batch 1 spec.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tga", ".tif", ".tiff", ".psd", ".mp4",
-    ".mov", ".mkv", ".webm", ".avi",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tga", ".tif", ".tiff", ".psd", ".clip",
+    ".mp4", ".mov", ".mkv", ".webm", ".avi",
 ];
 
 /// Application identifier used for ProgIDs and registry entries.
@@ -62,6 +62,7 @@ pub fn icon_resource_id(extension: &str) -> u16 {
         "mkv" => 111,
         "webm" => 112,
         "avi" => 113,
+        "clip" => 114,
         _ => 1,
     }
 }
@@ -488,7 +489,7 @@ mod tests {
             SUPPORTED_EXTENSIONS,
             &[
                 ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tga", ".tif", ".tiff", ".psd",
-                ".mp4", ".mov", ".mkv", ".webm", ".avi"
+                ".clip", ".mp4", ".mov", ".mkv", ".webm", ".avi"
             ]
         );
     }
@@ -512,6 +513,7 @@ mod tests {
         assert_eq!(icon_resource_id(".jpg"), icon_resource_id(".jpeg"));
         assert_eq!(icon_resource_id(".tif"), icon_resource_id(".tiff"));
         assert_eq!(icon_resource_id(".psd"), 108);
+        assert_eq!(icon_resource_id(".clip"), 114);
         assert_eq!(icon_resource_id(".mp4"), 109);
         assert_eq!(icon_resource_id(".unknown"), 1);
         assert_eq!(

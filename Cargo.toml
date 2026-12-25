@@ -7,6 +7,7 @@ members = [
     "crates/media-psd",
     "crates/media-video",
     "crates/viewer-app",
+    "crates/shell-thumb",
 ]
 resolver = "2"
 

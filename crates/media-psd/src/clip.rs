@@ -53,10 +53,15 @@ fn decode_preview_png(png_bytes: &[u8]) -> Result<PixelBuffer> {
     PixelBuffer::new(width, height, decoded.into_raw())
 }
 
+/// Decodes the embedded `CanvasPreview` PNG from any seekable `.clip` reader (Stage 1).
+pub fn read_clip_preview_reader<R: Read + Seek>(reader: R) -> Result<PixelBuffer> {
+    let png_bytes = extract_clip_preview_png(reader)?;
+    decode_preview_png(&png_bytes)
+}
+
 /// Decodes the embedded `CanvasPreview` PNG from raw `.clip` bytes (Stage 1).
 pub fn read_clip_preview_bytes(bytes: &[u8]) -> Result<PixelBuffer> {
-    let png_bytes = extract_clip_preview_png(Cursor::new(bytes))?;
-    decode_preview_png(&png_bytes)
+    read_clip_preview_reader(Cursor::new(bytes))
 }
 
 /// Stage 1 streaming `.clip` preview reader: opens `path` with a buffered

@@ -347,34 +347,49 @@ fn seek_skip_u32(
 
 /// Stage 1: opens `path`, seeks directly past Color Mode Data, Image
 /// Resources, and Layer and Mask Information (skipping tens/hundreds of MB
-/// of layer payloads on disk or SMB/NAS), reads only the merged composite
-/// Image Data section, immediately closes the OS file handle, and decodes
-/// the composite preview. Returns `(preview, file_size_bytes)`.
+/// Stage 1: reads a PSD from any seekable reader by seeking directly past
+/// Layer and Mask Information, reading only the merged composite Image Data
+/// section, and decoding the composite preview.
+pub fn read_psd_composite_reader<R: Read + Seek>(
+    mut reader: R,
+    file_size: u64,
+) -> Result<PixelBuffer> {
+    let mut header_bytes = [0u8; 26];
+    reader
+        .read_exact(&mut header_bytes)
+        .map_err(|error| decoder_error(format!("PSD header: unexpected EOF ({error})")))?;
+    let header = read_psd_header(&header_bytes)?;
+    let color_mode_len = read_u32_be(&mut reader, "color mode data len")?;
+    seek_skip_u32(&mut reader, color_mode_len, file_size, "color mode data")?;
+    let resources_len = read_u32_be(&mut reader, "image resources len")?;
+    seek_skip_u32(&mut reader, resources_len, file_size, "image resources")?;
+    let layer_mask_len = read_u32_be(&mut reader, "layer and mask info len")?;
+    seek_skip_u32(
+        &mut reader,
+        layer_mask_len,
+        file_size,
+        "layer and mask info",
+    )?;
+    let pos = reader.stream_position()?;
+    let remaining = usize::try_from(file_size.saturating_sub(pos))
+        .map_err(|_| decoder_error("PSD image data size overflow"))?;
+    let mut image_data = Vec::new();
+    image_data
+        .try_reserve_exact(remaining)
+        .map_err(|error| decoder_error(format!("PSD image data allocation failed: {error}")))?;
+    reader.read_to_end(&mut image_data)?;
+    decode_image_data(&image_data, &header)
+}
+
+/// Stage 1: reads a PSD file from disk by seeking directly past Layer and
+/// Mask Information (avoiding reading tens or hundreds of megabytes of layer
+/// payloads on disk or SMB/NAS), reads only the merged composite Image Data
+/// section, immediately closes the OS file handle, and decodes the composite
+/// preview. Returns `(preview, file_size_bytes)`.
 pub fn read_psd_composite_with_size(path: &Path) -> Result<(PixelBuffer, u64)> {
-    let (header, image_data, file_size) = {
-        let mut file = File::open(path)?;
-        let file_size = file.metadata()?.len();
-        let mut header_bytes = [0u8; 26];
-        file.read_exact(&mut header_bytes)
-            .map_err(|error| decoder_error(format!("PSD header: unexpected EOF ({error})")))?;
-        let header = read_psd_header(&header_bytes)?;
-        let color_mode_len = read_u32_be(&mut file, "color mode data len")?;
-        seek_skip_u32(&mut file, color_mode_len, file_size, "color mode data")?;
-        let resources_len = read_u32_be(&mut file, "image resources len")?;
-        seek_skip_u32(&mut file, resources_len, file_size, "image resources")?;
-        let layer_mask_len = read_u32_be(&mut file, "layer and mask info len")?;
-        seek_skip_u32(&mut file, layer_mask_len, file_size, "layer and mask info")?;
-        let pos = file.stream_position()?;
-        let remaining = usize::try_from(file_size.saturating_sub(pos))
-            .map_err(|_| decoder_error("PSD image data size overflow"))?;
-        let mut image_data = Vec::new();
-        image_data
-            .try_reserve_exact(remaining)
-            .map_err(|error| decoder_error(format!("PSD image data allocation failed: {error}")))?;
-        file.read_to_end(&mut image_data)?;
-        (header, image_data, file_size)
-    };
-    let preview = decode_image_data(&image_data, &header)?;
+    let file = File::open(path)?;
+    let file_size = file.metadata()?.len();
+    let preview = read_psd_composite_reader(file, file_size)?;
     Ok((preview, file_size))
 }
 

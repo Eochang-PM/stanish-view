@@ -1,45 +1,23 @@
 # Generates original MIT/Apache-2.0 multi-resolution Windows .ico files for
-# StAnish View (app icon + Plan A Dark Studio Split per-extension icons).
-# Typography: Outfit 500 Medium (SIL OFL 1.1) from scripts/fonts/Outfit-Medium.ttf
-# (or installed system Outfit font), with graceful fallback to Segoe UI Semibold.
+# StAnish View (P-1 Diagonal Viewfinder x Ribbon S x Focus Dot app icon + Plan A Dark Studio Split per-extension icons).
+# Typography: Bahnschrift Bold (DIN geometric sans-serif built into Windows 10/11),
+# with graceful fallback to Segoe UI Bold.
 # Uses built-in Windows .NET System.Drawing — zero external tools required.
 
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
 $outDir = Join-Path $PSScriptRoot "..\crates\viewer-app\assets\icons"
-$fontDir = Join-Path $PSScriptRoot "fonts"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-New-Item -ItemType Directory -Force -Path $fontDir | Out-Null
 
-$pfc = [System.Drawing.Text.PrivateFontCollection]::new()
-$script:UseOutfit = $false
-$script:OutfitFamily = $null
-$script:FontLabel = "Segoe UI Semibold (fallback)"
-
-$outfitTtf = Join-Path $fontDir "Outfit-Medium.ttf"
-if (Test-Path $outfitTtf) {
-    try {
-        $pfc.AddFontFile($outfitTtf)
-        if ($pfc.Families.Count -gt 0) {
-            $script:OutfitFamily = $pfc.Families[0]
-            $script:UseOutfit = $true
-            $script:FontLabel = "Outfit 500 Medium (scripts/fonts/Outfit-Medium.ttf)"
-        }
-    } catch {
-        Write-Warning "Failed to load Outfit-Medium.ttf; falling back to system font"
-    }
-}
-
-if (-not $script:UseOutfit) {
-    $installed = [System.Drawing.Text.InstalledFontCollection]::new()
-    foreach ($fam in $installed.Families) {
-        if ($fam.Name -eq "Outfit Medium" -or $fam.Name -eq "Outfit") {
-            $script:OutfitFamily = $fam
-            $script:UseOutfit = $true
-            $script:FontLabel = "$($fam.Name) (system installed)"
-            break
-        }
+$script:IconFontName = "Segoe UI"
+$script:FontLabel = "Segoe UI Bold (fallback)"
+$installed = [System.Drawing.Text.InstalledFontCollection]::new()
+foreach ($fam in $installed.Families) {
+    if ($fam.Name -eq "Bahnschrift") {
+        $script:IconFontName = "Bahnschrift"
+        $script:FontLabel = "Bahnschrift Bold (Windows DIN geometric)"
+        break
     }
 }
 
@@ -59,13 +37,54 @@ function New-RoundedRectPath {
     return $path
 }
 
-function New-IconFont {
-    param([float]$fontSize)
-    if ($script:UseOutfit -and $null -ne $script:OutfitFamily) {
-        # Static Medium TTF renders true 500 weight with FontStyle::Regular.
-        return [System.Drawing.Font]::new($script:OutfitFamily, $fontSize, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+function Draw-CenteredBadgeText {
+    param(
+        [System.Drawing.Graphics]$g,
+        [string]$label,
+        [float]$rawEmSize,
+        [float]$pillX,
+        [float]$pillY,
+        [float]$pillW,
+        [float]$pillH,
+        [float]$widthRatio,
+        [float]$heightRatio,
+        [System.Drawing.Brush]$brush
+    )
+    $ff = [System.Drawing.FontFamily]::new($script:IconFontName)
+    $sfPath = [System.Drawing.StringFormat]::new([System.Drawing.StringFormat]::GenericTypographic)
+    $sfPath.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+
+    $em = $rawEmSize
+    $gp = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+    $gp.AddString($label, $ff, [int][System.Drawing.FontStyle]::Bold, $em, [System.Drawing.PointF]::Empty, $sfPath)
+    $bounds = $gp.GetBounds()
+
+    $maxW = [float]($pillW * $widthRatio)
+    $maxH = [float]($pillH * $heightRatio)
+    $scale = [float]1.0
+    if ($bounds.Width -gt $maxW -and $bounds.Width -gt 0.1) {
+        $scale = [Math]::Min($scale, [float]($maxW / $bounds.Width))
     }
-    return [System.Drawing.Font]::new("Segoe UI Semibold", $fontSize, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+    if ($bounds.Height -gt $maxH -and $bounds.Height -gt 0.1) {
+        $scale = [Math]::Min($scale, [float]($maxH / $bounds.Height))
+    }
+    if ($scale -lt 0.999) {
+        $gp.Dispose()
+        $em = [float]($em * $scale)
+        $gp = [System.Drawing.Drawing2D.GraphicsPath]::new([System.Drawing.Drawing2D.FillMode]::Winding)
+        $gp.AddString($label, $ff, [int][System.Drawing.FontStyle]::Bold, $em, [System.Drawing.PointF]::Empty, $sfPath)
+        $bounds = $gp.GetBounds()
+    }
+
+    # Center by actual glyph ink bounds (eliminates GDI+ DrawString descender upward bias)
+    $dx = [float](($pillX + $pillW * 0.5) - ($bounds.X + $bounds.Width * 0.5))
+    $dy = [float](($pillY + $pillH * 0.5) - ($bounds.Y + $bounds.Height * 0.5))
+    $mat = [System.Drawing.Drawing2D.Matrix]::new()
+    $mat.Translate($dx, $dy)
+    $gp.Transform($mat)
+    $g.FillPath($brush, $gp)
+
+    $mat.Dispose(); $gp.Dispose(); $sfPath.Dispose(); $ff.Dispose()
 }
 
 function Write-IcoFromPngBuffers {
@@ -105,54 +124,129 @@ function Render-AppIcon {
     $bmp = [System.Drawing.Bitmap]::new($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
     $g.Clear([System.Drawing.Color]::Transparent)
 
-    $pad = [float]($size * 0.05)
-    $w = [float]($size - $pad * 2)
-    $r = [float]($size * 0.22)
+    # P-1: Diagonal Viewfinder x Clean Ribbon S x Focus Dot (256-unit coordinate system)
+    $u = [float]($size / 256.0)
 
-    $bgPath = New-RoundedRectPath $pad $pad $w $w $r
+    # Clean CSP-inspired light card background (#FFFFFF -> #E7EEF7)
+    $bgPath = New-RoundedRectPath ([float](12.0 * $u)) ([float](12.0 * $u)) ([float](232.0 * $u)) ([float](232.0 * $u)) ([float](54.0 * $u))
     $bgBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
-        [System.Drawing.PointF]::new($pad, $pad),
-        [System.Drawing.PointF]::new($pad, [float]($pad + $w)),
-        [System.Drawing.Color]::FromArgb(255, 28, 30, 38),
-        [System.Drawing.Color]::FromArgb(255, 13, 14, 18)
+        [System.Drawing.PointF]::new([float](12.0 * $u), [float](12.0 * $u)),
+        [System.Drawing.PointF]::new([float](12.0 * $u), [float](244.0 * $u)),
+        [System.Drawing.Color]::FromArgb(255, 255, 255, 255),
+        [System.Drawing.Color]::FromArgb(255, 231, 238, 247)
     )
     $g.FillPath($bgBrush, $bgPath)
 
-    $borderPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 62, 66, 82), [float][Math]::Max(1.0, $size * 0.035))
+    $borderPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 203, 213, 225), [float]([Math]::Max(1.0, 6.0 * $u)))
     $g.DrawPath($borderPen, $bgPath)
 
-    # Stylized studio viewfinder + play/frame accent
-    $accent = [System.Drawing.Color]::FromArgb(255, 79, 140, 255)
-    $accentPen = [System.Drawing.Pen]::new($accent, [float][Math]::Max(1.5, $size * 0.075))
-    $accentPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
-    $accentPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-    $accentPen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+    # Diagonal bold viewfinder brackets (top-left & bottom-right, #1E2636)
+    $bracketW = [float]([Math]::Max(1.2, 15.0 * $u))
+    $bracketPen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 30, 38, 54), $bracketW)
+    $bracketPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $bracketPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $bracketPen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
 
-    $inner = [float]($size * 0.26)
-    $iw = [float]($size - $inner * 2)
-    $innerPath = New-RoundedRectPath $inner $inner $iw $iw ([float]($size * 0.10))
-    $g.DrawPath($accentPen, $innerPath)
+    $tlBracket = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $tlBracket.AddLine([float](40.0 * $u), [float](84.0 * $u), [float](40.0 * $u), [float](52.0 * $u))
+    $tlBracket.AddArc([float](40.0 * $u), [float](40.0 * $u), [float](24.0 * $u), [float](24.0 * $u), [float]180, [float]90)
+    $tlBracket.AddLine([float](52.0 * $u), [float](40.0 * $u), [float](84.0 * $u), [float](40.0 * $u))
+    $g.DrawPath($bracketPen, $tlBracket)
 
-    # Center triangle (media play glyph)
-    $cx = [float]($size * 0.52)
-    $cy = [float]($size * 0.50)
-    $triR = [float]($size * 0.145)
-    $pts = [System.Drawing.PointF[]]@(
-        [System.Drawing.PointF]::new([float]($cx - $triR * 0.75), [float]($cy - $triR * 0.90)),
-        [System.Drawing.PointF]::new([float]($cx + $triR * 1.05), $cy),
-        [System.Drawing.PointF]::new([float]($cx - $triR * 0.75), [float]($cy + $triR * 0.90))
+    $brBracket = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $brBracket.AddLine([float](216.0 * $u), [float](172.0 * $u), [float](216.0 * $u), [float](204.0 * $u))
+    $brBracket.AddArc([float](192.0 * $u), [float](192.0 * $u), [float](24.0 * $u), [float](24.0 * $u), [float]0, [float]90)
+    $brBracket.AddLine([float](204.0 * $u), [float](216.0 * $u), [float](172.0 * $u), [float](216.0 * $u))
+    $g.DrawPath($bracketPen, $brBracket)
+
+    # Top-right catchy focus dot (cx=204, cy=52, r=14, CSP blue gradient)
+    $dotBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
+        [System.Drawing.PointF]::new([float](190.0 * $u), [float](38.0 * $u)),
+        [System.Drawing.PointF]::new([float](218.0 * $u), [float](66.0 * $u)),
+        [System.Drawing.Color]::FromArgb(255, 56, 189, 248),
+        [System.Drawing.Color]::FromArgb(255, 21, 101, 216)
     )
-    $whiteBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 244, 244, 248))
+    $g.FillEllipse($dotBrush, [float](190.0 * $u), [float](38.0 * $u), [float](28.0 * $u), [float](28.0 * $u))
+
+    # Centered Clean Ribbon S (scaled 0.82 around center 128,128)
+    $gState = $g.Save()
+    $g.TranslateTransform([float](128.0 * $u), [float](128.0 * $u))
+    $g.ScaleTransform([float]0.82, [float]0.82)
+    $g.TranslateTransform([float](-128.0 * $u), [float](-128.0 * $u))
+
+    $strokeW = [float]([Math]::Max(2.2, 30.0 * $u))
+    $upperPath = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $upperPath.AddLine([float](190.0 * $u), [float](66.0 * $u), [float](104.0 * $u), [float](66.0 * $u))
+    $upperPath.AddBezier(
+        [float](104.0 * $u), [float](66.0 * $u),
+        [float](75.0 * $u),  [float](66.0 * $u),
+        [float](58.0 * $u),  [float](82.0 * $u),
+        [float](58.0 * $u),  [float](104.0 * $u)
+    )
+    $upperPath.AddBezier(
+        [float](58.0 * $u),  [float](104.0 * $u),
+        [float](58.0 * $u),  [float](126.0 * $u),
+        [float](75.0 * $u),  [float](138.0 * $u),
+        [float](104.0 * $u), [float](138.0 * $u)
+    )
+    $upperPath.AddLine([float](104.0 * $u), [float](138.0 * $u), [float](148.0 * $u), [float](138.0 * $u))
+
+    $slatePen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(255, 30, 38, 54), $strokeW)
+    $slatePen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $slatePen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $slatePen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+    $g.DrawPath($slatePen, $upperPath)
+
+    # Lower S ribbon (CSP sky-to-cobalt blue gradient #38BDF8 -> #1565D8)
+    $lowerPath = [System.Drawing.Drawing2D.GraphicsPath]::new()
+    $lowerPath.AddLine([float](66.0 * $u), [float](190.0 * $u), [float](152.0 * $u), [float](190.0 * $u))
+    $lowerPath.AddBezier(
+        [float](152.0 * $u), [float](190.0 * $u),
+        [float](181.0 * $u), [float](190.0 * $u),
+        [float](198.0 * $u), [float](174.0 * $u),
+        [float](198.0 * $u), [float](152.0 * $u)
+    )
+    $lowerPath.AddBezier(
+        [float](198.0 * $u), [float](152.0 * $u),
+        [float](198.0 * $u), [float](130.0 * $u),
+        [float](181.0 * $u), [float](118.0 * $u),
+        [float](152.0 * $u), [float](118.0 * $u)
+    )
+    $lowerPath.AddLine([float](152.0 * $u), [float](118.0 * $u), [float](108.0 * $u), [float](118.0 * $u))
+
+    $blueBrush = [System.Drawing.Drawing2D.LinearGradientBrush]::new(
+        [System.Drawing.PointF]::new([float](66.0 * $u), [float](118.0 * $u)),
+        [System.Drawing.PointF]::new([float](198.0 * $u), [float](190.0 * $u)),
+        [System.Drawing.Color]::FromArgb(255, 56, 189, 248),
+        [System.Drawing.Color]::FromArgb(255, 21, 101, 216)
+    )
+    $bluePen = [System.Drawing.Pen]::new($blueBrush, $strokeW)
+    $bluePen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $bluePen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $bluePen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+    $g.DrawPath($bluePen, $lowerPath)
+
+    # Center white play notch
+    $pts = [System.Drawing.PointF[]]@(
+        [System.Drawing.PointF]::new([float](117.0 * $u), [float](112.0 * $u)),
+        [System.Drawing.PointF]::new([float](149.0 * $u), [float](128.0 * $u)),
+        [System.Drawing.PointF]::new([float](117.0 * $u), [float](144.0 * $u))
+    )
+    $whiteBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 255, 255, 255))
     $g.FillPolygon($whiteBrush, $pts)
+
+    $g.Restore($gState)
 
     $ms = [System.IO.MemoryStream]::new()
     $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
     $bytes = $ms.ToArray()
 
-    $ms.Dispose(); $whiteBrush.Dispose(); $innerPath.Dispose(); $accentPen.Dispose()
-    $borderPen.Dispose(); $bgBrush.Dispose(); $bgPath.Dispose(); $g.Dispose(); $bmp.Dispose()
+    $ms.Dispose(); $whiteBrush.Dispose(); $bluePen.Dispose(); $blueBrush.Dispose(); $lowerPath.Dispose()
+    $slatePen.Dispose(); $upperPath.Dispose(); $dotBrush.Dispose(); $brBracket.Dispose(); $tlBracket.Dispose()
+    $bracketPen.Dispose(); $borderPen.Dispose(); $bgBrush.Dispose(); $bgPath.Dispose(); $g.Dispose(); $bmp.Dispose()
     return , $bytes
 }
 
@@ -181,39 +275,25 @@ function Render-FileIcon {
     $softBrush = [System.Drawing.SolidBrush]::new($softColor)
     $textBrush = [System.Drawing.SolidBrush]::new($fgColor)
 
-    $sf = [System.Drawing.StringFormat]::new([System.Drawing.StringFormat]::GenericTypographic)
-    $sf.Alignment = [System.Drawing.StringAlignment]::Center
-    $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-    $sf.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
-
     if ($size -le 16) {
-        # Plan A adaptive 16px compact design: dark square + colored border + centered pill + crisp Outfit text
-        $cardPath = New-RoundedRectPath ([float](3.0 * $u)) ([float](3.0 * $u)) ([float](58.0 * $u)) ([float](58.0 * $u)) ([float](12.0 * $u))
+        # 16px compact Details view (Style 3): full-width bold color band for maximum 1080p/1440p legibility
+        $cardPath = New-RoundedRectPath ([float](2.5 * $u)) ([float](2.5 * $u)) ([float](59.0 * $u)) ([float](59.0 * $u)) ([float](11.0 * $u))
         $darkBrush = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(255, 24, 26, 34))
         $g.FillPath($darkBrush, $cardPath)
-        $borderPen = [System.Drawing.Pen]::new($softColor, [float]([Math]::Max(1.0, 4.0 * $u)))
+        $borderPen = [System.Drawing.Pen]::new($softColor, [float]([Math]::Max(1.0, 4.2 * $u)))
         $g.DrawPath($borderPen, $cardPath)
 
-        $pillX = [float](7.0 * $u)
-        $pillY = [float](14.0 * $u)
-        $pillW = [float](50.0 * $u)
-        $pillH = [float](36.0 * $u)
-        $pillPath = New-RoundedRectPath $pillX $pillY $pillW $pillH ([float](7.0 * $u))
+        $pillX = [float](3.0 * $u)
+        $pillY = [float](12.0 * $u)
+        $pillW = [float](58.0 * $u)
+        $pillH = [float](40.0 * $u)
+        $pillPath = New-RoundedRectPath $pillX $pillY $pillW $pillH ([float](6.0 * $u))
         $g.FillPath($bgBrush, $pillPath)
 
-        $rawFs = if ($label.Length -ge 4) { [float](19.2 * $u) } else { [float](24.0 * $u) }
-        $font = New-IconFont ([float][Math]::Max(5.2, $rawFs))
-        $maxW = [float]($pillW * 0.90)
-        $measured = $g.MeasureString($label, $font, [System.Drawing.PointF]::Empty, $sf)
-        if ($measured.Width -gt $maxW -and $measured.Width -gt 0.1) {
-            $adj = [float]($font.Size * ($maxW / $measured.Width))
-            $font.Dispose()
-            $font = New-IconFont $adj
-        }
-        $textRect = [System.Drawing.RectangleF]::new($pillX, [float]($pillY + 0.5 * $u), $pillW, $pillH)
-        $g.DrawString($label, $font, $textBrush, $textRect, $sf)
+        $rawFs = if ($label.Length -ge 4) { [float](22.5 * $u) } else { [float](27.0 * $u) }
+        Draw-CenteredBadgeText $g $label ([float][Math]::Max(5.8, $rawFs)) $pillX $pillY $pillW $pillH ([float]0.90) ([float]0.76) $textBrush
 
-        $font.Dispose(); $pillPath.Dispose(); $borderPen.Dispose(); $darkBrush.Dispose(); $cardPath.Dispose()
+        $pillPath.Dispose(); $borderPen.Dispose(); $darkBrush.Dispose(); $cardPath.Dispose()
     } else {
         # Plan A full Dark Studio Split (>= 24px): dark card + top accent strip + category glyph + wide Outfit pill
         $cardX = [float](6.0 * $u)
@@ -286,28 +366,19 @@ function Render-FileIcon {
             $sunBrush.Dispose(); $framePath.Dispose()
         }
 
-        # Bottom wide color pill
-        $pillX = [float](8.5 * $u)
-        $pillY = [float](35.5 * $u)
-        $pillW = [float](47.0 * $u)
-        $pillH = [float](23.0 * $u)
+        # Bottom wide color pill (Style 1: wider 51u pill + crisp Bahnschrift Bold)
+        $pillX = [float](6.5 * $u)
+        $pillY = [float](34.0 * $u)
+        $pillW = [float](51.0 * $u)
+        $pillH = [float](25.0 * $u)
         $pillPath = New-RoundedRectPath $pillX $pillY $pillW $pillH ([float](6.5 * $u))
         $g.FillPath($bgBrush, $pillPath)
 
-        # Crisp Outfit 500 Medium typography, tightly fitted without loose gaps
-        $rawFs = if ($label.Length -ge 4) { [float](15.0 * $u) } else { [float](18.2 * $u) }
-        $font = New-IconFont ([float][Math]::Max(6.0, $rawFs))
-        $maxW = [float]($pillW * 0.86)
-        $measured = $g.MeasureString($label, $font, [System.Drawing.PointF]::Empty, $sf)
-        if ($measured.Width -gt $maxW -and $measured.Width -gt 0.1) {
-            $adj = [float]($font.Size * ($maxW / $measured.Width))
-            $font.Dispose()
-            $font = New-IconFont $adj
-        }
-        $textRect = [System.Drawing.RectangleF]::new($pillX, [float]($pillY + 0.6 * $u), $pillW, $pillH)
-        $g.DrawString($label, $font, $textBrush, $textRect, $sf)
+        # Crisp DIN-style Bahnschrift Bold typography centered by exact glyph ink bounds
+        $rawFs = if ($label.Length -ge 4) { [float](18.2 * $u) } else { [float](21.0 * $u) }
+        Draw-CenteredBadgeText $g $label ([float][Math]::Max(6.5, $rawFs)) $pillX $pillY $pillW $pillH ([float]0.88) ([float]0.72) $textBrush
 
-        $font.Dispose(); $pillPath.Dispose(); $glyphPen.Dispose()
+        $pillPath.Dispose(); $glyphPen.Dispose()
         $stripPath.Dispose(); $borderPen.Dispose(); $cardBrush.Dispose(); $cardPath.Dispose()
     }
 
@@ -315,7 +386,7 @@ function Render-FileIcon {
     $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
     $bytes = $ms.ToArray()
 
-    $ms.Dispose(); $sf.Dispose(); $textBrush.Dispose(); $softBrush.Dispose(); $bgBrush.Dispose()
+    $ms.Dispose(); $textBrush.Dispose(); $softBrush.Dispose(); $bgBrush.Dispose()
     $g.Dispose(); $bmp.Dispose()
     return , $bytes
 }
@@ -325,8 +396,8 @@ $appPngs = [System.Collections.Generic.List[byte[]]]::new()
 foreach ($s in $sizes) { $appPngs.Add((Render-AppIcon $s)) }
 Write-IcoFromPngBuffers (Join-Path $outDir "app.ico") $sizes $appPngs
 
-# 2. Per-extension file-type icons (matching icons.rc resource IDs 101..113)
-#    Plan A + Outfit 500 Medium + custom zero-collision studio palette.
+# 2. Per-extension file-type icons (matching icons.rc resource IDs 101..114)
+#    Plan A + Bahnschrift Bold (Style 1 for >=24px, Style 3 full-band for 16px) + zero-collision studio palette.
 $specs = @(
     @{ File = "ext_png.ico";  Label = "PNG";  Bg = "#DC2626"; Soft = "#F87171"; Fg = "#FFFFFF"; Kind = "image" },
     @{ File = "ext_jpg.ico";  Label = "JPG";  Bg = "#0891B2"; Soft = "#22D3EE"; Fg = "#FFFFFF"; Kind = "image" },
@@ -340,7 +411,8 @@ $specs = @(
     @{ File = "ext_mov.ico";  Label = "MOV";  Bg = "#0284C7"; Soft = "#38BDF8"; Fg = "#FFFFFF"; Kind = "video" },
     @{ File = "ext_mkv.ico";  Label = "MKV";  Bg = "#334155"; Soft = "#FACC15"; Fg = "#FDE047"; Kind = "video" },
     @{ File = "ext_webm.ico"; Label = "WEBM"; Bg = "#65A30D"; Soft = "#A3E635"; Fg = "#FFFFFF"; Kind = "video" },
-    @{ File = "ext_avi.ico";  Label = "AVI";  Bg = "#92400E"; Soft = "#F59E0B"; Fg = "#FFFFFF"; Kind = "video" }
+    @{ File = "ext_avi.ico";  Label = "AVI";  Bg = "#92400E"; Soft = "#F59E0B"; Fg = "#FFFFFF"; Kind = "video" },
+    @{ File = "ext_clip.ico"; Label = "CLIP"; Bg = "#E2E8F0"; Soft = "#38BDF8"; Fg = "#0F172A"; Kind = "psd"   }
 )
 
 foreach ($spec in $specs) {
@@ -351,8 +423,4 @@ foreach ($spec in $specs) {
     Write-IcoFromPngBuffers (Join-Path $outDir $spec.File) $sizes $pngs
 }
 
-$pfc.Dispose()
-Write-Host "Generated $($specs.Count + 1) Plan-A icons using $($script:FontLabel) in $outDir"
-if (-not $script:UseOutfit) {
-    Write-Host "Tip: Place Outfit-Medium.ttf (SIL OFL 1.1) in scripts\fonts\Outfit-Medium.ttf and re-run for exact Outfit 500 Medium typography."
-}
+Write-Host "Generated $($specs.Count + 1) icons (P-1 app logo + Plan-A extensions) using $($script:FontLabel) in $outDir"

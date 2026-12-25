@@ -3,11 +3,26 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/icons");
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let icons_dir = manifest_dir.join("assets").join("icons");
+    if let Ok(entries) = std::fs::read_dir(&icons_dir) {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| {
+                matches!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("ico" | "rc")
+                )
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let icons_dir = manifest_dir.join("assets").join("icons");
     let rc_path = icons_dir.join("icons.rc");
     let app_ico = icons_dir.join("app.ico");
     if !rc_path.exists() || !app_ico.exists() {
