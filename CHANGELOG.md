@@ -4,7 +4,7 @@ StAnish View の主な変更点・仕様変更をまとめています。
 
 ## [Unreleased]
 
-## [v0.2.1]
+## [v0.2.1-beta.1]
 
 ### 新機能
 - **macOS（Universal: Apple Silicon / Intel, macOS 12 以降）対応**: Metal バックエンドによる GPU 高精細描画・`.clip` / `.psd` / 画像 / 動画閲覧、`StAnish View.app` Universal バイナリ＆`.dmg` 配布（無料アドホック署名付き）、クリップボードコピー（`pbcopy` / `osascript`）、`.app` 外部アプリ起動（`open -a`）、Homebrew/MacPorts の `ffmpeg` 自動検出、アプリ内アップデート確認に対応
