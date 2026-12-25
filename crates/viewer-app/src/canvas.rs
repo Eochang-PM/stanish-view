@@ -352,8 +352,24 @@ impl Canvas {
                         if let Some(pointer) =
                             input.pointer.hover_pos().filter(|p| viewport.contains(*p))
                         {
-                            if modifiers.alt {
-                                // Photoshop-style Alt + Wheel zoom anchored at pointer.
+                            let plain = !modifiers.ctrl
+                                && !modifiers.shift
+                                && !modifiers.command
+                                && !modifiers.alt;
+                            let alt_only = modifiers.alt
+                                && !modifiers.ctrl
+                                && !modifiers.shift
+                                && !modifiers.command;
+                            let zoom_wheel = match state.config.wheel_action {
+                                viewer_core::config::WheelAction::Navigate => alt_only,
+                                viewer_core::config::WheelAction::Zoom => plain,
+                            };
+                            let nav_wheel = match state.config.wheel_action {
+                                viewer_core::config::WheelAction::Navigate => plain,
+                                viewer_core::config::WheelAction::Zoom => alt_only,
+                            };
+                            if zoom_wheel {
+                                // Zoom anchored at pointer.
                                 let lines = match unit {
                                     egui::MouseWheelUnit::Line => delta.y,
                                     egui::MouseWheelUnit::Point => delta.y / 40.0,
@@ -366,12 +382,8 @@ impl Canvas {
                                     let base = if state.fit_to_window { 1.0 } else { state.zoom };
                                     state.set_zoom(base * factor);
                                 }
-                            } else if !modifiers.ctrl
-                                && !modifiers.shift
-                                && !modifiers.command
-                                && delta.y.abs() > 0.01
-                            {
-                                // Plain Wheel steps through previous / next media in folder.
+                            } else if nav_wheel && delta.y.abs() > 0.01 {
+                                // Step through previous / next media in folder.
                                 result.folder_step = if delta.y > 0.0 { -1 } else { 1 };
                             }
                         }

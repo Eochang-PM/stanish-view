@@ -157,7 +157,7 @@ pub(crate) fn stream_decode_args_for_mode(
     );
     match mode {
         DecodeMode::Playback => {
-            args.extend(["-vsync", "0"].iter().map(OsString::from));
+            args.extend(["-fps_mode", "passthrough"].iter().map(OsString::from));
         }
         DecodeMode::ScrubKeyframe => {
             args.extend(["-frames:v", "1"].iter().map(OsString::from));

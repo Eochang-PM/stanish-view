@@ -36,7 +36,7 @@ use viewer_core::command::CommandId;
 use viewer_core::config::{
     default_pictures_dir, load_config, resolve_config_path, resolve_screenshot_dir, save_config,
     AppConfig, ExternalAppPreset, HardwareProfilePref, ScaleFilterMode, ThemeMode,
-    TransparentBgMode, UiLanguage,
+    TransparentBgMode, UiLanguage, WheelAction,
 };
 use viewer_core::media::{DecodedVideoFrame, PixelBuffer, SessionId};
 use viewer_core::traits::{ClipboardBridge, MediaExporter, OsAssociationBridge};
@@ -407,6 +407,7 @@ struct SettingsDraft {
     theme: ThemeMode,
     transparent_bg: TransparentBgMode,
     scale_filter: ScaleFilterMode,
+    wheel_action: WheelAction,
     auto_check_updates: bool,
     show_full_filename: bool,
     screenshot_dir: String,
@@ -423,6 +424,7 @@ impl SettingsDraft {
             theme: config.theme,
             transparent_bg: config.transparent_bg,
             scale_filter: config.scale_filter,
+            wheel_action: config.wheel_action,
             auto_check_updates: config.auto_check_updates,
             show_full_filename: config.show_full_filename,
             screenshot_dir: config.screenshot_dir.clone().unwrap_or_default(),
@@ -1078,6 +1080,11 @@ struct StudioViewer {
     psd: PsdSessionState,
     annotate: AnnotationSessionState,
     annotation_drawing: bool,
+    pen_filtered_pos: Option<Pos2>,
+    pen_live_tip: Option<[f32; 2]>,
+    pen_last_sample: Option<(Pos2, Instant)>,
+    eraser_last_pos: Option<[f32; 2]>,
+    eraser_undo_recorded: bool,
     inline_text_anchor: Option<([f32; 2], u64)>,
     inline_text_editing_index: Option<usize>,
     inline_text_focus_pending: bool,
@@ -1123,8 +1130,10 @@ struct StudioViewer {
     update_startup_checked: bool,
     update_status_text: Option<String>,
     available_update: Option<crate::updater::ReleaseInfo>,
+    update_banner_open: bool,
     update_modal_open: bool,
     update_error_text: Option<String>,
+    settings_prev_open: bool,
     sequence_export_modal_open: bool,
     sequence_start_frame: u64,
     sequence_end_frame: u64,
@@ -1164,6 +1173,11 @@ impl StudioViewer {
             psd: PsdSessionState::new(),
             annotate: AnnotationSessionState::new(),
             annotation_drawing: false,
+            pen_filtered_pos: None,
+            pen_live_tip: None,
+            pen_last_sample: None,
+            eraser_last_pos: None,
+            eraser_undo_recorded: false,
             inline_text_anchor: None,
             inline_text_editing_index: None,
             inline_text_focus_pending: false,
@@ -1198,8 +1212,10 @@ impl StudioViewer {
             update_startup_checked: false,
             update_status_text: None,
             available_update: None,
+            update_banner_open: false,
             update_modal_open: false,
             update_error_text: None,
+            settings_prev_open: false,
             sequence_export_modal_open: false,
             sequence_start_frame: 0,
             sequence_end_frame: 0,
@@ -1910,7 +1926,24 @@ impl StudioViewer {
                                 self.available_update = Some(*release);
                                 self.update_error_text = None;
                                 self.update_status_text = None;
-                                self.update_modal_open = true;
+                                if manual {
+                                    self.update_banner_open = false;
+                                    self.update_modal_open = true;
+                                } else {
+                                    let today = today_date_ymd();
+                                    let already_notified_today =
+                                        self.state.config.last_update_notified_date.as_deref()
+                                            == Some(today.as_str());
+                                    if !already_notified_today {
+                                        self.update_banner_open = true;
+                                        self.state.config.last_update_notified_date = Some(today);
+                                        let path = self.config_path.clone();
+                                        let cfg = self.state.config.clone();
+                                        std::thread::spawn(move || {
+                                            let _ = save_config(&path, &cfg);
+                                        });
+                                    }
+                                }
                             }
                         }
                         Err(err) => {
@@ -2096,10 +2129,42 @@ impl StudioViewer {
                     self.state.show_annotation_bar = true;
                     true
                 }
+                (egui::Key::E, m)
+                    if !m.command && !m.alt && (m.shift || self.state.show_annotation_bar) =>
+                {
+                    self.annotate.active_tool =
+                        if self.annotate.active_tool == ActiveAnnotationTool::Eraser {
+                            ActiveAnnotationTool::None
+                        } else {
+                            ActiveAnnotationTool::Eraser
+                        };
+                    self.annotation_drawing = false;
+                    self.pen_filtered_pos = None;
+                    self.pen_live_tip = None;
+                    self.pen_last_sample = None;
+                    self.eraser_last_pos = None;
+                    self.eraser_undo_recorded = false;
+                    self.inline_text_anchor = None;
+                    self.inline_text_focus_pending = false;
+                    self.inline_text_rect = None;
+                    self.annotate.pending_stroke.clear();
+                    self.state.show_annotation_bar = true;
+                    true
+                }
                 (egui::Key::L, m) if !m.command && !m.alt && !m.shift && psd_active => {
                     let open_layers = !self.state.show_layer_panel;
                     self.state.show_layer_panel = open_layers;
                     self.state.show_details_drawer = false;
+                    true
+                }
+                // Ctrl+Alt+S: Save As PNG export dialog.
+                (egui::Key::S, m) if m.command && m.alt && !m.shift => {
+                    self.export_annotations(ctx, false);
+                    true
+                }
+                // Ctrl+S: Save As PSD export dialog.
+                (egui::Key::S, m) if m.command && !m.alt && !m.shift => {
+                    self.export_annotations(ctx, true);
                     true
                 }
                 // Alt+I: quick PNG screenshot to the configured folder (MPC-BE style).
@@ -2467,36 +2532,19 @@ impl StudioViewer {
                         .as_deref()
                         .and_then(|src| std::fs::read(src).ok())
                         .and_then(|orig_bytes| {
-                            let pen = media_annotate::render_stroke_layer(
+                            let ann = media_annotate::render_annotation_layer(
                                 &document,
                                 frame,
                                 buffer.width,
                                 buffer.height,
                             )
                             .ok()?;
-                            let text = media_annotate::render_text_layer(
-                                &document,
-                                frame,
-                                buffer.width,
-                                buffer.height,
-                            )
-                            .ok()?;
-                            let frame_items = document.items_for_frame(frame);
-                            let has_pen = frame_items
-                                .iter()
-                                .any(|i| matches!(i.kind, AnnotationKind::Stroke { .. }));
-                            let has_text = frame_items
-                                .iter()
-                                .any(|i| matches!(i.kind, AnnotationKind::Text { .. }));
+                            let has_annotations = !document.items_for_frame(frame).is_empty();
                             let mut extra: Vec<(&str, &PixelBuffer)> = Vec::new();
                             let mut merged = buffer.clone();
-                            if has_pen {
-                                merged = media_annotate::composite_over(&merged, &pen).ok()?;
-                                extra.push(("Pen", &pen));
-                            }
-                            if has_text {
-                                merged = media_annotate::composite_over(&merged, &text).ok()?;
-                                extra.push(("Text", &text));
+                            if has_annotations {
+                                merged = media_annotate::composite_over(&merged, &ann).ok()?;
+                                extra.push(("Annotations", &ann));
                             }
                             media_psd::append_layers_to_psd(&out_path, &orig_bytes, &extra, &merged)
                                 .ok()
@@ -2735,6 +2783,11 @@ impl StudioViewer {
             AnnotationPanelAction::SelectTool(tool) => {
                 self.annotate.active_tool = tool;
                 self.annotation_drawing = false;
+                self.pen_filtered_pos = None;
+                self.pen_live_tip = None;
+                self.pen_last_sample = None;
+                self.eraser_last_pos = None;
+                self.eraser_undo_recorded = false;
                 self.clear_text_edit_state();
                 self.annotate.pending_stroke.clear();
             }
@@ -2995,6 +3048,11 @@ impl StudioViewer {
     fn handle_annotation_input(&mut self, ui: &Ui, viewport: Rect) {
         let Some(image_rect) = self.annotation_image_rect(viewport) else {
             self.annotation_drawing = false;
+            self.pen_filtered_pos = None;
+            self.pen_live_tip = None;
+            self.pen_last_sample = None;
+            self.eraser_last_pos = None;
+            self.eraser_undo_recorded = false;
             self.dragging_text = None;
             return;
         };
@@ -3002,7 +3060,7 @@ impl StudioViewer {
         if let Some(hover) = ui.input(|i| i.pointer.hover_pos()) {
             if image_rect.contains(hover) {
                 match self.annotate.active_tool {
-                    ActiveAnnotationTool::Pen => {
+                    ActiveAnnotationTool::Pen | ActiveAnnotationTool::Eraser => {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                     }
                     ActiveAnnotationTool::Text => {
@@ -3021,33 +3079,103 @@ impl StudioViewer {
                 }
             }
         }
-        let push_filtered = |annotate: &mut AnnotationSessionState, pos: egui::Pos2| {
-            let pt = normalized_canvas_point(image_rect, pos);
-            let should_push = match annotate.pending_stroke.last() {
-                None => true,
-                Some(&prev) => {
-                    let prev_screen = egui::pos2(
-                        image_rect.min.x + prev[0] * image_rect.width(),
-                        image_rect.min.y + prev[1] * image_rect.height(),
-                    );
-                    // 1.5 px screen-space deadband filters hand micro-jitter
-                    // while preserving smooth, responsive fast strokes.
-                    prev_screen.distance_sq(pos) >= 2.25
-                }
+
+        let eraser_r_px =
+            crate::panels::eraser_radius_screen(image_rect, self.annotate.style.stroke_width);
+        let eraser_rx = eraser_r_px / image_rect.width().max(1.0);
+        let eraser_ry = eraser_r_px / image_rect.height().max(1.0);
+
+        // Velocity-adaptive EMA stabilizer for pen-tablet & mouse drawing:
+        // slow precision work gets gentle jitter smoothing (alpha ~0.38),
+        // while fast sweeps rise to ~0.94 for near-zero lag tracking.
+        let push_stabilized = |annotate: &mut AnnotationSessionState,
+                               filtered: &mut Option<Pos2>,
+                               live_tip: &mut Option<[f32; 2]>,
+                               last_sample: &mut Option<(Pos2, Instant)>,
+                               pos: egui::Pos2,
+                               force_exact: bool| {
+            let raw_norm = normalized_canvas_point(image_rect, pos);
+            *live_tip = Some(raw_norm);
+            let now = Instant::now();
+            let smooth_pos = if force_exact {
+                *filtered = Some(pos);
+                *last_sample = Some((pos, now));
+                pos
+            } else {
+                let speed_px_per_sec = match *last_sample {
+                    Some((prev_p, prev_t)) => {
+                        let dt = now.duration_since(prev_t).as_secs_f32().clamp(0.002, 0.05);
+                        prev_p.distance(pos) / dt
+                    }
+                    None => 0.0,
+                };
+                *last_sample = Some((pos, now));
+                let t_speed = ((speed_px_per_sec - 80.0) / 820.0).clamp(0.0, 1.0);
+                let alpha = 0.38 + 0.56 * t_speed;
+                let next = match *filtered {
+                    Some(prev) => Pos2::new(
+                        prev.x + alpha * (pos.x - prev.x),
+                        prev.y + alpha * (pos.y - prev.y),
+                    ),
+                    None => pos,
+                };
+                *filtered = Some(next);
+                next
             };
+            let pt = normalized_canvas_point(image_rect, smooth_pos);
+            let should_push = force_exact
+                || match annotate.pending_stroke.last() {
+                    None => true,
+                    Some(&prev) => {
+                        let prev_screen = egui::pos2(
+                            image_rect.min.x + prev[0] * image_rect.width(),
+                            image_rect.min.y + prev[1] * image_rect.height(),
+                        );
+                        // 0.75 px minimum spacing keeps fine kanji/retakes crisp
+                        // without bloating point arrays on high-Hz pen tablets.
+                        prev_screen.distance_sq(smooth_pos) >= 0.5625
+                    }
+                };
             if should_push {
                 annotate.push_stroke_point(pt);
             }
         };
+
         let events = ui.input(|input| input.events.clone());
         for event in events {
             match event {
                 egui::Event::PointerMoved(pos) => {
-                    if self.annotation_drawing
-                        && self.annotate.active_tool == ActiveAnnotationTool::Pen
-                    {
-                        push_filtered(&mut self.annotate, pos);
-                        ui.ctx().request_repaint();
+                    if self.annotation_drawing {
+                        match self.annotate.active_tool {
+                            ActiveAnnotationTool::Pen => {
+                                push_stabilized(
+                                    &mut self.annotate,
+                                    &mut self.pen_filtered_pos,
+                                    &mut self.pen_live_tip,
+                                    &mut self.pen_last_sample,
+                                    pos,
+                                    false,
+                                );
+                                ui.ctx().request_repaint();
+                            }
+                            ActiveAnnotationTool::Eraser => {
+                                let cur = normalized_canvas_point(image_rect, pos);
+                                let prev = self.eraser_last_pos.unwrap_or(cur);
+                                if self.annotate.erase_at(
+                                    prev,
+                                    cur,
+                                    eraser_rx,
+                                    eraser_ry,
+                                    frame,
+                                    !self.eraser_undo_recorded,
+                                ) {
+                                    self.eraser_undo_recorded = true;
+                                }
+                                self.eraser_last_pos = Some(cur);
+                                ui.ctx().request_repaint();
+                            }
+                            _ => {}
+                        }
                     } else if let Some((idx, orig_norm, start_pos, ref mut undo_recorded)) =
                         self.dragging_text
                     {
@@ -3081,7 +3209,9 @@ impl StudioViewer {
                     let point = normalized_canvas_point(image_rect, pos);
                     if matches!(
                         self.annotate.active_tool,
-                        ActiveAnnotationTool::Pen | ActiveAnnotationTool::Text
+                        ActiveAnnotationTool::Pen
+                            | ActiveAnnotationTool::Eraser
+                            | ActiveAnnotationTool::Text
                     ) && self.video.is_playing()
                     {
                         self.video.pause();
@@ -3091,7 +3221,19 @@ impl StudioViewer {
                             self.selected_text_index = None;
                             self.annotation_drawing = true;
                             self.annotate.pending_stroke.clear();
+                            self.pen_filtered_pos = Some(pos);
+                            self.pen_live_tip = Some(point);
+                            self.pen_last_sample = Some((pos, Instant::now()));
                             self.annotate.push_stroke_point(point);
+                            ui.ctx().request_repaint();
+                        }
+                        ActiveAnnotationTool::Eraser => {
+                            self.selected_text_index = None;
+                            self.annotation_drawing = true;
+                            self.eraser_last_pos = Some(point);
+                            self.eraser_undo_recorded = self
+                                .annotate
+                                .erase_at(point, point, eraser_rx, eraser_ry, frame, true);
                             ui.ctx().request_repaint();
                         }
                         ActiveAnnotationTool::Text => {
@@ -3142,10 +3284,42 @@ impl StudioViewer {
                     ..
                 } => {
                     if self.annotation_drawing {
-                        push_filtered(&mut self.annotate, pos);
-                        self.annotation_drawing = false;
-                        if let Err(error) = self.annotate.finish_stroke(frame) {
-                            self.set_status(format!("Pen annotation failed: {error}"));
+                        match self.annotate.active_tool {
+                            ActiveAnnotationTool::Pen => {
+                                push_stabilized(
+                                    &mut self.annotate,
+                                    &mut self.pen_filtered_pos,
+                                    &mut self.pen_live_tip,
+                                    &mut self.pen_last_sample,
+                                    pos,
+                                    true,
+                                );
+                                self.annotation_drawing = false;
+                                self.pen_filtered_pos = None;
+                                self.pen_live_tip = None;
+                                self.pen_last_sample = None;
+                                if let Err(error) = self.annotate.finish_stroke(frame) {
+                                    self.set_status(format!("Pen annotation failed: {error}"));
+                                }
+                            }
+                            ActiveAnnotationTool::Eraser => {
+                                let cur = normalized_canvas_point(image_rect, pos);
+                                let prev = self.eraser_last_pos.unwrap_or(cur);
+                                let _ = self.annotate.erase_at(
+                                    prev,
+                                    cur,
+                                    eraser_rx,
+                                    eraser_ry,
+                                    frame,
+                                    !self.eraser_undo_recorded,
+                                );
+                                self.annotation_drawing = false;
+                                self.eraser_last_pos = None;
+                                self.eraser_undo_recorded = false;
+                            }
+                            _ => {
+                                self.annotation_drawing = false;
+                            }
                         }
                     }
                     self.dragging_text = None;
@@ -3155,19 +3329,60 @@ impl StudioViewer {
         }
         // Keep tracking responsive across coalesced OS frames and finalize
         // cleanly if the primary button was released outside the viewport.
-        if self.annotation_drawing && self.annotate.active_tool == ActiveAnnotationTool::Pen {
+        if self.annotation_drawing {
             let (primary_down, latest_pos) =
                 ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
-            if let Some(pos) = latest_pos {
-                push_filtered(&mut self.annotate, pos);
-            }
-            if !primary_down {
-                self.annotation_drawing = false;
-                if let Err(error) = self.annotate.finish_stroke(frame) {
-                    self.set_status(format!("Pen annotation failed: {error}"));
+            match self.annotate.active_tool {
+                ActiveAnnotationTool::Pen => {
+                    if let Some(pos) = latest_pos {
+                        push_stabilized(
+                            &mut self.annotate,
+                            &mut self.pen_filtered_pos,
+                            &mut self.pen_live_tip,
+                            &mut self.pen_last_sample,
+                            pos,
+                            !primary_down,
+                        );
+                    }
+                    if !primary_down {
+                        self.annotation_drawing = false;
+                        self.pen_filtered_pos = None;
+                        self.pen_live_tip = None;
+                        self.pen_last_sample = None;
+                        if let Err(error) = self.annotate.finish_stroke(frame) {
+                            self.set_status(format!("Pen annotation failed: {error}"));
+                        }
+                    } else {
+                        ui.ctx().request_repaint();
+                    }
                 }
-            } else {
-                ui.ctx().request_repaint();
+                ActiveAnnotationTool::Eraser => {
+                    if let Some(pos) = latest_pos {
+                        let cur = normalized_canvas_point(image_rect, pos);
+                        let prev = self.eraser_last_pos.unwrap_or(cur);
+                        if self.annotate.erase_at(
+                            prev,
+                            cur,
+                            eraser_rx,
+                            eraser_ry,
+                            frame,
+                            !self.eraser_undo_recorded,
+                        ) {
+                            self.eraser_undo_recorded = true;
+                        }
+                        self.eraser_last_pos = Some(cur);
+                    }
+                    if !primary_down {
+                        self.annotation_drawing = false;
+                        self.eraser_last_pos = None;
+                        self.eraser_undo_recorded = false;
+                    } else {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                _ => {
+                    self.annotation_drawing = false;
+                }
             }
         }
         if self.dragging_text.is_some() && !ui.input(|i| i.pointer.primary_down()) {
@@ -3670,6 +3885,7 @@ impl StudioViewer {
         config.theme = self.settings_draft.theme;
         config.transparent_bg = self.settings_draft.transparent_bg;
         config.scale_filter = self.settings_draft.scale_filter;
+        config.wheel_action = self.settings_draft.wheel_action;
         config.auto_check_updates = self.settings_draft.auto_check_updates;
         config.show_full_filename = self.settings_draft.show_full_filename;
         let screenshot_trimmed = self.settings_draft.screenshot_dir.trim();
@@ -4577,6 +4793,7 @@ impl StudioViewer {
     /// 表示・言語, キャンバス, ファイル関連付け, 動画バックエンド — and a
     /// primary save button.
     fn show_settings_window(&mut self, ctx: &Context, tokens: &theme::StudioTokens) {
+        let just_opened = self.state.show_settings_modal && !self.settings_prev_open;
         if !self.state.show_settings_modal {
             self.settings_draft = SettingsDraft::from_config(&self.state.config);
         }
@@ -4589,15 +4806,19 @@ impl StudioViewer {
         let mut ffmpeg_download_clicked = false;
         let mut update_check_clicked = false;
         let mut language_changed = false;
-        egui::Window::new(s.settings)
+        let scroll_max_h = (ctx.screen_rect().height() - 180.0).clamp(220.0, 440.0);
+        let window_resp = egui::Window::new(s.settings)
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
             .resizable(false)
-            .min_width(440.0)
+            .min_width(460.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
-                    .auto_shrink([false, true])
+                    .id_salt("settings_scroll_area")
+                    .max_height(scroll_max_h)
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
                         ui.strong(
                             egui::RichText::new(s.settings_display_language)
@@ -4693,6 +4914,19 @@ impl StudioViewer {
                                 &mut self.settings_draft.scale_filter,
                                 ScaleFilterMode::AutoNearestAbove200,
                                 s.interp_auto,
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(s.wheel_action);
+                            ui.radio_value(
+                                &mut self.settings_draft.wheel_action,
+                                WheelAction::Navigate,
+                                s.wheel_navigate,
+                            );
+                            ui.radio_value(
+                                &mut self.settings_draft.wheel_action,
+                                WheelAction::Zoom,
+                                s.wheel_zoom,
                             );
                         });
                         ui.add_space(8.0);
@@ -4924,18 +5158,38 @@ impl StudioViewer {
                         if browse_exe_clicked {
                             self.open_external_app_exe_dialog(ctx);
                         }
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::primary_button(ui, s.save, tokens).clicked() {
-                                save_clicked = true;
-                            }
-                            if ui.button(s.close).clicked() {
-                                close_clicked = true;
-                            }
-                        });
+                        ui.add_space(4.0);
                     });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::primary_button(ui, s.save, tokens).clicked() {
+                        save_clicked = true;
+                    }
+                    if ui
+                        .button(s.close)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
             });
+        // Click outside the settings window to close it cleanly.
+        if open && !just_opened && !self.update_modal_open && !self.sequence_export_modal_open {
+            if let Some(resp) = window_resp {
+                let clicked_outside = ctx.input(|i| {
+                    i.pointer.primary_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .is_some_and(|pos| !resp.response.rect.contains(pos))
+                });
+                if clicked_outside {
+                    close_clicked = true;
+                }
+            }
+        }
         if language_changed {
             // Apply the language immediately so the open window switches
             // language live; Save persists it through the config save path.
@@ -4957,6 +5211,87 @@ impl StudioViewer {
         }
         if close_clicked {
             self.state.show_settings_modal = false;
+        }
+        self.settings_prev_open = self.state.show_settings_modal;
+    }
+
+    /// Subtle once-per-day floating notification banner shown on startup when
+    /// a newer release is available, without interrupting with a center modal.
+    fn show_update_banner(
+        &mut self,
+        ctx: &Context,
+        tokens: &theme::StudioTokens,
+        right_reserve: f32,
+        bottom_reserve: f32,
+    ) {
+        if !self.update_banner_open || self.update_modal_open {
+            return;
+        }
+        let Some(release) = self.available_update.clone() else {
+            self.update_banner_open = false;
+            return;
+        };
+        let s = crate::i18n::strings(self.state.config.language);
+        let mut open_details = false;
+        let mut dismiss = false;
+        let bottom_offset = if bottom_reserve > 0.0 {
+            -(bottom_reserve + 14.0)
+        } else {
+            -16.0
+        };
+        let resp = egui::Area::new(egui::Id::new("update_notify_banner"))
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-16.0 - right_reserve, bottom_offset),
+            )
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .movable(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(tokens.floating_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, tokens.accent))
+                    .corner_radius(egui::CornerRadius::same(theme::StudioTokens::ISLAND_RADIUS))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .shadow(theme::island_shadow(tokens))
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 4.0, tokens.accent);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} ({})",
+                                    s.update_banner_available, release.tag_name
+                                ))
+                                .size(12.0)
+                                .strong()
+                                .color(tokens.text_primary),
+                            );
+                            ui.add_space(4.0);
+                            if theme::primary_button(ui, s.update_banner_details, tokens).clicked()
+                            {
+                                open_details = true;
+                            }
+                            if theme::pill_button(ui, "×", false, tokens).clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if ctx
+            .pointer_hover_pos()
+            .is_some_and(|pos| resp.response.rect.contains(pos))
+        {
+            self.pointer_over_chrome = true;
+        }
+        if open_details {
+            self.update_banner_open = false;
+            self.update_modal_open = true;
+        }
+        if dismiss {
+            self.update_banner_open = false;
         }
     }
 
@@ -5249,7 +5584,18 @@ impl StudioViewer {
                 self.current_frame_index(),
                 self.inline_text_editing_index,
                 selected_for_draw,
+                self.pen_live_tip,
             );
+            if self.state.show_annotation_bar && !self.pointer_over_chrome {
+                if let Some(hover_pos) = ui.input(|i| i.pointer.latest_pos()) {
+                    crate::panels::draw_annotation_cursor(
+                        ui.painter(),
+                        image_rect,
+                        hover_pos,
+                        &self.annotate,
+                    );
+                }
+            }
         }
     }
 
@@ -5597,6 +5943,7 @@ impl eframe::App for StudioViewer {
             }
         }
         self.update_scrub_thumbnail(ctx, &tokens, scrub_hover, right_reserve);
+        self.show_update_banner(ctx, &tokens, right_reserve, fs_bottom_edge);
         self.show_status_toast(ctx, &tokens);
         // In fullscreen the inspector is a foreground overlay below the top islands.
         let fs_inspector_open =
@@ -5693,11 +6040,19 @@ impl eframe::App for StudioViewer {
                 if input.folder_step != 0 {
                     self.navigate(ctx, input.folder_step);
                 }
-                // Single click toggles playback only for an active video and
-                // no active annotation tool; a double click toggles
-                // fullscreen and reverts the first click's toggle, so the
-                // playback state survives the gesture.
-                if input.single_click && self.video.active && !annotation_active {
+                // Clicking outside the Layers/Details inspector closes it
+                // without accidentally toggling video playback.
+                let any_inspector_open =
+                    (self.state.show_layer_panel && psd_active) || self.state.show_details_drawer;
+                if input.single_click && any_inspector_open && !annotation_active {
+                    self.state.show_layer_panel = false;
+                    self.state.show_details_drawer = false;
+                    self.state.note_activity(Instant::now());
+                } else if input.single_click && self.video.active && !annotation_active {
+                    // Single click toggles playback only for an active video and
+                    // no active annotation tool; a double click toggles
+                    // fullscreen and reverts the first click's toggle, so the
+                    // playback state survives the gesture.
                     self.toggle_video_play_pause();
                     self.state.note_activity(Instant::now());
                 }
@@ -5796,6 +6151,27 @@ fn screenshot_timestamp_compact() -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(month <= 2);
     format!("{year:04}{month:02}{day:02}_{hour:02}{min:02}{sec:02}")
+}
+
+/// Formats the current date as `YYYY-MM-DD` (UTC) for once-per-day update
+/// notification throttling without external date/time dependencies.
+fn today_date_ymd() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Builds a registry binding string such as `Ctrl+Shift+C` or `Alt+Enter`.

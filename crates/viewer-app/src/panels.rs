@@ -843,6 +843,7 @@ fn render_annotation_bar_inner(
     ui.horizontal_centered(|ui| {
         for (tool, label) in [
             (ActiveAnnotationTool::Pen, strings.pen),
+            (ActiveAnnotationTool::Eraser, strings.eraser),
             (ActiveAnnotationTool::Text, strings.text),
         ] {
             let selected = session.active_tool == tool;
@@ -854,12 +855,19 @@ fn render_annotation_bar_inner(
         for color in ANNOTATION_COLORS {
             let selected = session.style.color == color;
             let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             let center = rect.center();
-            ui.painter().circle_filled(center, 7.0, egui_color(color));
+            let hovered = response.hovered();
+            let radius = if hovered { 7.6 } else { 7.0 };
+            ui.painter()
+                .circle_filled(center, radius, egui_color(color));
             if selected {
                 ui.painter()
-                    .circle_stroke(center, 8.5, Stroke::new(1.75_f32, tokens.accent));
+                    .circle_stroke(center, 9.0, Stroke::new(1.75_f32, tokens.accent));
+            } else if hovered {
+                ui.painter()
+                    .circle_stroke(center, 8.8, Stroke::new(1.5_f32, tokens.text_primary));
             } else {
                 ui.painter()
                     .circle_stroke(center, 7.0, Stroke::new(0.75_f32, tokens.border));
@@ -1392,41 +1400,113 @@ fn render_details_rows(ui: &mut Ui, rows: &[MetaRow], tokens: &theme::StudioToke
     }
 }
 
+/// Centripetal Catmull-Rom spline interpolation (alpha = 0.5).
+/// Passes strictly through drawn control points with zero corner-cutting or
+/// overshoot on tight Japanese handwriting and variable-speed pen-tablet strokes.
 fn smooth_stroke_positions(raw: &[Pos2]) -> Vec<Pos2> {
     if raw.len() < 3 {
         return raw.to_vec();
     }
-    let mut out = Vec::with_capacity(raw.len() * 3);
+    let mut out = Vec::with_capacity(raw.len() * 4);
     out.push(raw[0]);
-    for i in 1..raw.len() - 1 {
-        let p0 = if i == 1 {
-            raw[0]
+    let dt = |a: Pos2, b: Pos2| -> f32 { a.distance(b).sqrt().max(1e-4) };
+    let lerp_pt = |a: Pos2, b: Pos2, ta: f32, tb: f32, t: f32| -> Pos2 {
+        let denom = (tb - ta).max(1e-5);
+        let w1 = (tb - t) / denom;
+        let w2 = (t - ta) / denom;
+        Pos2::new(w1 * a.x + w2 * b.x, w1 * a.y + w2 * b.y)
+    };
+    for i in 0..raw.len() - 1 {
+        let p0 = if i == 0 {
+            Pos2::new(2.0 * raw[0].x - raw[1].x, 2.0 * raw[0].y - raw[1].y)
         } else {
-            Pos2::new(
-                (raw[i - 1].x + raw[i].x) * 0.5,
-                (raw[i - 1].y + raw[i].y) * 0.5,
-            )
+            raw[i - 1]
         };
-        let ctrl = raw[i];
-        let p1 = if i + 2 == raw.len() {
-            raw[i + 1]
+        let p1 = raw[i];
+        let p2 = raw[i + 1];
+        let p3 = if i + 2 >= raw.len() {
+            let last = raw[raw.len() - 1];
+            let prev = raw[raw.len() - 2];
+            Pos2::new(2.0 * last.x - prev.x, 2.0 * last.y - prev.y)
         } else {
-            Pos2::new(
-                (raw[i].x + raw[i + 1].x) * 0.5,
-                (raw[i].y + raw[i + 1].y) * 0.5,
-            )
+            raw[i + 2]
         };
-        let chord = p0.distance(ctrl) + ctrl.distance(p1);
-        let steps = ((chord / 4.0).ceil() as usize).clamp(2, 8);
+        let chord = p1.distance(p2);
+        if chord < 0.25 {
+            out.push(p2);
+            continue;
+        }
+        let steps = ((chord / 3.0).ceil() as usize).clamp(2, 10);
+        let t0 = 0.0_f32;
+        let t1 = t0 + dt(p0, p1);
+        let t2 = t1 + dt(p1, p2);
+        let t3 = t2 + dt(p2, p3);
         for step in 1..=steps {
-            let t = (step as f32) / (steps as f32);
-            let inv = 1.0 - t;
-            let x = inv * inv * p0.x + 2.0 * inv * t * ctrl.x + t * t * p1.x;
-            let y = inv * inv * p0.y + 2.0 * inv * t * ctrl.y + t * t * p1.y;
-            out.push(Pos2::new(x, y));
+            let t = t1 + (t2 - t1) * (step as f32 / steps as f32);
+            let a1 = lerp_pt(p0, p1, t0, t1, t);
+            let a2 = lerp_pt(p1, p2, t1, t2, t);
+            let a3 = lerp_pt(p2, p3, t2, t3, t);
+            let b1 = lerp_pt(a1, a2, t0, t2, t);
+            let b2 = lerp_pt(a2, a3, t1, t3, t);
+            out.push(lerp_pt(b1, b2, t1, t2, t));
         }
     }
     out
+}
+
+/// Screen-space eraser brush radius derived from the stroke width slider.
+pub fn eraser_radius_screen(image_rect: Rect, stroke_width: f32) -> f32 {
+    let scale = annotation_display_scale(image_rect);
+    (stroke_width * 2.4 * scale).clamp(8.0, 72.0)
+}
+
+/// Draws a dual-contrast circular brush/eraser cursor at `pos` while hovering
+/// over the canvas with Pen or Eraser active.
+pub fn draw_annotation_cursor(
+    painter: &Painter,
+    image_rect: Rect,
+    pos: Pos2,
+    session: &AnnotationSessionState,
+) {
+    if !image_rect.contains(pos) {
+        return;
+    }
+    let painter = painter.with_clip_rect(image_rect);
+    match session.active_tool {
+        ActiveAnnotationTool::Pen => {
+            let scale = annotation_display_scale(image_rect);
+            let radius = ((session.style.stroke_width * scale).max(1.0) * 0.5).max(2.5);
+            painter.circle_stroke(
+                pos,
+                radius + 0.75,
+                Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 170)),
+            );
+            painter.circle_stroke(
+                pos,
+                radius,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 230)),
+            );
+        }
+        ActiveAnnotationTool::Eraser => {
+            let radius = eraser_radius_screen(image_rect, session.style.stroke_width);
+            painter.circle_filled(
+                pos,
+                radius,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            );
+            painter.circle_stroke(
+                pos,
+                radius + 0.75,
+                Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 185)),
+            );
+            painter.circle_stroke(
+                pos,
+                radius,
+                Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 240)),
+            );
+        }
+        ActiveAnnotationTool::Text | ActiveAnnotationTool::None => {}
+    }
 }
 
 /// Display scale factor tied to the rendered media's long edge (1000 px basis)
@@ -1457,11 +1537,26 @@ pub fn text_item_screen_rect(
     Rect::from_min_size(origin, size)
 }
 
-fn draw_polyline(painter: &Painter, points: &[[f32; 2]], rect: Rect, style: &AnnotationStyle) {
-    let raw: Vec<Pos2> = points
+fn draw_polyline(
+    painter: &Painter,
+    points: &[[f32; 2]],
+    live_tip: Option<[f32; 2]>,
+    rect: Rect,
+    style: &AnnotationStyle,
+) {
+    let mut raw: Vec<Pos2> = points
         .iter()
         .map(|point| normalized_to_pos(rect, *point))
         .collect();
+    if let Some(tip) = live_tip {
+        let tip_pos = normalized_to_pos(rect, tip);
+        if raw
+            .last()
+            .is_none_or(|last| last.distance_sq(tip_pos) >= 0.25)
+        {
+            raw.push(tip_pos);
+        }
+    }
     let color = egui_color(style.color);
     let scale = annotation_display_scale(rect);
     let width = (style.stroke_width * scale).max(1.0);
@@ -1490,6 +1585,7 @@ pub fn draw_annotations_overlay(
     frame_index: u64,
     hidden_item_index: Option<usize>,
     selected_item_index: Option<usize>,
+    live_tip: Option<[f32; 2]>,
 ) {
     if image_rect.width() <= 0.0 || image_rect.height() <= 0.0 {
         return;
@@ -1506,7 +1602,7 @@ pub fn draw_annotations_overlay(
         let style = AnnotationStyle::from_item(item);
         match &item.kind {
             AnnotationKind::Stroke { points } => {
-                draw_polyline(&painter, points, image_rect, &style);
+                draw_polyline(&painter, points, None, image_rect, &style);
             }
             AnnotationKind::Text {
                 position,
@@ -1555,6 +1651,7 @@ pub fn draw_annotations_overlay(
         draw_polyline(
             &painter,
             &session.pending_stroke,
+            live_tip,
             image_rect,
             &session.style,
         );

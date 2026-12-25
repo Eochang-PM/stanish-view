@@ -160,8 +160,8 @@ pub fn export_video_sequence(
         .args([
             "-vf",
             &filter,
-            "-vsync",
-            "0",
+            "-fps_mode",
+            "passthrough",
             "-frames:v",
             &frame_count.to_string(),
             "-f",

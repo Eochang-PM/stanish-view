@@ -62,6 +62,7 @@ pub struct UiStrings {
     pub reset_done: &'static str,
     // Annotation bar.
     pub pen: &'static str,
+    pub eraser: &'static str,
     pub text: &'static str,
     pub off: &'static str,
     pub width: &'static str,
@@ -116,6 +117,9 @@ pub struct UiStrings {
     pub interp_nearest: &'static str,
     pub interp_auto: &'static str,
     pub interp_pixel: &'static str,
+    pub wheel_action: &'static str,
+    pub wheel_navigate: &'static str,
+    pub wheel_zoom: &'static str,
     pub annotate_edit: &'static str,
     pub done: &'static str,
     pub clear: &'static str,
@@ -150,6 +154,8 @@ pub struct UiStrings {
     pub update_skip_version: &'static str,
     pub update_applying: &'static str,
     pub update_no_notes: &'static str,
+    pub update_banner_available: &'static str,
+    pub update_banner_details: &'static str,
     // FFmpeg prompt window.
     pub ffmpeg_title: &'static str,
     pub ffmpeg_body: &'static str,
@@ -208,6 +214,7 @@ pub const JA: UiStrings = UiStrings {
     reset_to_original: "元の完成画像に戻す",
     reset_done: "元の完成画像に戻しました",
     pen: "ペン",
+    eraser: "消しゴム",
     text: "テキスト",
     off: "オフ",
     width: "太さ",
@@ -260,6 +267,9 @@ pub const JA: UiStrings = UiStrings {
     interp_nearest: "ニアレスト",
     interp_auto: "自動",
     interp_pixel: "ピクセル",
+    wheel_action: "ホイール動作",
+    wheel_navigate: "ファイル送り (Altでズーム)",
+    wheel_zoom: "ズーム (Altで送り)",
     annotate_edit: "ペン",
     done: "完了",
     clear: "クリア",
@@ -293,6 +303,8 @@ pub const JA: UiStrings = UiStrings {
     update_skip_version: "このバージョンをスキップ",
     update_applying: "ダウンロード・検証中...",
     update_no_notes: "リリースノートはありません。",
+    update_banner_available: "最新版が利用可能です",
+    update_banner_details: "詳細・更新",
     ffmpeg_title: "動画再生には FFmpeg が必要です",
     ffmpeg_body: "動画再生には FFmpeg (LGPL v2.1 以降) が必要ですが、まだインストールされていません。以下の管理ディレクトリにダウンロードできます:",
     open_media_dialog: "メディアを開く",
@@ -349,6 +361,7 @@ pub const EN: UiStrings = UiStrings {
     reset_to_original: "Reset to Original",
     reset_done: "Restored to the original image",
     pen: "Pen",
+    eraser: "Eraser",
     text: "Text",
     off: "Off",
     width: "Width",
@@ -401,6 +414,9 @@ pub const EN: UiStrings = UiStrings {
     interp_nearest: "Nearest",
     interp_auto: "Auto",
     interp_pixel: "Pixel",
+    wheel_action: "Mouse wheel",
+    wheel_navigate: "Navigate (Alt: zoom)",
+    wheel_zoom: "Zoom (Alt: navigate)",
     annotate_edit: "Pen",
     done: "Done",
     clear: "Clear",
@@ -434,6 +450,8 @@ pub const EN: UiStrings = UiStrings {
     update_skip_version: "Skip This Version",
     update_applying: "Downloading & verifying...",
     update_no_notes: "No release notes provided.",
+    update_banner_available: "Update available",
+    update_banner_details: "Details / Update",
     ffmpeg_title: "FFmpeg Required for Video Playback",
     ffmpeg_body: "Video playback needs FFmpeg (LGPL v2.1 or newer), which is not \
                   installed yet. It can be downloaded into the managed directory:",
@@ -474,7 +492,7 @@ mod tests {
     /// Every field of a label table, in declaration order. Keeping this
     /// exhaustive means a new field added to `UiStrings` without a test
     /// entry fails compilation here instead of slipping through untested.
-    fn all_values(s: &UiStrings) -> [&'static str; 136] {
+    fn all_values(s: &UiStrings) -> [&'static str; 141] {
         [
             s.open,
             s.annotate,
@@ -575,6 +593,9 @@ mod tests {
             s.interp_nearest,
             s.interp_auto,
             s.interp_pixel,
+            s.wheel_action,
+            s.wheel_navigate,
+            s.wheel_zoom,
             s.annotate_edit,
             s.done,
             s.folder_hint,
@@ -607,6 +628,8 @@ mod tests {
             s.update_skip_version,
             s.update_applying,
             s.update_no_notes,
+            s.update_banner_available,
+            s.update_banner_details,
             s.ffmpeg_title,
             s.ffmpeg_body,
             s.open_media_dialog,

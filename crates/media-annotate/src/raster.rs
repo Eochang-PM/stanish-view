@@ -317,12 +317,29 @@ fn draw_circle(buffer: &mut PixelBuffer, center: (f32, f32), radius: f32, color:
         return;
     };
     let radius_sq = radius * radius;
+    let aa_width = if radius > 0.85 { 0.85_f32 } else { 0.0_f32 };
+    let inner = (radius - aa_width).max(0.0);
     for y in y_start..=y_end {
         for x in x_start..=x_end {
             let dx = x as f32 - center.0;
             let dy = y as f32 - center.1;
-            if dx * dx + dy * dy <= radius_sq {
-                blend_pixel(buffer, x, y, color);
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= radius_sq {
+                let coverage = if aa_width <= 0.0 {
+                    1.0
+                } else {
+                    let dist = dist_sq.sqrt();
+                    if dist <= inner {
+                        1.0
+                    } else {
+                        ((radius - dist) / aa_width).clamp(0.0, 1.0)
+                    }
+                };
+                if coverage > 0.0 {
+                    let mut src = color;
+                    src[3] = round_clamp_u8(f32::from(color[3]) * coverage);
+                    blend_pixel(buffer, x, y, src);
+                }
             }
         }
     }
@@ -352,6 +369,8 @@ fn draw_capsule_segment(
     let dy = to.1 - from.1;
     let length_sq = dx * dx + dy * dy;
     let radius_sq = radius * radius;
+    let aa_width = if radius > 0.85 { 0.85_f32 } else { 0.0_f32 };
+    let inner = (radius - aa_width).max(0.0);
     for y in y_start..=y_end {
         for x in x_start..=x_end {
             let (closest_x, closest_y) = if length_sq <= 0.0 {
@@ -363,8 +382,23 @@ fn draw_capsule_segment(
             };
             let offset_x = x as f32 - closest_x;
             let offset_y = y as f32 - closest_y;
-            if offset_x * offset_x + offset_y * offset_y <= radius_sq {
-                blend_pixel(buffer, x, y, color);
+            let dist_sq = offset_x * offset_x + offset_y * offset_y;
+            if dist_sq <= radius_sq {
+                let coverage = if aa_width <= 0.0 {
+                    1.0
+                } else {
+                    let dist = dist_sq.sqrt();
+                    if dist <= inner {
+                        1.0
+                    } else {
+                        ((radius - dist) / aa_width).clamp(0.0, 1.0)
+                    }
+                };
+                if coverage > 0.0 {
+                    let mut src = color;
+                    src[3] = round_clamp_u8(f32::from(color[3]) * coverage);
+                    blend_pixel(buffer, x, y, src);
+                }
             }
         }
     }
@@ -380,6 +414,59 @@ fn sanitize(value: f32) -> f32 {
 
 fn map_normalized(value: f32, dimension: u32) -> f32 {
     sanitize(value) * dimension.saturating_sub(1) as f32
+}
+
+/// Centripetal Catmull-Rom spline subdivision (alpha = 0.5) so exported strokes
+/// match smooth on-screen curves without overshoot or corner-cutting.
+fn catmull_rom_subdivide(pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(pts.len() * 4);
+    out.push(pts[0]);
+    for i in 0..pts.len() - 1 {
+        let p0 = if i == 0 {
+            (2.0 * pts[0].0 - pts[1].0, 2.0 * pts[0].1 - pts[1].1)
+        } else {
+            pts[i - 1]
+        };
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = if i + 2 >= pts.len() {
+            (
+                2.0 * pts[pts.len() - 1].0 - pts[pts.len() - 2].0,
+                2.0 * pts[pts.len() - 1].1 - pts[pts.len() - 2].1,
+            )
+        } else {
+            pts[i + 2]
+        };
+        let chord = ((p2.0 - p1.0).hypot(p2.1 - p1.1)).max(0.001);
+        let steps = ((chord / 3.0).ceil() as usize).clamp(2, 8);
+        let dt = |a: (f32, f32), b: (f32, f32)| -> f32 {
+            let d = (b.0 - a.0).hypot(b.1 - a.1);
+            d.sqrt().max(1e-4)
+        };
+        let t0 = 0.0_f32;
+        let t1 = t0 + dt(p0, p1);
+        let t2 = t1 + dt(p1, p2);
+        let t3 = t2 + dt(p2, p3);
+        let lerp_pt = |a: (f32, f32), b: (f32, f32), ta: f32, tb: f32, t: f32| -> (f32, f32) {
+            let denom = (tb - ta).max(1e-5);
+            let w1 = (tb - t) / denom;
+            let w2 = (t - ta) / denom;
+            (w1 * a.0 + w2 * b.0, w1 * a.1 + w2 * b.1)
+        };
+        for step in 1..=steps {
+            let t = t1 + (t2 - t1) * (step as f32 / steps as f32);
+            let a1 = lerp_pt(p0, p1, t0, t1, t);
+            let a2 = lerp_pt(p1, p2, t1, t2, t);
+            let a3 = lerp_pt(p2, p3, t2, t3, t);
+            let b1 = lerp_pt(a1, a2, t0, t2, t);
+            let b2 = lerp_pt(a2, a3, t1, t3, t);
+            out.push(lerp_pt(b1, b2, t1, t2, t));
+        }
+    }
+    out
 }
 
 fn draw_stroke(buffer: &mut PixelBuffer, item: &AnnotationItem, points: &[[f32; 2]]) {
@@ -400,11 +487,12 @@ fn draw_stroke(buffer: &mut PixelBuffer, item: &AnnotationItem, points: &[[f32; 
             )
         })
         .collect();
-    match mapped.len() {
+    let smooth = catmull_rom_subdivide(&mapped);
+    match smooth.len() {
         0 => {}
-        1 => draw_circle(buffer, mapped[0], radius, style.color),
+        1 => draw_circle(buffer, smooth[0], radius, style.color),
         _ => {
-            for pair in mapped.windows(2) {
+            for pair in smooth.windows(2) {
                 draw_capsule_segment(buffer, pair[0], pair[1], radius, style.color);
             }
         }

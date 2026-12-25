@@ -45,6 +45,16 @@ pub enum ScaleFilterMode {
     AutoNearestAbove200,
 }
 
+/// Plain mouse-wheel behavior on the canvas (Alt+Wheel performs the other action).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum WheelAction {
+    /// Plain wheel steps through folder items; Alt+Wheel zooms.
+    #[default]
+    Navigate,
+    /// Plain wheel zooms around pointer; Alt+Wheel steps through folder items.
+    Zoom,
+}
+
 /// Hardware profile preference (AGENTS.md invariant 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum HardwareProfilePref {
@@ -123,12 +133,14 @@ pub struct AppConfig {
     pub theme: ThemeMode,
     pub transparent_bg: TransparentBgMode,
     pub scale_filter: ScaleFilterMode,
+    pub wheel_action: WheelAction,
     pub ui_idle_hide_ms: u64,
     pub single_instance: bool,
     pub hardware_profile: HardwareProfilePref,
     pub ring_buffer_budget_mb: Option<usize>,
     pub auto_check_updates: bool,
     pub skipped_update_version: Option<String>,
+    pub last_update_notified_date: Option<String>,
     pub update_repo: Option<String>,
     pub show_full_filename: bool,
     pub screenshot_dir: Option<String>,
@@ -145,12 +157,14 @@ impl Default for AppConfig {
             theme: ThemeMode::System,
             transparent_bg: TransparentBgMode::Checker,
             scale_filter: ScaleFilterMode::Smooth,
+            wheel_action: WheelAction::Navigate,
             ui_idle_hide_ms: 2200,
             single_instance: true,
             hardware_profile: HardwareProfilePref::Auto,
             ring_buffer_budget_mb: None,
             auto_check_updates: true,
             skipped_update_version: None,
+            last_update_notified_date: None,
             update_repo: None,
             show_full_filename: false,
             screenshot_dir: None,

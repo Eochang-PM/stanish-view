@@ -17,6 +17,7 @@ pub enum ActiveAnnotationTool {
     #[default]
     None,
     Pen,
+    Eraser,
     Text,
 }
 
@@ -214,6 +215,155 @@ impl AnnotationSessionState {
         self.doc.items.remove(index);
         self.dirty = true;
         true
+    }
+
+    /// Partially or completely erases pen strokes on `frame` intersecting the
+    /// capsule from `from_norm` to `to_norm` with normalized radii
+    /// `(radius_x, radius_y)`. Intersected strokes are subdivided and split
+    /// cleanly into remaining sub-strokes while preserving original styles.
+    /// Pass `record_undo = true` on the first erase hit of a drag gesture so
+    /// the entire drag becomes a single undo step.
+    pub fn erase_at(
+        &mut self,
+        from_norm: [f32; 2],
+        to_norm: [f32; 2],
+        radius_x: f32,
+        radius_y: f32,
+        frame: u64,
+        record_undo: bool,
+    ) -> bool {
+        let rx = radius_x.max(1e-5);
+        let ry = radius_y.max(1e-5);
+        let inv_rx = 1.0 / rx;
+        let inv_ry = 1.0 / ry;
+        let min_x = from_norm[0].min(to_norm[0]) - rx;
+        let max_x = from_norm[0].max(to_norm[0]) + rx;
+        let min_y = from_norm[1].min(to_norm[1]) - ry;
+        let max_y = from_norm[1].max(to_norm[1]) + ry;
+
+        // Distance squared in normalized-radius space (<= 1.0 means hit).
+        let hit_in_capsule = |p: [f32; 2]| -> bool {
+            let ax = from_norm[0] * inv_rx;
+            let ay = from_norm[1] * inv_ry;
+            let bx = to_norm[0] * inv_rx;
+            let by = to_norm[1] * inv_ry;
+            let px = p[0] * inv_rx;
+            let py = p[1] * inv_ry;
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len_sq = dx * dx + dy * dy;
+            let t = if len_sq <= 1e-12 {
+                0.0
+            } else {
+                (((px - ax) * dx + (py - ay) * dy) / len_sq).clamp(0.0, 1.0)
+            };
+            let cx = ax + t * dx;
+            let cy = ay + t * dy;
+            let ox = px - cx;
+            let oy = py - cy;
+            ox * ox + oy * oy <= 1.0
+        };
+
+        let mut changed = false;
+        let mut new_items = Vec::with_capacity(self.doc.items.len());
+
+        for item in &self.doc.items {
+            if frame < item.start || frame > item.end {
+                new_items.push(item.clone());
+                continue;
+            }
+            let viewer_core::annotation::AnnotationKind::Stroke { points } = &item.kind else {
+                new_items.push(item.clone());
+                continue;
+            };
+            // Fast AABB reject for untouched strokes.
+            let mut stroke_min_x = f32::INFINITY;
+            let mut stroke_max_x = f32::NEG_INFINITY;
+            let mut stroke_min_y = f32::INFINITY;
+            let mut stroke_max_y = f32::NEG_INFINITY;
+            for p in points {
+                stroke_min_x = stroke_min_x.min(p[0]);
+                stroke_max_x = stroke_max_x.max(p[0]);
+                stroke_min_y = stroke_min_y.min(p[1]);
+                stroke_max_y = stroke_max_y.max(p[1]);
+            }
+            if stroke_max_x < min_x
+                || stroke_min_x > max_x
+                || stroke_max_y < min_y
+                || stroke_min_y > max_y
+            {
+                new_items.push(item.clone());
+                continue;
+            }
+
+            // Densify only segments whose AABB overlaps the eraser capsule so
+            // fast swipes cleanly cut straight segments.
+            let mut dense: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+            if let Some(&first) = points.first() {
+                dense.push(first);
+                for pair in points.windows(2) {
+                    let a = pair[0];
+                    let b = pair[1];
+                    let seg_overlaps = a[0].max(b[0]) >= min_x
+                        && a[0].min(b[0]) <= max_x
+                        && a[1].max(b[1]) >= min_y
+                        && a[1].min(b[1]) <= max_y;
+                    if seg_overlaps {
+                        let dist_r = ((b[0] - a[0]) * inv_rx).hypot((b[1] - a[1]) * inv_ry);
+                        let steps = ((dist_r / 0.35).ceil() as usize).clamp(1, 64);
+                        for s in 1..=steps {
+                            let t = s as f32 / steps as f32;
+                            dense.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+                        }
+                    } else {
+                        dense.push(b);
+                    }
+                }
+            }
+
+            let mut any_hit = false;
+            let mut runs: Vec<Vec<[f32; 2]>> = Vec::new();
+            let mut current_run: Vec<[f32; 2]> = Vec::new();
+            for p in dense {
+                if hit_in_capsule(p) {
+                    any_hit = true;
+                    if !current_run.is_empty() {
+                        runs.push(std::mem::take(&mut current_run));
+                    }
+                } else {
+                    current_run.push(p);
+                }
+            }
+            if !current_run.is_empty() {
+                runs.push(current_run);
+            }
+
+            if !any_hit {
+                new_items.push(item.clone());
+            } else {
+                changed = true;
+                for run in runs {
+                    // Drop isolated single-point dust left after splitting a
+                    // multi-point stroke, while keeping intentional dots.
+                    if points.len() > 1 && run.len() < 2 {
+                        continue;
+                    }
+                    let mut split_item = item.clone();
+                    split_item.kind =
+                        viewer_core::annotation::AnnotationKind::Stroke { points: run };
+                    new_items.push(split_item);
+                }
+            }
+        }
+
+        if changed {
+            if record_undo {
+                self.history.push_snapshot(self.doc.clone());
+            }
+            self.doc.items = new_items;
+            self.dirty = true;
+        }
+        changed
     }
 
     /// Pops the previous snapshot into `doc`; `false` (with no state
@@ -464,5 +614,41 @@ mod tests {
         assert!(!state.dirty);
         // Tool and style persist across a document load.
         assert_eq!(state.active_tool, ActiveAnnotationTool::Pen);
+    }
+
+    #[test]
+    fn erase_at_splits_stroke_in_middle_and_undoes_cleanly() {
+        let mut state = AnnotationSessionState::new();
+        state.active_tool = ActiveAnnotationTool::Pen;
+        state.push_stroke_point([0.1, 0.5]);
+        state.push_stroke_point([0.9, 0.5]);
+        assert!(state.finish_stroke(0).unwrap());
+        assert_eq!(state.doc.items.len(), 1);
+
+        // Swipe vertically across the center of the horizontal stroke.
+        let erased = state.erase_at([0.5, 0.45], [0.5, 0.55], 0.05, 0.05, 0, true);
+        assert!(erased);
+        assert_eq!(
+            state.doc.items.len(),
+            2,
+            "stroke should split into two halves"
+        );
+
+        // Single undo restores the original unsplit stroke.
+        assert!(state.undo());
+        assert_eq!(state.doc.items.len(), 1);
+    }
+
+    #[test]
+    fn erase_at_preserves_text_and_other_frames() {
+        let mut state = AnnotationSessionState::new();
+        state.text_draft = "keep".to_owned();
+        assert!(state.commit_text([0.5, 0.5], 0).unwrap());
+        state.push_stroke_point([0.5, 0.5]);
+        assert!(state.finish_stroke(1).unwrap());
+
+        // Erasing on frame 0 does not delete Text or frame 1 strokes.
+        assert!(!state.erase_at([0.5, 0.5], [0.5, 0.5], 0.1, 0.1, 0, true));
+        assert_eq!(state.doc.items.len(), 2);
     }
 }

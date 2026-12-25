@@ -69,9 +69,9 @@ impl StudioTokens {
         panel_bg: Color32::from_rgb(0x11, 0x11, 0x13),  // #111113 monochrome chrome
         surface_bg: Color32::from_rgb(0x18, 0x18, 0x1B), // #18181B recessed capsule / card
         floating_bg: Color32::from_rgba_premultiplied(17, 17, 19, 235), // #111113EB
-        hover_bg: Color32::from_rgb(0x22, 0x22, 0x26),
-        active_bg: Color32::from_rgb(0x2B, 0x2B, 0x31),
-        border: Color32::from_rgb(0x24, 0x24, 0x29), // subtle hairline
+        hover_bg: Color32::from_rgb(0x2A, 0x2A, 0x31),
+        active_bg: Color32::from_rgb(0x36, 0x36, 0x40),
+        border: Color32::from_rgb(0x2D, 0x2D, 0x35), // crisp hairline
         text_primary: Color32::from_rgb(0xF4, 0xF4, 0xF5),
         text_muted: Color32::from_rgb(0x8E, 0x8E, 0x93),
         accent: Color32::from_rgb(0x4F, 0x8C, 0xFF), // #4F8CFF
@@ -87,9 +87,9 @@ impl StudioTokens {
         panel_bg: Color32::from_rgb(0xF8, 0xF8, 0xFA),
         surface_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         floating_bg: Color32::from_rgba_premultiplied(250, 250, 252, 236),
-        hover_bg: Color32::from_rgb(0xE8, 0xE8, 0xEC),
-        active_bg: Color32::from_rgb(0xDD, 0xDD, 0xE3),
-        border: Color32::from_rgb(0xDB, 0xDB, 0xE0),
+        hover_bg: Color32::from_rgb(0xE2, 0xE2, 0xEA),
+        active_bg: Color32::from_rgb(0xD2, 0xD2, 0xDD),
+        border: Color32::from_rgb(0xCE, 0xCE, 0xD8),
         text_primary: Color32::from_rgb(0x18, 0x18, 0x1B),
         text_muted: Color32::from_rgb(0x71, 0x71, 0x7A),
         accent: Color32::from_rgb(0x2F, 0x6F, 0xE4), // #2F6FE4
@@ -159,27 +159,26 @@ fn studio_visuals(t: &StudioTokens) -> Visuals {
     visuals.widgets.noninteractive.corner_radius = r;
     visuals.widgets.noninteractive.expansion = 0.0;
 
-    // Ghost / borderless default buttons (weak_bg_fill transparent), while
-    // keeping bg_fill visible so standard egui sliders & tracks never vanish.
-    visuals.widgets.inactive.bg_fill = t.hover_bg;
-    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    // Standard buttons have a subtle surface fill and crisp border when idle,
+    // then clearly lift with an accent border on hover and active_bg on press.
+    visuals.widgets.inactive.bg_fill = t.surface_bg;
+    visuals.widgets.inactive.weak_bg_fill = t.surface_bg;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.inactive.corner_radius = r;
     visuals.widgets.inactive.expansion = 0.0;
 
-    // Quiet neutral lift on hover; reserve accent for active/primary states.
     visuals.widgets.hovered.bg_fill = t.hover_bg;
     visuals.widgets.hovered.weak_bg_fill = t.hover_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, t.accent);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.hovered.corner_radius = r;
     visuals.widgets.hovered.expansion = 0.0;
 
     visuals.widgets.active.bg_fill = t.active_bg;
     visuals.widgets.active.weak_bg_fill = t.active_bg;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, t.border);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.25_f32, t.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
     visuals.widgets.active.corner_radius = r;
     visuals.widgets.active.expansion = 0.0;
 
@@ -257,8 +256,8 @@ pub fn apply_studio_style_cached(
 // Reusable modern components (pill buttons, segmented tabs, floating bar)
 // =============================================================================
 
-/// Modern ghost-by-default button: transparent when idle, subtle `hover_bg`
-/// lift on hover (via visuals), and refined monochrome active surface when `active`.
+/// Modern toolbar pill button with clear hover lift, press feedback, and
+/// accent-outlined active state.
 pub fn pill_button(ui: &mut Ui, label: &str, active: bool, t: &StudioTokens) -> egui::Response {
     let text = if active {
         RichText::new(label)
@@ -268,17 +267,30 @@ pub fn pill_button(ui: &mut Ui, label: &str, active: bool, t: &StudioTokens) -> 
     } else {
         RichText::new(label).color(t.text_primary).size(12.0)
     };
-    let mut button = egui::Button::new(text)
-        .corner_radius(CornerRadius::same(StudioTokens::CONTROL_RADIUS))
-        .min_size(Vec2::new(0.0, 22.0));
-    if active {
-        button = button
+    let response = if active {
+        let button = egui::Button::new(text)
+            .corner_radius(CornerRadius::same(StudioTokens::CONTROL_RADIUS))
+            .min_size(Vec2::new(0.0, 22.0))
             .fill(t.active_bg)
-            .stroke(Stroke::new(1.0_f32, t.border));
+            .stroke(Stroke::new(1.25_f32, t.accent));
+        ui.add(button)
     } else {
-        button = button.stroke(Stroke::NONE);
-    }
-    ui.add(button)
+        ui.scope(|ui| {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            widgets.inactive.bg_stroke = Stroke::NONE;
+            widgets.hovered.weak_bg_fill = t.hover_bg;
+            widgets.hovered.bg_stroke = Stroke::new(1.0_f32, t.accent);
+            widgets.active.weak_bg_fill = t.active_bg;
+            widgets.active.bg_stroke = Stroke::new(1.25_f32, t.accent);
+            let button = egui::Button::new(text)
+                .corner_radius(CornerRadius::same(StudioTokens::CONTROL_RADIUS))
+                .min_size(Vec2::new(0.0, 22.0));
+            ui.add(button)
+        })
+        .inner
+    };
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Soft shadow shared by floating toolbar islands and cards.
@@ -398,18 +410,28 @@ pub fn studio_slider(
     response
 }
 
-/// Primary accent CTA button (e.g., Save, Download FFmpeg).
+/// Primary accent CTA button (e.g., Save, Download FFmpeg) with hover lift.
 pub fn primary_button(ui: &mut Ui, label: &str, t: &StudioTokens) -> egui::Response {
-    let button = egui::Button::new(
-        RichText::new(label)
-            .color(Color32::WHITE)
-            .strong()
-            .size(12.5),
-    )
-    .fill(t.accent)
-    .stroke(Stroke::NONE)
-    .corner_radius(CornerRadius::same(StudioTokens::CONTROL_RADIUS));
-    ui.add(button)
+    let resp = ui
+        .scope(|ui| {
+            let widgets = &mut ui.style_mut().visuals.widgets;
+            widgets.inactive.weak_bg_fill = t.accent;
+            widgets.inactive.bg_stroke = Stroke::NONE;
+            widgets.hovered.weak_bg_fill = t.accent_hover;
+            widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+            widgets.active.weak_bg_fill = t.accent;
+            widgets.active.bg_stroke = Stroke::new(1.25_f32, Color32::WHITE);
+            let button = egui::Button::new(
+                RichText::new(label)
+                    .color(Color32::WHITE)
+                    .strong()
+                    .size(12.5),
+            )
+            .corner_radius(CornerRadius::same(StudioTokens::CONTROL_RADIUS));
+            ui.add(button)
+        })
+        .inner;
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Floating semi-transparent pill container (bottom annotation / video bar).
@@ -542,12 +564,19 @@ pub fn icon_button(
         let radius = CornerRadius::same(StudioTokens::CONTROL_RADIUS);
         let (fill, border_stroke, fg) = if active {
             if let Some(accent_fill) = active_fill_override {
-                (accent_fill, Stroke::NONE, Color32::WHITE)
+                let stroke = if response.hovered() {
+                    Stroke::new(1.0_f32, Color32::WHITE)
+                } else {
+                    Stroke::NONE
+                };
+                (accent_fill, stroke, Color32::WHITE)
             } else {
-                (t.active_bg, Stroke::new(1.0_f32, t.border), t.text_primary)
+                (t.active_bg, Stroke::new(1.25_f32, t.accent), t.text_primary)
             }
+        } else if response.is_pointer_button_down_on() {
+            (t.active_bg, Stroke::new(1.25_f32, t.accent), t.text_primary)
         } else if response.hovered() {
-            (t.hover_bg, Stroke::NONE, t.text_primary)
+            (t.hover_bg, Stroke::new(1.0_f32, t.accent), t.text_primary)
         } else {
             (Color32::TRANSPARENT, Stroke::NONE, t.text_muted)
         };
@@ -556,7 +585,7 @@ pub fn icon_button(
         }
         paint_studio_icon(painter, rect.center(), icon, fg, t);
     }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn paint_studio_icon(

@@ -304,9 +304,8 @@ impl MediaExporter for TwoLayerPsdExporter {
     }
 }
 
-/// Exports a layered PSD separating Base, Pen strokes, and Text into distinct
-/// layers so reviewers can toggle or edit each pass independently in Photoshop
-/// or Clip Studio Paint.
+/// Exports a layered PSD with `Base` and a unified `Annotations` layer
+/// (combining pen strokes and text) for Photoshop or Clip Studio Paint.
 #[derive(Debug, Clone)]
 pub struct LayeredPsdExporter {
     supported: Vec<String>,
@@ -332,7 +331,7 @@ impl MediaExporter for LayeredPsdExporter {
     }
 
     fn display_name(&self) -> &str {
-        "Layered PSD (Base + Pen + Text)"
+        "Layered PSD (Base + Annotations)"
     }
 
     fn supported_extensions(&self) -> &[String] {
@@ -346,11 +345,11 @@ impl MediaExporter for LayeredPsdExporter {
         base: &PixelBuffer,
         out_path: &Path,
     ) -> Result<()> {
-        let pen_layer = media_annotate::render_stroke_layer(doc, frame, base.width, base.height)?;
-        let text_layer = media_annotate::render_text_layer(doc, frame, base.width, base.height)?;
+        let annotation_layer =
+            media_annotate::render_annotation_layer(doc, frame, base.width, base.height)?;
         write_layered_psd(
             out_path,
-            &[("Base", base), ("Pen", &pen_layer), ("Text", &text_layer)],
+            &[("Base", base), ("Annotations", &annotation_layer)],
         )
     }
 }
