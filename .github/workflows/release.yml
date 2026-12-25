@@ -46,7 +46,7 @@ jobs:
             $cargo = Get-Content "crates/viewer-app/Cargo.toml" -Raw
             if ($cargo -match 'version\s*=\s*"([^"]+)"') { $ver = $Matches[1] } else { $ver = "0.1.0" }
           }
-          $isPrerelease = if ($ver -match '-') { 'true' } else { 'false' }
+          $isPrerelease = if ($ver -match '-' -or $ver -match '^0\.') { 'true' } else { 'false' }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "repo_url=${{ github.server_url }}/${{ github.repository }}" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -106,7 +106,7 @@ jobs:
 
   build-macos:
     name: Build macOS App Bundle & DMG (Universal arm64 + x86_64)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
