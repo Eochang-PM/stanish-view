@@ -370,8 +370,9 @@ pub fn check_latest_release(repo: Option<&str>) -> Result<UpdateCheckOutcome, St
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $headers = @{ 'User-Agent' = $env:SVS_UA; 'Accept' = 'application/vnd.github+json' }
-$rels = @(Invoke-RestMethod -Uri $env:SVS_URL -Headers $headers -TimeoutSec 15)
-$rel = $rels | Where-Object { -not $_.draft } | Select-Object -First 1
+$raw = Invoke-RestMethod -Uri $env:SVS_URL -Headers $headers -TimeoutSec 15
+$rels = @($raw | ForEach-Object { $_ })
+$rel = $rels | Where-Object { $null -ne $_ -and (-not [bool]$_.draft) } | Select-Object -First 1
 if (-not $rel) {
   "NO_RELEASE=1"
   exit 0
