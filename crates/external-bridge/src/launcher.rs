@@ -90,7 +90,7 @@ impl ExternalAppLauncher {
             let is_app_bundle = preset.executable.to_ascii_lowercase().ends_with(".app")
                 || Path::new(&preset.executable).is_dir();
             let mut command = if is_app_bundle {
-                let mut cmd = Command::new("open");
+                let mut cmd = Command::new("/usr/bin/open");
                 cmd.arg("-a").arg(&preset.executable);
                 let simple_path_only = preset.arguments.is_empty()
                     || (preset.arguments.len() == 1
@@ -182,7 +182,7 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
+        Command::new("/usr/bin/open")
             .arg("-R")
             .arg(path)
             .spawn()

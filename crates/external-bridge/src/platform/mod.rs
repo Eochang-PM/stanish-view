@@ -4,11 +4,15 @@
 //! are tested on every platform.
 
 pub mod mac_clipboard;
+pub mod mac_open_file;
 pub mod win_assoc;
 pub mod win_clipboard;
 pub mod win_launch;
 pub mod win_storage;
 
+pub use mac_open_file::{
+    install_macos_open_file_handler, set_macos_open_file_wakeup, take_pending_open_files,
+};
 pub use win_storage::{classify_storage_locality, is_unc_path, StorageLocality};
 
 #[cfg(target_os = "macos")]
@@ -77,7 +81,7 @@ pub fn system_memory_mb() -> Option<u64> {
     }
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("sysctl")
+        let output = std::process::Command::new("/usr/sbin/sysctl")
             .args(["-n", "hw.memsize"])
             .output()
             .ok()?;

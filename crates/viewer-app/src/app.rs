@@ -469,6 +469,7 @@ impl SettingsDraft {
 
 /// HKCU default-app association actions offered in the settings window.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
 enum AssociationAction {
     Register,
     Unregister,
@@ -617,11 +618,16 @@ pub fn run() -> eframe::Result<()> {
         wgpu_options: crate::video_wgpu::build_low_ram_wgpu_options(),
         ..eframe::NativeOptions::default()
     };
+    external_bridge::platform::install_macos_open_file_handler();
     eframe::run_native(
         "StAnish View",
         native_options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
+            let wakeup_ctx = ctx.clone();
+            external_bridge::platform::set_macos_open_file_wakeup(move || {
+                wakeup_ctx.request_repaint();
+            });
             theme::install_fonts(&ctx);
             let forwarder_tx = startup.ui_tx.clone();
             let watcher_tx = startup.ui_tx.clone();
@@ -640,6 +646,12 @@ pub fn run() -> eframe::Result<()> {
             if let Some(path) = app.initial_path.take() {
                 app.open_image(&ctx, path);
             }
+            if let Some(path) = external_bridge::platform::take_pending_open_files()
+                .into_iter()
+                .rfind(|p| !p.is_dir())
+            {
+                app.open_image(&ctx, path);
+            }
             Ok(Box::new(app))
         }),
     )
@@ -652,6 +664,10 @@ fn cli_image_path() -> std::result::Result<Option<PathBuf>, String> {
     };
     if argument.trim().is_empty() {
         return Err("empty command-line file path is not accepted".to_owned());
+    }
+    // macOS LaunchServices may pass a `-psn_...` Process Serial Number flag.
+    if argument.starts_with("-psn_") {
+        return Ok(None);
     }
     if argument.starts_with('-') {
         return Err(format!(
@@ -2379,17 +2395,17 @@ impl StudioViewer {
                 self.toggle_fullscreen(ctx);
                 continue;
             }
-            // Secondary convenience aliases (Ctrl+Y redo, ,/. frame step).
+            // Secondary convenience aliases (Ctrl/Cmd+Y redo, ,/. frame step).
             let custom_handled = match (key, modifiers) {
-                (egui::Key::Y, m) if m.command && !m.shift && !m.alt => {
+                (egui::Key::Y, m) if (m.command || m.ctrl) && !m.shift && !m.alt => {
                     let _ = self.annotate.redo();
                     true
                 }
-                (egui::Key::Comma, m) if !m.command && !m.alt && !m.shift => {
+                (egui::Key::Comma, m) if !m.command && !m.ctrl && !m.alt && !m.shift => {
                     self.step_video_delta(-1);
                     true
                 }
-                (egui::Key::Period, m) if !m.command && !m.alt && !m.shift => {
+                (egui::Key::Period, m) if !m.command && !m.ctrl && !m.alt && !m.shift => {
                     self.step_video_delta(1);
                     true
                 }
@@ -5798,6 +5814,7 @@ impl StudioViewer {
         let s = crate::i18n::strings(self.state.config.language);
         let mut save_clicked = false;
         let mut close_clicked = false;
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut association_action: Option<AssociationAction> = None;
         let installing = self.ffmpeg_installing;
         let mut ffmpeg_download_clicked = false;
@@ -6030,6 +6047,7 @@ impl StudioViewer {
                                 .color(tokens.text_primary),
                         );
                         ui.add_space(4.0);
+                        #[cfg(windows)]
                         ui.horizontal(|ui| {
                             if ui.button(s.register_default).clicked() {
                                 association_action = Some(AssociationAction::Register);
@@ -6041,6 +6059,15 @@ impl StudioViewer {
                                 association_action = Some(AssociationAction::OpenSettings);
                             }
                         });
+                        #[cfg(not(windows))]
+                        ui.label(
+                            egui::RichText::new(match self.state.config.language {
+                                UiLanguage::Ja => "Finder で対象ファイルを選択 →「情報を見る」→「このアプリケーションで開く」→「すべてを変更」で規定アプリに設定できます。",
+                                UiLanguage::En => "In Finder, select a file → Get Info → Open with → Change All to set as default app.",
+                            })
+                            .size(11.0)
+                            .color(tokens.text_secondary),
+                        );
                         ui.add_space(8.0);
                         ui.strong(
                             egui::RichText::new(s.settings_video_backend)
@@ -7679,6 +7706,12 @@ impl eframe::App for StudioViewer {
             }
         }
         self.drain_ui_messages(ctx);
+        if let Some(path) = external_bridge::platform::take_pending_open_files()
+            .into_iter()
+            .rfind(|p| !p.is_dir())
+        {
+            self.open_image(ctx, path);
+        }
         self.sync_scrub_thumbnail_session();
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if minimized && !self.was_minimized {
@@ -8260,10 +8293,11 @@ fn render_release_notes(ui: &mut egui::Ui, notes: &str, tokens: &theme::StudioTo
 }
 
 /// Builds a registry binding string such as `Ctrl+Shift+C` or `Alt+Enter`.
-/// `Modifiers::command` is the Ctrl key on Windows and Linux.
+/// Accepts `Cmd` (`Modifiers::command`) as well as `Ctrl` (`Modifiers::ctrl`)
+/// so macOS users can use either `Cmd` or `Ctrl` seamlessly.
 fn key_binding(key: egui::Key, modifiers: egui::Modifiers) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(4);
-    if modifiers.command {
+    if modifiers.command || modifiers.ctrl {
         parts.push("Ctrl".to_owned());
     }
     if modifiers.alt {

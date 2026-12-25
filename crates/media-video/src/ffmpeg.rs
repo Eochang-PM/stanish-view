@@ -240,8 +240,8 @@ fn find_tool(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
 /// case-insensitively.
 const FFMPEG_DLL_PREFIXES: [&str; 4] = ["avcodec-", "avformat-", "avutil-", "swscale-"];
 
-/// Smallest plausible size of the downloaded LGPL archive (1 MiB).
-#[cfg(windows)]
+/// Smallest plausible size of the downloaded FFmpeg archive (1 MiB).
+#[cfg(any(windows, target_os = "macos"))]
 const MIN_INSTALL_ZIP_BYTES: u64 = 1024 * 1024;
 
 fn bin_dir_has_tools(dir: &Path) -> bool {
@@ -250,7 +250,7 @@ fn bin_dir_has_tools(dir: &Path) -> bool {
 
 /// Runs a child tool with output captured and a hidden console, mapping a
 /// non-zero exit to `MediaError::External` with its status and stderr.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run_hidden_tool(tool: &str, command: &mut Command) -> Result<()> {
     let output = command
         .output()
@@ -524,9 +524,18 @@ pub fn install_ffmpeg_lgpl(dest_dir: &Path) -> Result<FfmpegToolchain> {
         let zip_path = temp_root.join("ffmpeg.zip");
         let mut curl = Command::new("curl.exe");
         configure_hidden_command(&mut curl);
-        curl.args(["-fSL", "--retry", "2", "--connect-timeout", "20", "-o"])
-            .arg(&zip_path)
-            .arg(DEFAULT_FFMPEG_LGPL_ZIP_URL);
+        curl.args([
+            "-fSL",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "300",
+            "-o",
+        ])
+        .arg(&zip_path)
+        .arg(DEFAULT_FFMPEG_LGPL_ZIP_URL);
         run_hidden_tool("curl.exe", &mut curl)?;
         let metadata = std::fs::metadata(&zip_path).map_err(|error| {
             external(format!(
@@ -544,11 +553,123 @@ pub fn install_ffmpeg_lgpl(dest_dir: &Path) -> Result<FfmpegToolchain> {
         extract_zip_archive(&zip_path, &extract_dir)?;
         stage_ffmpeg_bin_dir(&extract_dir, dest_dir)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        const MACOS_FFMPEG_HOST: &str = "https://ffmpeg.martin-riedl.de";
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "amd64"
+        };
+
+        let temp_root = unique_temp_dir("smv-ffmpeg-install")?;
+        let _guard = RemoveDirOnDrop(temp_root.clone());
+        std::fs::create_dir_all(dest_dir).map_err(|error| {
+            external(format!(
+                "cannot create destination {}: {error}",
+                dest_dir.display()
+            ))
+        })?;
+
+        for tool in ["ffmpeg", "ffprobe"] {
+            let url =
+                format!("{MACOS_FFMPEG_HOST}/redirect/latest/macos/{arch}/release/{tool}.zip");
+            let zip_path = temp_root.join(format!("{tool}.zip"));
+            let mut curl = Command::new("/usr/bin/curl");
+            curl.args([
+                "-fSL",
+                "--retry",
+                "2",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "300",
+                "-o",
+            ])
+            .arg(&zip_path)
+            .arg(&url);
+            run_hidden_tool("curl", &mut curl)?;
+
+            let metadata = std::fs::metadata(&zip_path).map_err(|error| {
+                external(format!(
+                    "downloaded archive not found at {}: {error}",
+                    zip_path.display()
+                ))
+            })?;
+            if metadata.len() < MIN_INSTALL_ZIP_BYTES {
+                return Err(external(format!(
+                    "downloaded {tool} archive is too small ({} bytes, expected >= {MIN_INSTALL_ZIP_BYTES})",
+                    metadata.len()
+                )));
+            }
+
+            let extract_dir = temp_root.join(format!("extract-{tool}"));
+            std::fs::create_dir_all(&extract_dir).map_err(|error| {
+                external(format!(
+                    "cannot create extraction directory {}: {error}",
+                    extract_dir.display()
+                ))
+            })?;
+            let mut unzip = Command::new("/usr/bin/unzip");
+            unzip
+                .args(["-oq"])
+                .arg(&zip_path)
+                .arg("-d")
+                .arg(&extract_dir);
+            run_hidden_tool("unzip", &mut unzip)?;
+
+            let direct_bin = extract_dir.join(tool);
+            let src_bin = if direct_bin.is_file() {
+                direct_bin
+            } else {
+                std::fs::read_dir(&extract_dir)
+                    .ok()
+                    .and_then(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.path().join(tool))
+                            .find(|candidate| candidate.is_file())
+                    })
+                    .ok_or_else(|| {
+                        external(format!(
+                            "extracted archive did not contain {tool}: {}",
+                            extract_dir.display()
+                        ))
+                    })?
+            };
+            let dst_bin = dest_dir.join(tool);
+            let _ = std::fs::remove_file(&dst_bin);
+            std::fs::copy(&src_bin, &dst_bin).map_err(|error| {
+                external(format!(
+                    "cannot copy {} to {}: {error}",
+                    src_bin.display(),
+                    dst_bin.display()
+                ))
+            })?;
+            std::fs::set_permissions(&dst_bin, std::fs::Permissions::from_mode(0o755)).map_err(
+                |error| {
+                    external(format!(
+                        "cannot set executable permissions on {}: {error}",
+                        dst_bin.display()
+                    ))
+                },
+            )?;
+            // Best-effort clear quarantine flag so macOS Gatekeeper allows execution.
+            let _ = Command::new("/usr/bin/xattr")
+                .args(["-d", "com.apple.quarantine"])
+                .arg(&dst_bin)
+                .output();
+        }
+
+        FfmpegToolchain::resolve(Some(dest_dir))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = dest_dir;
         Err(external(
-            "in-app FFmpeg download is currently supported on Windows; install ffmpeg/ffprobe via your system package manager",
+            "in-app FFmpeg download is currently supported on Windows and macOS; install ffmpeg/ffprobe via your system package manager",
         ))
     }
 }

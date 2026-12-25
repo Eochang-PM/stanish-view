@@ -53,7 +53,7 @@ GitHub の **Releases** ページから OS に合ったファイルをダウン�
 ### macOS（Universal: Apple Silicon / Intel, macOS 12 以降）
 - **DMG イメージ**: `StAnishView-v<version>-macos-universal.dmg` を開き、`StAnish View.app` を `Applications` フォルダへドラッグしてください。
 - **初回起動時（未公証アプリ）**: Apple 公証なしの無料配布のため、初回起動時に警告が出た場合は「システム設定 → プライバシーとセキュリティ」下部の **「このまま開く」** を押すか、ターミナルで `xattr -cr "/Applications/StAnish View.app"` を実行してください。
-- **動画再生（FFmpeg）**: Homebrew（`brew install ffmpeg`）で導入すると自動検出されます。
+- **動画再生（FFmpeg）**: 初回動画再生時または設定画面からアプリ内で自動セットアップできます（Homebrew の `brew install ffmpeg` や `/usr/local/bin` 配置も自動検出）。
 
 ## ビルド・テスト・実行（開発者向け）
 

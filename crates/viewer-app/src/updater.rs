@@ -8,9 +8,7 @@
 //! 1. Set [`GITHUB_OWNER`] below (and rebuild), or
 //! 2. Set `update_repo = "owner/repo"` in `config.toml`.
 
-use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// GitHub repository owner.
 pub const GITHUB_OWNER: &str = "Eochang-PM";
@@ -228,6 +226,33 @@ pub fn detect_install_mode(current_exe: &Path) -> InstallMode {
     InstallMode::Portable
 }
 
+/// Resolves the enclosing macOS `.app` bundle path when `current_exe` is
+/// `<Bundle>.app/Contents/MacOS/<binary>`, rejecting read-only AppTranslocation
+/// paths where in-place replacement is impossible.
+pub fn detect_macos_app_bundle(current_exe: &Path) -> Option<PathBuf> {
+    if current_exe.to_string_lossy().contains("AppTranslocation") {
+        return None;
+    }
+    let macos_dir = current_exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    let name = app_bundle.file_name().and_then(|n| n.to_str())?;
+    name.ends_with(".app").then(|| app_bundle.to_path_buf())
+}
+
+/// Parses the lowercase 64-char hex digest from `/usr/bin/shasum -a 256` output.
+pub fn parse_shasum_output(stdout: &str) -> Option<String> {
+    let hash = stdout.split_whitespace().next()?;
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
+}
+
 /// Looks up the expected lowercase hex SHA-256 for `filename` inside a standard
 /// `SHA256SUMS.txt` (`<hash>  <filename>` or `<hash> *<filename>`).
 pub fn lookup_sha256_in_sums(sums_text: &str, filename: &str) -> Option<String> {
@@ -429,7 +454,7 @@ $bodyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($body
     {
         let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
         let user_agent = format!("StAnishView/{CURRENT_VERSION}");
-        let output = std::process::Command::new("curl")
+        let output = std::process::Command::new("/usr/bin/curl")
             .args([
                 "-fsSL",
                 "--max-time",
@@ -449,10 +474,22 @@ $bodyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($body
         }
         let releases: serde_json::Value = serde_json::from_slice(&output.stdout)
             .map_err(|e| format!("invalid GitHub Releases JSON: {e}"))?;
-        let Some(rel) = releases
-            .as_array()
-            .and_then(|arr| arr.iter().find(|r| !r["draft"].as_bool().unwrap_or(false)))
-        else {
+        let Some(rel) = releases.as_array().and_then(|arr| {
+            let non_draft: Vec<&serde_json::Value> = arr
+                .iter()
+                .filter(|r| !r["draft"].as_bool().unwrap_or(false))
+                .collect();
+            non_draft
+                .iter()
+                .copied()
+                .filter_map(|r| {
+                    let tag = r["tag_name"].as_str()?;
+                    Some((parse_full_semver(tag)?, r))
+                })
+                .max_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, r)| r)
+                .or_else(|| non_draft.first().copied())
+        }) else {
             return Ok(UpdateCheckOutcome::UpToDate {
                 latest_tag: format!("v{CURRENT_VERSION}"),
             });
@@ -613,20 +650,61 @@ pub fn download_and_apply_update(
 
     #[cfg(target_os = "macos")]
     {
-        let _ = (mode, current_exe);
-        let target_url = release
+        let _ = mode;
+        let Some(asset) = release
             .installer_asset
             .as_ref()
-            .map(|a| a.download_url.as_str())
-            .filter(|u| !u.is_empty())
-            .unwrap_or(release.html_url.as_str());
-        if target_url.is_empty() {
-            return Err("no release URL found".to_owned());
+            .filter(|a| !a.download_url.is_empty())
+        else {
+            if !release.html_url.is_empty() {
+                std::process::Command::new("/usr/bin/open")
+                    .arg(&release.html_url)
+                    .spawn()
+                    .map_err(|e| format!("failed to open release URL: {e}"))?;
+                return Ok(UpdateApplyOutcome::OpenedReleasePage);
+            }
+            return Err("no downloadable macOS asset found in this release".to_owned());
+        };
+
+        let work_dir = make_update_temp_dir(&release.version)?;
+        let dmg_path = work_dir.join(&asset.name);
+        run_curl_download_macos(&asset.download_url, &dmg_path)?;
+
+        // Verify SHA-256 against SHA256SUMS.txt when available in the release.
+        if let Some(ref sums_url) = release.checksum_url {
+            let sums_path = work_dir.join("SHA256SUMS.txt");
+            run_curl_download_macos(sums_url, &sums_path)?;
+            let sums_text = std::fs::read_to_string(&sums_path)
+                .map_err(|e| format!("failed to read SHA256SUMS.txt: {e}"))?;
+            if let Some(expected) = lookup_sha256_in_sums(&sums_text, &asset.name) {
+                let actual = compute_file_sha256_macos(&dmg_path)?;
+                if actual != expected {
+                    let _ = std::fs::remove_file(&dmg_path);
+                    return Err(format!(
+                        "SHA-256 verification failed for {} (expected {expected}, got {actual})",
+                        asset.name
+                    ));
+                }
+            }
         }
-        std::process::Command::new("open")
-            .arg(target_url)
+
+        if let Some(app_bundle) =
+            detect_macos_app_bundle(current_exe).filter(|b| is_parent_dir_writable(b))
+        {
+            launch_macos_dmg_swap_script(&work_dir, &dmg_path, &app_bundle)?;
+            return Ok(UpdateApplyOutcome::RestartPending);
+        }
+
+        // Fallback when not running from a writable .app bundle (e.g. AppTranslocation,
+        // non-admin /Applications, or cargo target dir): mount and open the verified DMG.
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(&dmg_path)
+            .output();
+        std::process::Command::new("/usr/bin/open")
+            .arg(&dmg_path)
             .spawn()
-            .map_err(|e| format!("failed to open release URL: {e}"))?;
+            .map_err(|e| format!("failed to open downloaded DMG: {e}"))?;
         Ok(UpdateApplyOutcome::OpenedReleasePage)
     }
 
@@ -637,7 +715,7 @@ pub fn download_and_apply_update(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn make_update_temp_dir(version: &str) -> Result<PathBuf, String> {
     let safe_ver: String = version
         .chars()
@@ -657,13 +735,159 @@ fn make_update_temp_dir(version: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[cfg(target_os = "macos")]
+fn run_curl_download_macos(url: &str, dest: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("/usr/bin/curl")
+        .args([
+            "-fSL",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "300",
+            "-o",
+        ])
+        .arg(dest)
+        .arg(url)
+        .output()
+        .map_err(|e| format!("failed to run /usr/bin/curl: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.lines().last().unwrap_or("download failed").trim();
+        return Err(format!("download failed: {msg}"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn compute_file_sha256_macos(path: &Path) -> Result<String, String> {
+    let output = std::process::Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to run /usr/bin/shasum: {e}"))?;
+    if !output.status.success() {
+        return Err("failed to compute SHA-256".to_owned());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_shasum_output(&stdout)
+        .ok_or_else(|| format!("unexpected shasum output: {}", stdout.trim()))
+}
+
+#[cfg(target_os = "macos")]
+fn is_parent_dir_writable(app_bundle: &Path) -> bool {
+    let Some(parent) = app_bundle.parent() else {
+        return false;
+    };
+    let probe = parent.join(format!(".stanish-update-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn launch_macos_dmg_swap_script(
+    work_dir: &Path,
+    dmg_path: &Path,
+    app_bundle: &Path,
+) -> Result<(), String> {
+    let script_path = work_dir.join("apply_update.sh");
+    let script = r#"#!/bin/sh
+set -eu
+PID="$SVS_PID"
+DMG="$SVS_DMG"
+APP="$SVS_APP"
+WORKDIR="$SVS_WORKDIR"
+
+# Wait for the running app process to exit cleanly (up to 60s).
+i=0
+while /bin/kill -0 "$PID" 2>/dev/null; do
+  i=$((i + 1))
+  if [ "$i" -ge 120 ]; then
+    break
+  fi
+  /bin/sleep 0.5
+done
+
+TMP_BASE="${TMPDIR:-/tmp}"
+MOUNT_DIR=$(/usr/bin/mktemp -d "${TMP_BASE%/}/stanish-dmg.XXXXXX")
+cleanup() {
+  /usr/bin/hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || /usr/bin/hdiutil detach "$MOUNT_DIR" -force -quiet 2>/dev/null || true
+  /bin/rmdir "$MOUNT_DIR" 2>/dev/null || true
+  /bin/rm -rf "$WORKDIR" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+/usr/bin/hdiutil attach "$DMG" -nobrowse -readonly -noverify -mountpoint "$MOUNT_DIR" -quiet
+SRC_APP="$MOUNT_DIR/StAnish View.app"
+if [ ! -d "$SRC_APP" ]; then
+  for candidate in "$MOUNT_DIR"/*.app; do
+    if [ -d "$candidate" ]; then
+      SRC_APP="$candidate"
+      break
+    fi
+  done
+fi
+if [ ! -d "$SRC_APP" ]; then
+  exit 1
+fi
+
+NEW_APP="${APP}.new"
+BAK_APP="${APP}.bak"
+/bin/rm -rf "$NEW_APP" "$BAK_APP"
+/usr/bin/ditto "$SRC_APP" "$NEW_APP"
+/usr/bin/xattr -dr com.apple.quarantine "$NEW_APP" 2>/dev/null || true
+/bin/mv "$APP" "$BAK_APP"
+if /bin/mv "$NEW_APP" "$APP"; then
+  /bin/rm -rf "$BAK_APP"
+else
+  /bin/mv "$BAK_APP" "$APP" 2>/dev/null || true
+  exit 1
+fi
+
+/usr/bin/open "$APP"
+"#;
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("failed to write macOS update script: {e}"))?;
+    std::process::Command::new("/bin/sh")
+        .arg(&script_path)
+        .env("SVS_PID", std::process::id().to_string())
+        .env("SVS_DMG", dmg_path)
+        .env("SVS_APP", app_bundle)
+        .env("SVS_WORKDIR", work_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start macOS update script: {e}"))?;
+    Ok(())
+}
+
 #[cfg(windows)]
 fn run_curl_download(url: &str, dest: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let output = std::process::Command::new("curl.exe")
-        .args(["-fSL", "--retry", "2", "--connect-timeout", "20", "-o"])
+        .args([
+            "-fSL",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "300",
+            "-o",
+        ])
         .arg(dest)
         .arg(url)
         .creation_flags(CREATE_NO_WINDOW)
@@ -863,5 +1087,28 @@ BODY_B64=SGVsbG8KV29ybGQ=
             Some("StAnishView-v0.2.0-win64-portable.zip")
         );
         assert!(info.checksum_url.is_some());
+    }
+
+    #[test]
+    fn detect_macos_app_bundle_recognizes_bundle_and_rejects_translocation() {
+        let exe = Path::new("/Applications/StAnish View.app/Contents/MacOS/stanish-view");
+        assert_eq!(
+            detect_macos_app_bundle(exe),
+            Some(PathBuf::from("/Applications/StAnish View.app"))
+        );
+        let translocated = Path::new(
+            "/private/var/folders/xx/T/AppTranslocation/ABCD/d/StAnish View.app/Contents/MacOS/stanish-view",
+        );
+        assert_eq!(detect_macos_app_bundle(translocated), None);
+        let raw = Path::new("/Users/me/target/release/stanish-view");
+        assert_eq!(detect_macos_app_bundle(raw), None);
+    }
+
+    #[test]
+    fn parse_shasum_output_extracts_lowercase_digest() {
+        let hash = "A1".repeat(32);
+        let out = format!("{hash}  /tmp/StAnishView-v0.2.1-beta.1-macos-universal.dmg\n");
+        assert_eq!(parse_shasum_output(&out), Some(hash.to_ascii_lowercase()));
+        assert_eq!(parse_shasum_output("not-a-hash file.dmg"), None);
     }
 }
