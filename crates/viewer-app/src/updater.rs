@@ -16,8 +16,21 @@ pub const GITHUB_OWNER: &str = "Eochang-PM";
 /// GitHub repository name.
 pub const GITHUB_REPO: &str = "stanish-view";
 
-/// Compile-time application version from `Cargo.toml`.
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const fn resolve_current_version() -> &'static str {
+    match option_env!("STANISH_RELEASE_VERSION") {
+        Some(v) => {
+            if !v.is_empty() {
+                v
+            } else {
+                env!("CARGO_PKG_VERSION")
+            }
+        }
+        None => env!("CARGO_PKG_VERSION"),
+    }
+}
+
+/// Compile-time application version (release tag version in CI builds, or `Cargo.toml` locally).
+pub const CURRENT_VERSION: &str = resolve_current_version();
 
 /// Parsed `major.minor.patch` semantic version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -128,9 +141,76 @@ pub fn parse_semver(tag: &str) -> Option<SemVer> {
     })
 }
 
-/// Returns `true` strictly when `latest` is a higher `major.minor.patch` than `current`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreReleaseId {
+    Numeric(u64),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreReleaseId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreReleaseId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FullSemVer {
+    core: SemVer,
+    pre: Vec<PreReleaseId>,
+}
+
+impl Ord for FullSemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match self.core.cmp(&other.core) {
+            std::cmp::Ordering::Equal => match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            },
+            ord => ord,
+        }
+    }
+}
+
+impl PartialOrd for FullSemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_full_semver(tag: &str) -> Option<FullSemVer> {
+    let core = parse_semver(tag)?;
+    let stripped = tag.trim().trim_start_matches(['v', 'V']);
+    let without_build = stripped.split('+').next().unwrap_or(stripped);
+    let pre = match without_build.split_once('-') {
+        Some((_, pre_str)) if !pre_str.is_empty() => pre_str
+            .split('.')
+            .map(|id| match id.parse::<u64>() {
+                Ok(n) => PreReleaseId::Numeric(n),
+                Err(_) => PreReleaseId::AlphaNumeric(id.to_ascii_lowercase()),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    Some(FullSemVer { core, pre })
+}
+
+/// Returns `true` strictly when `latest` is newer than `current` under SemVer 2.0
+/// (including pre-releases such as `0.1.0-alpha.1` < `0.1.0-alpha.2` < `0.1.0-beta.1` < `0.1.0`).
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
+    match (parse_full_semver(current), parse_full_semver(latest)) {
         (Some(cur), Some(lat)) => lat > cur,
         _ => false,
     }
@@ -284,13 +364,18 @@ pub fn check_latest_release(repo: Option<&str>) -> Result<UpdateCheckOutcome, St
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
         let user_agent = format!("StAnishView/{CURRENT_VERSION}");
         let script = r#"
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $headers = @{ 'User-Agent' = $env:SVS_UA; 'Accept' = 'application/vnd.github+json' }
-$rel = Invoke-RestMethod -Uri $env:SVS_URL -Headers $headers -TimeoutSec 15
+$rels = @(Invoke-RestMethod -Uri $env:SVS_URL -Headers $headers -TimeoutSec 15)
+$rel = $rels | Where-Object { -not $_.draft } | Select-Object -First 1
+if (-not $rel) {
+  "NO_RELEASE=1"
+  exit 0
+}
 $inst = $rel.assets | Where-Object { $_.name -match 'Setup.*\.exe$' } | Select-Object -First 1
 $port = $rel.assets | Where-Object { $_.name -match 'portable.*\.zip$' } | Select-Object -First 1
 $sums = $rel.assets | Where-Object { $_.name -ieq 'SHA256SUMS.txt' } | Select-Object -First 1
@@ -322,6 +407,11 @@ $bodyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($body
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.lines().any(|line| line.trim() == "NO_RELEASE=1") {
+            return Ok(UpdateCheckOutcome::UpToDate {
+                latest_tag: format!("v{CURRENT_VERSION}"),
+            });
+        }
         let release = parse_release_payload(&stdout)?;
         if is_newer_version(CURRENT_VERSION, &release.tag_name) {
             Ok(UpdateCheckOutcome::Available(Box::new(release)))
@@ -605,6 +695,19 @@ mod tests {
         assert!(is_newer_version("0.9.9", "0.10.0"));
         assert!(!is_newer_version("0.2.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.1", "v0.2.0"));
+    }
+
+    #[test]
+    fn is_newer_version_handles_prerelease_channels() {
+        assert!(is_newer_version("0.1.0-alpha.1", "v0.1.0-alpha.2"));
+        assert!(is_newer_version("0.1.0-alpha.2", "v0.1.0-alpha.10"));
+        assert!(is_newer_version("0.1.0-alpha.2", "v0.1.0-beta.1"));
+        assert!(is_newer_version("0.1.0-beta.1", "v0.1.0-rc.1"));
+        assert!(is_newer_version("0.1.0-rc.1", "v0.1.0"));
+        assert!(is_newer_version("0.1.0-alpha.1", "v0.1.0"));
+        assert!(!is_newer_version("0.1.0", "v0.1.0-alpha.2"));
+        assert!(!is_newer_version("0.1.0-alpha.2", "v0.1.0-alpha.2"));
+        assert!(!is_newer_version("0.1.0-beta.1", "v0.1.0-alpha.9"));
     }
 
     #[test]

@@ -55,6 +55,8 @@ jobs:
 
       - name: Cargo format, clippy, test, and release build
         shell: pwsh
+        env:
+          STANISH_RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
