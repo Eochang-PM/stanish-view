@@ -4,6 +4,15 @@ StAnish View の主な変更点・仕様変更をまとめています。
 
 ## [Unreleased]
 
+## [v0.2.1]
+
+### 新機能
+- **macOS（Universal: Apple Silicon / Intel, macOS 12 以降）対応**: Metal バックエンドによる GPU 高精細描画・`.clip` / `.psd` / 画像 / 動画閲覧、`StAnish View.app` Universal バイナリ＆`.dmg` 配布（無料アドホック署名付き）、クリップボードコピー（`pbcopy` / `osascript`）、`.app` 外部アプリ起動（`open -a`）、Homebrew/MacPorts の `ffmpeg` 自動検出、アプリ内アップデート確認に対応
+
+### 改善・不具合修正
+- **外部アプリ起動の互換性大幅改善（Windows）**: `ShellExecuteW("open")` 方式へ移行し、`\\?\` プレフィックス除去・常時クォート・作業ディレクトリ設定・`.lnk` ショートカット対応・`CLIPStudio.exe` → `CLIPStudioPaint.exe` 自動補完を導入。CLIP STUDIO PAINT 等で「アプリだけ開いてファイルが読み込まれない」問題を解消
+- `README.md` を最新仕様（`.clip`・サムネイルプロバイダ・macOS 対応等）に合わせて全面更新
+
 ## [v0.2.0-beta.1]
 
 ### 新機能

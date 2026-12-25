@@ -40,14 +40,20 @@
 | `E` | 外部アプリ起動 |
 | `Ctrl+C` / `Ctrl+Shift+C` | 画像／ファイルパスをクリップボードへコピー |
 
-## インストール（Windows）
+## インストール
 
-GitHub の **Releases** ページから以下のいずれかをダウンロードしてください。
+GitHub の **Releases** ページから OS に合ったファイルをダウンロードしてください。
 
+### Windows
 - **インストーラー版**: `StAnishView-Setup-v<version>.exe`（ファイル関連付け・エクスプローラー用サムネイル表示に対応）
 - **ポータブル版**: `StAnishView-v<version>-win64-portable.zip`
 
 ※動画再生に必要な FFmpeg（LGPL ビルド）は、初回動画再生時または設定画面からアプリ内で自動セットアップできます。
+
+### macOS（Universal: Apple Silicon / Intel, macOS 12 以降）
+- **DMG イメージ**: `StAnishView-v<version>-macos-universal.dmg` を開き、`StAnish View.app` を `Applications` フォルダへドラッグしてください。
+- **初回起動時（未公証アプリ）**: Apple 公証なしの無料配布のため、初回起動時に警告が出た場合は「システム設定 → プライバシーとセキュリティ」下部の **「このまま開く」** を押すか、ターミナルで `xattr -cr "/Applications/StAnish View.app"` を実行してください。
+- **動画再生（FFmpeg）**: Homebrew（`brew install ffmpeg`）で導入すると自動検出されます。
 
 ## ビルド・テスト・実行（開発者向け）
 
@@ -74,6 +80,10 @@ Layer 3: viewer-app           egui/eframe UI・wgpu シェーダー描画（バ�
          shell-thumb          Windows エクスプローラー用サムネイル DLL（stanish_thumb.dll）
 ```
 
+## 免責事項
+
+本ソフトウェアは「現状有姿（AS IS）」で提供され、動作の正確性・完全性・特定目的への適合性を含め、明示または黙示を問わずいかなる保証も行いません。本ソフトウェアの使用または使用不能によって生じたいかなる損害（データの消失・破損、制作環境への影響、業務の中断等を含みますがこれに限りません）についても、開発者は一切の責任を負いません。ご利用はご自身の責任において行ってください。
+
 ## ライセンス
 
-MIT OR Apache-2.0。詳細は [NOTICE](NOTICE) を参照してください。PSD 実装は `storytold/photocraft`（MIT / Apache-2.0）を参照し、`.clip` 読み込みには `clipfile` を利用しています。動画デコード連携の FFmpeg は LGPL v2.1+ ランタイムとして動的に利用します。
+本プロジェクトは **MIT License** のもとで公開しています。詳細は [LICENSE](LICENSE) および [NOTICE](NOTICE) を参照してください。PSD 実装は `storytold/photocraft`（MIT / Apache-2.0）を参照し、`.clip` 読み込みには `clipfile` を利用しています。動画デコード連携の FFmpeg は LGPL v2.1+ ランタイムとして動的に利用します。

@@ -205,6 +205,17 @@ impl FfmpegToolchain {
                 }
             }
         }
+        // GUI apps launched from Finder on macOS do not inherit shell PATH entries
+        // such as Homebrew (/opt/homebrew/bin, /usr/local/bin) or MacPorts.
+        #[cfg(target_os = "macos")]
+        {
+            for extra in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+                let path = PathBuf::from(extra);
+                if !directories.contains(&path) {
+                    directories.push(path);
+                }
+            }
+        }
         let ffmpeg = find_tool("ffmpeg", &directories)
             .ok_or_else(|| external("ffmpeg executable not found"))?;
         let ffprobe = find_tool("ffprobe", &directories)

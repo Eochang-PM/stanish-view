@@ -423,10 +423,91 @@ $bodyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($body
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=10");
+        let user_agent = format!("StAnishView/{CURRENT_VERSION}");
+        let output = std::process::Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "15",
+                "-H",
+                &format!("User-Agent: {user_agent}"),
+                "-H",
+                "Accept: application/vnd.github+json",
+                &api_url,
+            ])
+            .output()
+            .map_err(|e| format!("failed to run curl for update check: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = stderr.lines().next().unwrap_or("request failed").trim();
+            return Err(format!("update check failed: {msg}"));
+        }
+        let releases: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("invalid GitHub Releases JSON: {e}"))?;
+        let Some(rel) = releases
+            .as_array()
+            .and_then(|arr| arr.iter().find(|r| !r["draft"].as_bool().unwrap_or(false)))
+        else {
+            return Ok(UpdateCheckOutcome::UpToDate {
+                latest_tag: format!("v{CURRENT_VERSION}"),
+            });
+        };
+        let tag_name = rel["tag_name"].as_str().unwrap_or_default().to_owned();
+        if tag_name.is_empty() {
+            return Ok(UpdateCheckOutcome::UpToDate {
+                latest_tag: format!("v{CURRENT_VERSION}"),
+            });
+        }
+        let version = tag_name.trim_start_matches(['v', 'V']).to_owned();
+        let title = rel["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&tag_name)
+            .to_owned();
+        let body = rel["body"].as_str().unwrap_or_default().to_owned();
+        let html_url = rel["html_url"].as_str().unwrap_or_default().to_owned();
+        let mut dmg_asset = None;
+        let mut checksum_url = None;
+        if let Some(assets) = rel["assets"].as_array() {
+            for asset in assets {
+                let name = asset["name"].as_str().unwrap_or_default();
+                let url = asset["browser_download_url"].as_str().unwrap_or_default();
+                if name.ends_with(".dmg") && dmg_asset.is_none() {
+                    dmg_asset = Some(ReleaseAsset {
+                        name: name.to_owned(),
+                        download_url: url.to_owned(),
+                    });
+                } else if name.eq_ignore_ascii_case("SHA256SUMS.txt") {
+                    checksum_url = Some(url.to_owned());
+                }
+            }
+        }
+        let release = ReleaseInfo {
+            tag_name: tag_name.clone(),
+            version,
+            title,
+            body,
+            html_url,
+            installer_asset: dmg_asset,
+            portable_asset: None,
+            checksum_url,
+        };
+        if is_newer_version(CURRENT_VERSION, &tag_name) {
+            Ok(UpdateCheckOutcome::Available(Box::new(release)))
+        } else {
+            Ok(UpdateCheckOutcome::UpToDate {
+                latest_tag: tag_name,
+            })
+        }
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = repo;
-        Err("in-app updates are currently supported on Windows".to_owned())
+        Err("in-app updates are currently supported on Windows and macOS".to_owned())
     }
 }
 
@@ -528,10 +609,29 @@ pub fn download_and_apply_update(
         Err(format!("unsupported update asset type: {}", asset.name))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (mode, current_exe);
+        let target_url = release
+            .installer_asset
+            .as_ref()
+            .map(|a| a.download_url.as_str())
+            .filter(|u| !u.is_empty())
+            .unwrap_or(release.html_url.as_str());
+        if target_url.is_empty() {
+            return Err("no release URL found".to_owned());
+        }
+        std::process::Command::new("open")
+            .arg(target_url)
+            .spawn()
+            .map_err(|e| format!("failed to open release URL: {e}"))?;
+        Ok(UpdateApplyOutcome::OpenedReleasePage)
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = (release, mode, current_exe);
-        Err("in-app updates are currently supported on Windows".to_owned())
+        Err("in-app updates are currently supported on Windows and macOS".to_owned())
     }
 }
 

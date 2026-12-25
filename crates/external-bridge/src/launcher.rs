@@ -76,22 +76,72 @@ impl ExternalAppLauncher {
                 "launch_preset: target path must not be empty".into(),
             ));
         }
-        let mut command = Command::new(&preset.executable);
-        if preset.arguments.is_empty() {
-            command.arg(path);
-        } else {
-            let args = Self::expand_arguments(&preset.arguments, path);
-            command.args(&args);
+        #[cfg(windows)]
+        {
+            crate::platform::win_launch::launch_windows(
+                &preset.id,
+                &preset.executable,
+                &preset.arguments,
+                path,
+            )
         }
-        command.spawn().map_err(|error| {
-            MediaError::External(format!(
-                "failed to launch external app '{}' ({}): {error}",
-                preset.id, preset.executable
-            ))
-        })?;
-        // The `Child` handle is intentionally dropped without waiting:
-        // the process keeps running detached from the caller.
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            let is_app_bundle = preset.executable.to_ascii_lowercase().ends_with(".app")
+                || Path::new(&preset.executable).is_dir();
+            let mut command = if is_app_bundle {
+                let mut cmd = Command::new("open");
+                cmd.arg("-a").arg(&preset.executable);
+                let simple_path_only = preset.arguments.is_empty()
+                    || (preset.arguments.len() == 1
+                        && matches!(
+                            preset.arguments[0].trim(),
+                            "{path}" | "\"{path}\"" | "'{path}'"
+                        ));
+                if simple_path_only {
+                    cmd.arg(path);
+                } else {
+                    let args = Self::expand_arguments(&preset.arguments, path);
+                    cmd.arg("--args").args(&args);
+                }
+                cmd
+            } else {
+                let mut cmd = Command::new(&preset.executable);
+                if preset.arguments.is_empty() {
+                    cmd.arg(path);
+                } else {
+                    let args = Self::expand_arguments(&preset.arguments, path);
+                    cmd.args(&args);
+                }
+                cmd
+            };
+            command.spawn().map_err(|error| {
+                MediaError::External(format!(
+                    "failed to launch external app '{}' ({}): {error}",
+                    preset.id, preset.executable
+                ))
+            })?;
+            Ok(())
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            let mut command = Command::new(&preset.executable);
+            if preset.arguments.is_empty() {
+                command.arg(path);
+            } else {
+                let args = Self::expand_arguments(&preset.arguments, path);
+                command.args(&args);
+            }
+            command.spawn().map_err(|error| {
+                MediaError::External(format!(
+                    "failed to launch external app '{}' ({}): {error}",
+                    preset.id, preset.executable
+                ))
+            })?;
+            // The `Child` handle is intentionally dropped without waiting:
+            // the process keeps running detached from the caller.
+            Ok(())
+        }
     }
 
     /// Alias for [`Self::launch_preset`].

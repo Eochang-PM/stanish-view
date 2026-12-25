@@ -3,32 +3,40 @@
 //! platform-independent helpers in [`win_clipboard`] compile and
 //! are tested on every platform.
 
+pub mod mac_clipboard;
 pub mod win_assoc;
 pub mod win_clipboard;
+pub mod win_launch;
 pub mod win_storage;
 
 pub use win_storage::{classify_storage_locality, is_unc_path, StorageLocality};
 
+#[cfg(target_os = "macos")]
+pub use mac_clipboard::MacClipboardBridge;
 #[cfg(not(windows))]
 pub use win_assoc::UnsupportedOsAssociationBridge;
 #[cfg(windows)]
 pub use win_assoc::WindowsOsAssociationBridge;
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub use win_clipboard::UnsupportedClipboardBridge;
 #[cfg(windows)]
 pub use win_clipboard::WindowsClipboardBridge;
 
 use viewer_core::traits::{ClipboardBridge, OsAssociationBridge};
 
-/// Returns the clipboard bridge for the current platform: the real
-/// Win32 implementation on Windows, an unsupported-error fallback
-/// elsewhere.
+/// Returns the clipboard bridge for the current platform: Win32 on
+/// Windows, `pbcopy`/`osascript` on macOS, and an unsupported-error
+/// fallback elsewhere.
 pub fn clipboard_bridge() -> Box<dyn ClipboardBridge> {
     #[cfg(windows)]
     {
         Box::new(WindowsClipboardBridge::new())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(MacClipboardBridge::new())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         Box::new(UnsupportedClipboardBridge::new())
     }
@@ -67,7 +75,23 @@ pub fn system_memory_mb() -> Option<u64> {
             None
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let bytes: u64 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .ok()?;
+        let mib = bytes / (1024 * 1024);
+        (mib > 0).then_some(mib)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         None
     }
