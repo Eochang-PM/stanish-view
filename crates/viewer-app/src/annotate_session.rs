@@ -21,16 +21,43 @@ pub enum ActiveAnnotationTool {
     Text,
 }
 
+/// Logical font-size bounds (1000 px long-edge basis) for text annotations.
+pub const TEXT_SIZE_MIN: f32 = 10.0;
+pub const TEXT_SIZE_MAX: f32 = 140.0;
+pub const TEXT_SIZE_DEFAULT: f32 = 28.0;
+
 /// Headless annotation editing state for one media file.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AnnotationSessionState {
     pub doc: AnnotationDoc,
     pub history: AnnotationHistory,
     pub active_tool: ActiveAnnotationTool,
     pub style: AnnotationStyle,
+    pub custom_color: [u8; 4],
+    pub color_picker_open: bool,
+    pub text_size: f32,
     pub pending_stroke: Vec<[f32; 2]>,
     pub text_draft: String,
+    pub show_annotations: bool,
     pub dirty: bool,
+}
+
+impl Default for AnnotationSessionState {
+    fn default() -> Self {
+        Self {
+            doc: AnnotationDoc::default(),
+            history: AnnotationHistory::default(),
+            active_tool: ActiveAnnotationTool::default(),
+            style: AnnotationStyle::default(),
+            custom_color: [255, 149, 0, 255],
+            color_picker_open: false,
+            text_size: TEXT_SIZE_DEFAULT,
+            pending_stroke: Vec::new(),
+            text_draft: String::new(),
+            show_annotations: true,
+            dirty: false,
+        }
+    }
 }
 
 impl AnnotationSessionState {
@@ -50,6 +77,7 @@ impl AnnotationSessionState {
         self.history = AnnotationHistory::default();
         self.pending_stroke.clear();
         self.text_draft.clear();
+        self.show_annotations = true;
         self.dirty = false;
     }
 
@@ -61,6 +89,7 @@ impl AnnotationSessionState {
         self.history = AnnotationHistory::default();
         self.pending_stroke.clear();
         self.text_draft.clear();
+        self.show_annotations = true;
         self.dirty = false;
     }
 
@@ -133,10 +162,14 @@ impl AnnotationSessionState {
         Ok(true)
     }
 
-    /// Derives a readable logical text font size (1000 px long-edge basis)
-    /// from the current stroke-width slider.
+    /// Returns the current logical text font size (1000 px long-edge basis),
+    /// clamped to `[TEXT_SIZE_MIN, TEXT_SIZE_MAX]`.
     pub fn text_font_size(&self) -> f32 {
-        (16.0 + self.style.stroke_width * 2.5).clamp(18.0, 80.0)
+        if self.text_size.is_finite() {
+            self.text_size.clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX)
+        } else {
+            TEXT_SIZE_DEFAULT
+        }
     }
 
     /// Updates an existing text item's contents, color, and/or logical font
@@ -204,6 +237,92 @@ impl AnnotationSessionState {
         } else {
             false
         }
+    }
+
+    /// Resizes an existing text item's logical font size (clamped to
+    /// `[TEXT_SIZE_MIN, TEXT_SIZE_MAX]`). Pass `record_undo = true` on drag
+    /// start so an entire resize gesture becomes a single undo step.
+    pub fn resize_text_item(
+        &mut self,
+        index: usize,
+        new_font_size: f32,
+        record_undo: bool,
+    ) -> bool {
+        self.resize_text_item_at(index, new_font_size, None, record_undo)
+    }
+
+    /// Resizes an existing text item and optionally updates its top-left
+    /// normalized anchor in the same undo snapshot (used to keep the opposite
+    /// corner pinned during corner-handle drag resizing).
+    pub fn resize_text_item_at(
+        &mut self,
+        index: usize,
+        new_font_size: f32,
+        new_position: Option<[f32; 2]>,
+        record_undo: bool,
+    ) -> bool {
+        if !new_font_size.is_finite() {
+            return false;
+        }
+        if let Some(pos) = new_position {
+            if !pos[0].is_finite() || !pos[1].is_finite() {
+                return false;
+            }
+        }
+        let Some(item) = self.doc.items.get(index) else {
+            return false;
+        };
+        if !matches!(
+            item.kind,
+            viewer_core::annotation::AnnotationKind::Text { .. }
+        ) {
+            return false;
+        }
+        let clamped = new_font_size.clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX);
+        if record_undo {
+            self.history.push_snapshot(self.doc.clone());
+        }
+        if let viewer_core::annotation::AnnotationKind::Text {
+            position,
+            font_size,
+            ..
+        } = &mut self.doc.items[index].kind
+        {
+            *font_size = Some(clamped);
+            if let Some(pos) = new_position {
+                *position = [pos[0].clamp(0.0, 1.0), pos[1].clamp(0.0, 1.0)];
+            }
+            self.dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sets the outline flag and color (white/black) on an existing item
+    /// (e.g. selected text) with a single undo snapshot.
+    pub fn set_item_outline(
+        &mut self,
+        index: usize,
+        outline: bool,
+        outline_mode: media_annotate::OutlineColor,
+    ) -> Result<bool> {
+        if index >= self.doc.items.len() {
+            return Ok(false);
+        }
+        let mut updated = self.doc.clone();
+        let item = &mut updated.items[index];
+        let mut style = AnnotationStyle::from_item(item);
+        if style.outline == outline && style.outline_mode == outline_mode {
+            return Ok(false);
+        }
+        style.outline = outline;
+        style.outline_mode = outline_mode;
+        style.apply_to_item(item)?;
+        self.history.push_snapshot(self.doc.clone());
+        self.doc = updated;
+        self.dirty = true;
+        Ok(true)
     }
 
     /// Removes one annotation item by index with an undo snapshot.

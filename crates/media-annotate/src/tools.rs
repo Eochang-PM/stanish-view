@@ -6,6 +6,18 @@ use viewer_core::annotation::{AnnotationDoc, AnnotationItem, AnnotationKind};
 use viewer_core::error::{MediaError, Result};
 use viewer_core::traits::AnnotationTool;
 
+/// Outline color choice for strokes and text (intentionally limited to two
+/// high-contrast options: white or black).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlineColor {
+    /// Crisp white outline (`#FFFFFF`).
+    #[default]
+    White,
+    /// Deep black outline (`#101010`).
+    Black,
+}
+
 /// Visual style applied to an annotation item and persisted under the
 /// item `extensions` key `"style"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -14,6 +26,12 @@ pub struct AnnotationStyle {
     pub color: [u8; 4],
     /// Stroke width; must be finite and strictly positive.
     pub stroke_width: f32,
+    /// Optional outline behind strokes and text.
+    #[serde(default)]
+    pub outline: bool,
+    /// Explicit outline color (white or black) when `outline` is enabled.
+    #[serde(default)]
+    pub outline_mode: OutlineColor,
 }
 
 impl Default for AnnotationStyle {
@@ -21,11 +39,22 @@ impl Default for AnnotationStyle {
         Self {
             color: [255, 48, 48, 255],
             stroke_width: 3.0,
+            outline: false,
+            outline_mode: OutlineColor::White,
         }
     }
 }
 
 impl AnnotationStyle {
+    /// Returns the RGBA outline color matching the item alpha.
+    pub fn outline_color(&self) -> [u8; 4] {
+        let a = self.color[3];
+        match self.outline_mode {
+            OutlineColor::White => [255, 255, 255, a],
+            OutlineColor::Black => [16, 16, 16, a],
+        }
+    }
+
     /// Rejects non-finite or non-positive stroke widths.
     pub fn validate(&self) -> Result<()> {
         if !self.stroke_width.is_finite() || self.stroke_width <= 0.0 {
@@ -292,6 +321,7 @@ mod tests {
         AnnotationStyle {
             color: [10, 20, 30, 255],
             stroke_width: 5.5,
+            ..AnnotationStyle::default()
         }
     }
 

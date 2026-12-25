@@ -543,6 +543,8 @@ pub enum StudioIcon {
     CopyFile,
     ExternalApp,
     Pen,
+    Eye,
+    EyeOff,
     Layers,
     Details,
     Settings,
@@ -742,6 +744,34 @@ fn paint_studio_icon(
                 ],
                 thin,
             );
+        }
+        StudioIcon::Eye | StudioIcon::EyeOff => {
+            let top = vec![
+                egui::pos2(c.x - 6.2, c.y),
+                egui::pos2(c.x - 3.0, c.y - 3.4),
+                egui::pos2(c.x, c.y - 4.2),
+                egui::pos2(c.x + 3.0, c.y - 3.4),
+                egui::pos2(c.x + 6.2, c.y),
+            ];
+            let bot = vec![
+                egui::pos2(c.x - 6.2, c.y),
+                egui::pos2(c.x - 3.0, c.y + 3.4),
+                egui::pos2(c.x, c.y + 4.2),
+                egui::pos2(c.x + 3.0, c.y + 3.4),
+                egui::pos2(c.x + 6.2, c.y),
+            ];
+            painter.add(egui::Shape::line(top, s));
+            painter.add(egui::Shape::line(bot, s));
+            painter.circle_filled(c, 1.9, fg);
+            if matches!(icon, StudioIcon::EyeOff) {
+                painter.line_segment(
+                    [
+                        egui::pos2(c.x - 5.6, c.y + 5.2),
+                        egui::pos2(c.x + 5.6, c.y - 5.2),
+                    ],
+                    Stroke::new(1.5_f32, fg),
+                );
+            }
         }
         StudioIcon::Layers => {
             // Top diamond.

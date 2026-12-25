@@ -184,6 +184,7 @@ mod tests {
                 Some(&AnnotationStyle {
                     color: [0, 0, 0, 255],
                     stroke_width: 1.5,
+                    ..AnnotationStyle::default()
                 }),
             )
             .unwrap(),

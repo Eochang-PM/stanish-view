@@ -18,5 +18,6 @@ pub use exporter::{AnnotationOverlayPass, FlatPngExporter};
 pub use raster::{composite_over, render_annotation_layer, render_stroke_layer, render_text_layer};
 pub use sidecar::{load_sidecar, load_sidecar_if_exists, save_sidecar, sidecar_path_for};
 pub use tools::{
-    single_frame_item, AnnotationHistory, AnnotationStyle, PenTool, TextTool, ToolRegistry,
+    single_frame_item, AnnotationHistory, AnnotationStyle, OutlineColor, PenTool, TextTool,
+    ToolRegistry,
 };

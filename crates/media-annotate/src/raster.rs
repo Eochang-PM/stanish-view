@@ -488,15 +488,20 @@ fn draw_stroke(buffer: &mut PixelBuffer, item: &AnnotationItem, points: &[[f32; 
         })
         .collect();
     let smooth = catmull_rom_subdivide(&mapped);
-    match smooth.len() {
+    let paint = |buf: &mut PixelBuffer, r: f32, col: [u8; 4]| match smooth.len() {
         0 => {}
-        1 => draw_circle(buffer, smooth[0], radius, style.color),
+        1 => draw_circle(buf, smooth[0], r, col),
         _ => {
             for pair in smooth.windows(2) {
-                draw_capsule_segment(buffer, pair[0], pair[1], radius, style.color);
+                draw_capsule_segment(buf, pair[0], pair[1], r, col);
             }
         }
+    };
+    if style.outline {
+        let outline_pad = (scaled * 0.35).clamp(1.25, 3.5);
+        paint(buffer, radius + outline_pad, style.outline_color());
     }
+    paint(buffer, radius, style.color);
 }
 
 fn glyph_for(character: char) -> [u8; 7] {
@@ -550,29 +555,50 @@ fn draw_text(
     let origin_x = map_normalized(position[0], buffer.width) as i64;
     let origin_y = map_normalized(position[1], buffer.height) as i64;
 
-    for (line_index, line) in text.split('\n').enumerate() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let mut cursor_x = origin_x;
-        let cursor_y = origin_y.saturating_add(line_index as i64 * line_advance);
-        for character in line.chars() {
-            let glyph = glyph_for(character);
-            for (row, bits) in glyph.iter().enumerate() {
-                for column in 0..5 {
-                    if bits & (1 << (4 - column)) != 0 {
-                        fill_rect(
-                            buffer,
-                            cursor_x.saturating_add(column as i64 * scale_i64),
-                            cursor_y.saturating_add(row as i64 * scale_i64),
-                            scale_i64,
-                            scale_i64,
-                            style.color,
-                        );
+    let paint_pass = |buf: &mut PixelBuffer, ox: i64, oy: i64, col: [u8; 4]| {
+        for (line_index, line) in text.split('\n').enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let mut cursor_x = origin_x.saturating_add(ox);
+            let cursor_y = origin_y
+                .saturating_add(oy)
+                .saturating_add(line_index as i64 * line_advance);
+            for character in line.chars() {
+                let glyph = glyph_for(character);
+                for (row, bits) in glyph.iter().enumerate() {
+                    for column in 0..5 {
+                        if bits & (1 << (4 - column)) != 0 {
+                            fill_rect(
+                                buf,
+                                cursor_x.saturating_add(column as i64 * scale_i64),
+                                cursor_y.saturating_add(row as i64 * scale_i64),
+                                scale_i64,
+                                scale_i64,
+                                col,
+                            );
+                        }
                     }
                 }
+                cursor_x = cursor_x.saturating_add(char_advance);
             }
-            cursor_x = cursor_x.saturating_add(char_advance);
+        }
+    };
+    if style.outline {
+        let d = (scale_i64 / 2).max(1);
+        let outline_col = style.outline_color();
+        for (dx, dy) in [
+            (-d, 0),
+            (d, 0),
+            (0, -d),
+            (0, d),
+            (-d, -d),
+            (d, -d),
+            (-d, d),
+            (d, d),
+        ] {
+            paint_pass(buffer, dx, dy, outline_col);
         }
     }
+    paint_pass(buffer, 0, 0, style.color);
 }
 
 /// Renders every item whose inclusive frame range contains `frame`, in
@@ -717,6 +743,7 @@ mod tests {
         AnnotationStyle {
             color: [255, 0, 0, 255],
             stroke_width: 3.0,
+            ..AnnotationStyle::default()
         }
     }
 
@@ -863,6 +890,7 @@ mod tests {
         let translucent = AnnotationStyle {
             color: [255, 0, 0, 128],
             stroke_width: 3.0,
+            ..AnnotationStyle::default()
         };
         let mut doc = AnnotationDoc::new();
         doc.add_item(

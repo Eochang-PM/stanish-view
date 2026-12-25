@@ -136,6 +136,7 @@ mod tests {
         AnnotationStyle {
             color: [255, 0, 0, 255],
             stroke_width: 3.0,
+            ..AnnotationStyle::default()
         }
     }
 

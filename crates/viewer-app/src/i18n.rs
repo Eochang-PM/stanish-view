@@ -66,6 +66,9 @@ pub struct UiStrings {
     pub text: &'static str,
     pub off: &'static str,
     pub width: &'static str,
+    pub outline: &'static str,
+    pub show_annotations: &'static str,
+    pub hide_annotations: &'static str,
     pub hint_text: &'static str,
     pub undo: &'static str,
     pub redo: &'static str,
@@ -218,6 +221,9 @@ pub const JA: UiStrings = UiStrings {
     text: "テキスト",
     off: "オフ",
     width: "太さ",
+    outline: "縁取り",
+    show_annotations: "書き込みを表示",
+    hide_annotations: "書き込みを非表示",
     hint_text: "テキストを入力...",
     undo: "元に戻す",
     redo: "やり直す",
@@ -365,6 +371,9 @@ pub const EN: UiStrings = UiStrings {
     text: "Text",
     off: "Off",
     width: "Width",
+    outline: "Outline",
+    show_annotations: "Show annotations",
+    hide_annotations: "Hide annotations",
     hint_text: "Text...",
     undo: "Undo",
     redo: "Redo",
@@ -492,7 +501,7 @@ mod tests {
     /// Every field of a label table, in declaration order. Keeping this
     /// exhaustive means a new field added to `UiStrings` without a test
     /// entry fails compilation here instead of slipping through untested.
-    fn all_values(s: &UiStrings) -> [&'static str; 141] {
+    fn all_values(s: &UiStrings) -> [&'static str; 144] {
         [
             s.open,
             s.annotate,
@@ -544,6 +553,9 @@ mod tests {
             s.text,
             s.off,
             s.width,
+            s.outline,
+            s.show_annotations,
+            s.hide_annotations,
             s.hint_text,
             s.undo,
             s.redo,

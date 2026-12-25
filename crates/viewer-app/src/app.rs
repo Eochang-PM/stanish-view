@@ -368,6 +368,7 @@ enum ChromeAction {
 struct TopBarOutcome {
     open: bool,
     pen: bool,
+    toggle_annotations_visible: bool,
     layers: bool,
     details: bool,
     settings: bool,
@@ -1056,6 +1057,19 @@ fn normalized_canvas_point(rect: Rect, pos: Pos2) -> [f32; 2] {
     ]
 }
 
+/// Active corner-handle drag state for resizing a text annotation with its
+/// opposite corner pinned in place.
+#[derive(Clone, Copy)]
+struct TextResizeState {
+    index: usize,
+    corner: crate::panels::TextResizeCorner,
+    opposite_box: Pos2,
+    opposite_text: Pos2,
+    start_dist: f32,
+    start_size: f32,
+    undo_recorded: bool,
+}
+
 /// The native viewer application.
 struct StudioViewer {
     state: ViewerState,
@@ -1091,6 +1105,9 @@ struct StudioViewer {
     inline_text_rect: Option<Rect>,
     selected_text_index: Option<usize>,
     dragging_text: Option<(usize, [f32; 2], Pos2, bool)>,
+    resizing_text: Option<TextResizeState>,
+    brush_size_drag: Option<(Pos2, f32)>,
+    text_size_slider_undo_armed: bool,
     last_text_click: Option<(usize, Instant)>,
     video: VideoSessionState,
     video_worker_tx: Option<Sender<VideoWorkerCommand>>,
@@ -1184,6 +1201,9 @@ impl StudioViewer {
             inline_text_rect: None,
             selected_text_index: None,
             dragging_text: None,
+            resizing_text: None,
+            brush_size_drag: None,
+            text_size_slider_undo_armed: true,
             last_text_click: None,
             video: VideoSessionState::new(),
             video_worker_tx: startup.video_worker_tx,
@@ -2788,6 +2808,8 @@ impl StudioViewer {
                 self.pen_last_sample = None;
                 self.eraser_last_pos = None;
                 self.eraser_undo_recorded = false;
+                self.resizing_text = None;
+                self.brush_size_drag = None;
                 self.clear_text_edit_state();
                 self.annotate.pending_stroke.clear();
             }
@@ -2811,19 +2833,29 @@ impl StudioViewer {
             }
             AnnotationPanelAction::SetStrokeWidth(width) => {
                 self.annotate.style.stroke_width = crate::panels::clamp_stroke_width(width);
+            }
+            AnnotationPanelAction::SetOutline(outline, outline_mode) => {
+                self.annotate.style.outline = outline;
+                self.annotate.style.outline_mode = outline_mode;
                 if self.inline_text_anchor.is_none() {
                     if let Some(sel_idx) = self.selected_text_index {
-                        let new_size = self.annotate.text_font_size();
-                        if let Some(item) = self.annotate.doc.items.get(sel_idx) {
-                            if let AnnotationKind::Text { text, .. } = &item.kind {
-                                let existing = text.clone();
-                                let _ = self.annotate.update_text_item(
-                                    sel_idx,
-                                    existing,
-                                    None,
-                                    Some(new_size),
-                                );
-                            }
+                        let _ = self
+                            .annotate
+                            .set_item_outline(sel_idx, outline, outline_mode);
+                    }
+                }
+            }
+            AnnotationPanelAction::SetTextSize(size) => {
+                let clamped = crate::panels::clamp_text_size(size);
+                self.annotate.text_size = clamped;
+                if self.inline_text_anchor.is_none() {
+                    if let Some(sel_idx) = self.selected_text_index {
+                        let record_undo = self.text_size_slider_undo_armed;
+                        if self
+                            .annotate
+                            .resize_text_item(sel_idx, clamped, record_undo)
+                        {
+                            self.text_size_slider_undo_armed = false;
                         }
                     }
                 }
@@ -2952,6 +2984,7 @@ impl StudioViewer {
         self.inline_text_rect = None;
         self.selected_text_index = None;
         self.dragging_text = None;
+        self.resizing_text = None;
         self.last_text_click = None;
         self.annotate.text_draft.clear();
     }
@@ -2961,14 +2994,25 @@ impl StudioViewer {
             return;
         };
         let style = media_annotate::AnnotationStyle::from_item(item);
-        if let AnnotationKind::Text { position, text, .. } = &item.kind {
+        if let AnnotationKind::Text {
+            position,
+            text,
+            font_size,
+        } = &item.kind
+        {
             self.annotate.style.color = style.color;
+            self.annotate.style.outline = style.outline;
+            self.annotate.style.outline_mode = style.outline_mode;
+            if let Some(sz) = font_size {
+                self.annotate.text_size = crate::panels::clamp_text_size(*sz);
+            }
             self.annotate.text_draft = text.clone();
             self.inline_text_anchor = Some((*position, item.start));
             self.inline_text_editing_index = Some(index);
             self.selected_text_index = Some(index);
             self.inline_text_focus_pending = true;
             self.dragging_text = None;
+            self.resizing_text = None;
         }
     }
 
@@ -3045,7 +3089,37 @@ impl StudioViewer {
 
     /// Handles Pen/Text canvas input. All document edits stay in the
     /// headless annotation session; persistence is delegated to workers.
+    fn selected_text_box_rect(
+        &self,
+        painter: &egui::Painter,
+        image_rect: Rect,
+        frame: u64,
+    ) -> Option<(usize, Rect, f32)> {
+        let idx = self.selected_text_index?;
+        let item = self.annotate.doc.items.get(idx)?;
+        if frame < item.start || frame > item.end {
+            return None;
+        }
+        if let AnnotationKind::Text {
+            position,
+            text,
+            font_size,
+        } = &item.kind
+        {
+            let rect = crate::panels::text_item_screen_rect(
+                painter, image_rect, *position, text, *font_size,
+            )
+            .expand(6.0);
+            Some((idx, rect, font_size.unwrap_or(24.0)))
+        } else {
+            None
+        }
+    }
+
     fn handle_annotation_input(&mut self, ui: &Ui, viewport: Rect) {
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.text_size_slider_undo_armed = true;
+        }
         let Some(image_rect) = self.annotation_image_rect(viewport) else {
             self.annotation_drawing = false;
             self.pen_filtered_pos = None;
@@ -3054,17 +3128,52 @@ impl StudioViewer {
             self.eraser_last_pos = None;
             self.eraser_undo_recorded = false;
             self.dragging_text = None;
+            self.resizing_text = None;
+            self.brush_size_drag = None;
             return;
         };
         let frame = self.current_frame_index();
         if let Some(hover) = ui.input(|i| i.pointer.hover_pos()) {
-            if image_rect.contains(hover) {
+            if image_rect.contains(hover) || self.brush_size_drag.is_some() {
                 match self.annotate.active_tool {
                     ActiveAnnotationTool::Pen | ActiveAnnotationTool::Eraser => {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                        if self.brush_size_drag.is_some() || ui.input(|i| i.modifiers.alt) {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        } else {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                        }
                     }
                     ActiveAnnotationTool::Text => {
-                        if self.dragging_text.is_some() {
+                        if let Some(state) = self.resizing_text {
+                            let cursor = match state.corner {
+                                crate::panels::TextResizeCorner::TopLeft
+                                | crate::panels::TextResizeCorner::BottomRight => {
+                                    egui::CursorIcon::ResizeNwSe
+                                }
+                                crate::panels::TextResizeCorner::TopRight
+                                | crate::panels::TextResizeCorner::BottomLeft => {
+                                    egui::CursorIcon::ResizeNeSw
+                                }
+                            };
+                            ui.ctx().set_cursor_icon(cursor);
+                        } else if let Some((corner, _)) = self
+                            .selected_text_box_rect(ui.painter(), image_rect, frame)
+                            .and_then(|(_, rect, _)| {
+                                crate::panels::hit_test_text_resize_handle(rect, hover)
+                            })
+                        {
+                            let cursor = match corner {
+                                crate::panels::TextResizeCorner::TopLeft
+                                | crate::panels::TextResizeCorner::BottomRight => {
+                                    egui::CursorIcon::ResizeNwSe
+                                }
+                                crate::panels::TextResizeCorner::TopRight
+                                | crate::panels::TextResizeCorner::BottomLeft => {
+                                    egui::CursorIcon::ResizeNeSw
+                                }
+                            };
+                            ui.ctx().set_cursor_icon(cursor);
+                        } else if self.dragging_text.is_some() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                         } else if self
                             .hit_test_text_item(ui.painter(), image_rect, hover, frame)
@@ -3145,7 +3254,14 @@ impl StudioViewer {
         for event in events {
             match event {
                 egui::Event::PointerMoved(pos) => {
-                    if self.annotation_drawing {
+                    if let Some((start_pos, start_width)) = self.brush_size_drag {
+                        let dx = pos.x - start_pos.x;
+                        let factor = (dx / 140.0).exp2();
+                        let linear = dx * 0.012;
+                        self.annotate.style.stroke_width =
+                            crate::panels::clamp_stroke_width(start_width * factor + linear);
+                        ui.ctx().request_repaint();
+                    } else if self.annotation_drawing {
                         match self.annotate.active_tool {
                             ActiveAnnotationTool::Pen => {
                                 push_stabilized(
@@ -3176,6 +3292,54 @@ impl StudioViewer {
                             }
                             _ => {}
                         }
+                    } else if let Some(state) = self.resizing_text {
+                        let cur_dist = pos.distance(state.opposite_box).max(8.0);
+                        let ratio = (cur_dist / state.start_dist.max(8.0)).clamp(0.2, 6.0);
+                        let next_size = crate::panels::clamp_text_size(state.start_size * ratio);
+                        let new_pos = self.annotate.doc.items.get(state.index).and_then(|item| {
+                            if let AnnotationKind::Text { text, .. } = &item.kind {
+                                let new_size = crate::panels::text_item_screen_rect(
+                                    ui.painter(),
+                                    image_rect,
+                                    [0.0, 0.0],
+                                    text,
+                                    Some(next_size),
+                                )
+                                .size();
+                                let new_top_left = match state.corner {
+                                    crate::panels::TextResizeCorner::BottomRight => {
+                                        state.opposite_text
+                                    }
+                                    crate::panels::TextResizeCorner::BottomLeft => Pos2::new(
+                                        state.opposite_text.x - new_size.x,
+                                        state.opposite_text.y,
+                                    ),
+                                    crate::panels::TextResizeCorner::TopRight => Pos2::new(
+                                        state.opposite_text.x,
+                                        state.opposite_text.y - new_size.y,
+                                    ),
+                                    crate::panels::TextResizeCorner::TopLeft => Pos2::new(
+                                        state.opposite_text.x - new_size.x,
+                                        state.opposite_text.y - new_size.y,
+                                    ),
+                                };
+                                Some(normalized_canvas_point(image_rect, new_top_left))
+                            } else {
+                                None
+                            }
+                        });
+                        if self.annotate.resize_text_item_at(
+                            state.index,
+                            next_size,
+                            new_pos,
+                            !state.undo_recorded,
+                        ) {
+                            if let Some(active) = self.resizing_text.as_mut() {
+                                active.undo_recorded = true;
+                            }
+                            self.annotate.text_size = next_size;
+                            ui.ctx().request_repaint();
+                        }
                     } else if let Some((idx, orig_norm, start_pos, ref mut undo_recorded)) =
                         self.dragging_text
                     {
@@ -3198,12 +3362,23 @@ impl StudioViewer {
                     pos,
                     button: egui::PointerButton::Primary,
                     pressed: true,
-                    ..
+                    modifiers,
                 } => {
                     if !image_rect.contains(pos) {
                         if self.inline_text_anchor.is_some() {
                             self.commit_active_inline_text();
                         }
+                        continue;
+                    }
+                    if modifiers.alt
+                        && matches!(
+                            self.annotate.active_tool,
+                            ActiveAnnotationTool::Pen | ActiveAnnotationTool::Eraser
+                        )
+                    {
+                        self.selected_text_index = None;
+                        self.brush_size_drag = Some((pos, self.annotate.style.stroke_width));
+                        ui.ctx().request_repaint();
                         continue;
                     }
                     let point = normalized_canvas_point(image_rect, pos);
@@ -3218,6 +3393,7 @@ impl StudioViewer {
                     }
                     match self.annotate.active_tool {
                         ActiveAnnotationTool::Pen => {
+                            self.annotate.show_annotations = true;
                             self.selected_text_index = None;
                             self.annotation_drawing = true;
                             self.annotate.pending_stroke.clear();
@@ -3237,10 +3413,45 @@ impl StudioViewer {
                             ui.ctx().request_repaint();
                         }
                         ActiveAnnotationTool::Text => {
+                            self.annotate.show_annotations = true;
                             if self.inline_text_anchor.is_some() {
                                 self.commit_active_inline_text();
                             }
-                            if let Some(hit_idx) =
+                            if let Some((sel_idx, corner, opposite_box, box_rect, start_size)) =
+                                self.selected_text_box_rect(ui.painter(), image_rect, frame)
+                                    .and_then(|(idx, rect, sz)| {
+                                        crate::panels::hit_test_text_resize_handle(rect, pos)
+                                            .map(|(c, opp)| (idx, c, opp, rect, sz))
+                                    })
+                            {
+                                let text_rect = box_rect.shrink(6.0);
+                                let opposite_text = match corner {
+                                    crate::panels::TextResizeCorner::TopLeft => {
+                                        text_rect.right_bottom()
+                                    }
+                                    crate::panels::TextResizeCorner::TopRight => {
+                                        text_rect.left_bottom()
+                                    }
+                                    crate::panels::TextResizeCorner::BottomLeft => {
+                                        text_rect.right_top()
+                                    }
+                                    crate::panels::TextResizeCorner::BottomRight => {
+                                        text_rect.left_top()
+                                    }
+                                };
+                                let start_dist = pos.distance(opposite_box).max(12.0);
+                                self.resizing_text = Some(TextResizeState {
+                                    index: sel_idx,
+                                    corner,
+                                    opposite_box,
+                                    opposite_text,
+                                    start_dist,
+                                    start_size,
+                                    undo_recorded: false,
+                                });
+                                self.dragging_text = None;
+                                ui.ctx().request_repaint();
+                            } else if let Some(hit_idx) =
                                 self.hit_test_text_item(ui.painter(), image_rect, pos, frame)
                             {
                                 let now = Instant::now();
@@ -3257,7 +3468,18 @@ impl StudioViewer {
                                         let style =
                                             media_annotate::AnnotationStyle::from_item(item);
                                         self.annotate.style.color = style.color;
-                                        if let AnnotationKind::Text { position, .. } = &item.kind {
+                                        self.annotate.style.outline = style.outline;
+                                        self.annotate.style.outline_mode = style.outline_mode;
+                                        if let AnnotationKind::Text {
+                                            position,
+                                            font_size,
+                                            ..
+                                        } = &item.kind
+                                        {
+                                            if let Some(sz) = font_size {
+                                                self.annotate.text_size =
+                                                    crate::panels::clamp_text_size(*sz);
+                                            }
                                             self.dragging_text =
                                                 Some((hit_idx, *position, pos, false));
                                         }
@@ -3323,6 +3545,8 @@ impl StudioViewer {
                         }
                     }
                     self.dragging_text = None;
+                    self.resizing_text = None;
+                    self.brush_size_drag = None;
                 }
                 _ => {}
             }
@@ -3385,8 +3609,10 @@ impl StudioViewer {
                 }
             }
         }
-        if self.dragging_text.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+        if !ui.input(|i| i.pointer.primary_down()) {
             self.dragging_text = None;
+            self.resizing_text = None;
+            self.brush_size_drag = None;
         }
     }
 
@@ -3413,25 +3639,46 @@ impl StudioViewer {
             return;
         };
         let scale = crate::panels::annotation_display_scale(image_rect);
-        let screen_font_size = (self.annotate.text_font_size() * scale).clamp(10.0, 240.0);
+        let screen_font_size = (self.annotate.text_font_size() * scale).clamp(6.0, 240.0);
         let raw_pos = egui::pos2(
             image_rect.min.x + norm_pos[0].clamp(0.0, 1.0) * image_rect.width(),
             image_rect.min.y + norm_pos[1].clamp(0.0, 1.0) * image_rect.height(),
         );
         let screen = ctx.screen_rect();
+        let frame_pad_x = 4.0_f32;
+        let frame_pad_y = 2.0_f32;
         let anchor_pos = egui::pos2(
-            (raw_pos.x - 4.0).clamp(
-                screen.min.x + 4.0,
-                (screen.max.x - 160.0).max(screen.min.x + 4.0),
+            (raw_pos.x - frame_pad_x).clamp(
+                screen.min.x + 2.0,
+                (screen.max.x - 48.0).max(screen.min.x + 2.0),
             ),
-            (raw_pos.y - 3.0).clamp(
-                screen.min.y + 4.0,
-                (screen.max.y - (screen_font_size + 16.0)).max(screen.min.y + 4.0),
+            (raw_pos.y - frame_pad_y).clamp(
+                screen.min.y + 2.0,
+                (screen.max.y - (screen_font_size + 12.0)).max(screen.min.y + 2.0),
             ),
         );
         let s = crate::i18n::strings(self.state.config.language);
         let [r, g, b, a] = self.annotate.style.color;
         let text_color = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+        let font_id = egui::FontId::proportional(screen_font_size);
+        let measure_text = if self.annotate.text_draft.is_empty() {
+            s.hint_text
+        } else {
+            self.annotate.text_draft.as_str()
+        };
+        let measured_w = ctx.fonts(|fonts| {
+            measure_text
+                .split('\n')
+                .map(|line| {
+                    fonts
+                        .layout_no_wrap(line.to_owned(), font_id.clone(), text_color)
+                        .size()
+                        .x
+                })
+                .fold(0.0_f32, f32::max)
+        });
+        let max_w = (screen.max.x - anchor_pos.x - 16.0).max(64.0);
+        let desired_w = (measured_w + screen_font_size.max(28.0)).clamp(64.0, max_w);
         let mut commit = false;
         let mut cancel = false;
         let accent = egui::Color32::from_rgba_unmultiplied(79, 140, 255, 210);
@@ -3439,10 +3686,13 @@ impl StudioViewer {
             .fill(egui::Color32::TRANSPARENT)
             .stroke(egui::Stroke::new(1.0_f32, accent))
             .corner_radius(egui::CornerRadius::same(2))
-            .inner_margin(egui::Margin::symmetric(4, 2));
-        let desired_w =
-            ((self.annotate.text_draft.chars().count() as f32 + 2.0) * screen_font_size * 0.65)
-                .clamp(120.0, (image_rect.max.x - anchor_pos.x - 8.0).max(120.0));
+            .inner_margin(egui::Margin::symmetric(
+                frame_pad_x as i8,
+                frame_pad_y as i8,
+            ));
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap_width: f32| {
+            ui.fonts(|f| f.layout_no_wrap(buf.as_str().to_owned(), font_id.clone(), text_color))
+        };
         let area_resp = egui::Area::new(egui::Id::new("inline_text_editor"))
             .fixed_pos(anchor_pos)
             .movable(false)
@@ -3450,21 +3700,38 @@ impl StudioViewer {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 editor_frame.show(ui, |ui| {
+                    ui.set_min_width(desired_w);
                     let response = ui.add(
-                        egui::TextEdit::singleline(&mut self.annotate.text_draft)
+                        egui::TextEdit::multiline(&mut self.annotate.text_draft)
                             .id_salt("inline_canvas_text_input")
                             .frame(false)
+                            .margin(egui::Margin::ZERO)
+                            .clip_text(false)
+                            .desired_rows(1)
+                            .return_key(Some(egui::KeyboardShortcut::new(
+                                egui::Modifiers::CTRL,
+                                egui::Key::Enter,
+                            )))
                             .background_color(egui::Color32::TRANSPARENT)
-                            .font(egui::FontId::proportional(screen_font_size))
+                            .font(font_id.clone())
                             .text_color(text_color)
                             .hint_text(s.hint_text)
-                            .desired_width(desired_w),
+                            .desired_width(desired_w)
+                            .layouter(&mut layouter),
                     );
                     if self.inline_text_focus_pending {
                         response.request_focus();
                         self.inline_text_focus_pending = false;
                     }
-                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let plain_enter_commit = ui.input(|i| {
+                        let ime_active = i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
+                        !ime_active
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.command
+                            && !i.modifiers.shift
+                            && i.key_pressed(egui::Key::Enter)
+                    });
+                    if (response.has_focus() || response.lost_focus()) && plain_enter_commit {
                         commit = true;
                     }
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -4243,6 +4510,14 @@ impl StudioViewer {
             self.fullscreen_chrome_visible = self.state.is_fullscreen;
             self.state.note_activity(now);
         }
+        if outcome.toggle_annotations_visible {
+            self.annotate.show_annotations = !self.annotate.show_annotations;
+            if !self.annotate.show_annotations {
+                self.commit_active_inline_text();
+                self.selected_text_index = None;
+            }
+            self.state.note_activity(now);
+        }
         if outcome.layers {
             let open_layers = !self.state.show_layer_panel;
             self.state.show_layer_panel = open_layers;
@@ -4328,6 +4603,25 @@ impl StudioViewer {
             .clicked()
             {
                 outcome.pen = true;
+            }
+            if !self.annotate.doc.items.is_empty() {
+                let visible = self.annotate.show_annotations;
+                let icon = if visible {
+                    theme::StudioIcon::Eye
+                } else {
+                    theme::StudioIcon::EyeOff
+                };
+                let tip = if visible {
+                    s.hide_annotations
+                } else {
+                    s.show_annotations
+                };
+                if theme::icon_button(ui, icon, visible, None, tokens)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    outcome.toggle_annotations_visible = true;
+                }
             }
             theme::island_divider(ui, tokens);
             if psd_active
@@ -4793,12 +5087,13 @@ impl StudioViewer {
     /// 表示・言語, キャンバス, ファイル関連付け, 動画バックエンド — and a
     /// primary save button.
     fn show_settings_window(&mut self, ctx: &Context, tokens: &theme::StudioTokens) {
-        let just_opened = self.state.show_settings_modal && !self.settings_prev_open;
         if !self.state.show_settings_modal {
             self.settings_draft = SettingsDraft::from_config(&self.state.config);
+            self.settings_prev_open = false;
+            return;
         }
+        let just_opened = !self.settings_prev_open;
         let s = crate::i18n::strings(self.state.config.language);
-        let mut open = self.state.show_settings_modal;
         let mut save_clicked = false;
         let mut close_clicked = false;
         let mut association_action: Option<AssociationAction> = None;
@@ -4806,14 +5101,32 @@ impl StudioViewer {
         let mut ffmpeg_download_clicked = false;
         let mut update_check_clicked = false;
         let mut language_changed = false;
-        let scroll_max_h = (ctx.screen_rect().height() - 180.0).clamp(220.0, 440.0);
+        let scroll_max_h = (ctx.screen_rect().height() - 210.0).clamp(220.0, 440.0);
         let window_resp = egui::Window::new(s.settings)
-            .open(&mut open)
+            .title_bar(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
             .resizable(false)
             .min_width(460.0)
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(
+                        egui::RichText::new(s.settings)
+                            .size(15.0)
+                            .color(tokens.text_primary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::pill_button(ui, "×", false, tokens)
+                            .on_hover_text(s.close)
+                            .clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("settings_scroll_area")
                     .max_height(scroll_max_h)
@@ -5076,7 +5389,7 @@ impl StudioViewer {
                                     )
                                     .truncate(),
                                 );
-                                if ui.small_button("×").clicked() {
+                                if theme::pill_button(ui, "×", false, tokens).clicked() {
                                     remove_idx = Some(idx);
                                 }
                             });
@@ -5177,7 +5490,7 @@ impl StudioViewer {
                 });
             });
         // Click outside the settings window to close it cleanly.
-        if open && !just_opened && !self.update_modal_open && !self.sequence_export_modal_open {
+        if !just_opened && !self.update_modal_open && !self.sequence_export_modal_open {
             if let Some(resp) = window_resp {
                 let clicked_outside = ctx.input(|i| {
                     i.pointer.primary_pressed()
@@ -5196,7 +5509,6 @@ impl StudioViewer {
             self.state.config.language = self.settings_draft.language;
             ctx.request_repaint();
         }
-        self.state.show_settings_modal = open;
         if ffmpeg_download_clicked {
             self.start_ffmpeg_install(ctx);
         }
@@ -5569,29 +5881,37 @@ impl StudioViewer {
             self.video.active,
         );
         if let Some(image_rect) = self.annotation_image_rect(media_viewport) {
-            let selected_for_draw = if self.state.show_annotation_bar
-                && self.annotate.active_tool == ActiveAnnotationTool::Text
-                && self.inline_text_anchor.is_none()
+            if self.annotate.show_annotations {
+                let selected_for_draw = if self.state.show_annotation_bar
+                    && self.annotate.active_tool == ActiveAnnotationTool::Text
+                    && self.inline_text_anchor.is_none()
+                {
+                    self.selected_text_index
+                } else {
+                    None
+                };
+                crate::panels::draw_annotations_overlay(
+                    ui.painter(),
+                    image_rect,
+                    &self.annotate,
+                    self.current_frame_index(),
+                    self.inline_text_editing_index,
+                    selected_for_draw,
+                    self.pen_live_tip,
+                );
+            }
+            if self.state.show_annotation_bar
+                && (!self.pointer_over_chrome || self.brush_size_drag.is_some())
             {
-                self.selected_text_index
-            } else {
-                None
-            };
-            crate::panels::draw_annotations_overlay(
-                ui.painter(),
-                image_rect,
-                &self.annotate,
-                self.current_frame_index(),
-                self.inline_text_editing_index,
-                selected_for_draw,
-                self.pen_live_tip,
-            );
-            if self.state.show_annotation_bar && !self.pointer_over_chrome {
-                if let Some(hover_pos) = ui.input(|i| i.pointer.latest_pos()) {
+                let cursor_pos = self
+                    .brush_size_drag
+                    .map(|(anchor, _)| anchor)
+                    .or_else(|| ui.input(|i| i.pointer.latest_pos()));
+                if let Some(pos) = cursor_pos {
                     crate::panels::draw_annotation_cursor(
                         ui.painter(),
                         image_rect,
-                        hover_pos,
+                        pos,
                         &self.annotate,
                     );
                 }
@@ -5888,6 +6208,9 @@ impl eframe::App for StudioViewer {
                 }
             }
             if self.state.show_annotation_bar {
+                if !ctx.input(|i| i.pointer.primary_down()) {
+                    self.text_size_slider_undo_armed = true;
+                }
                 let annotated_count = if self.video.active {
                     self.annotated_frame_indices().len()
                 } else {

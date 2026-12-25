@@ -20,23 +20,25 @@ use media_psd::PsdBlendMode;
 use viewer_core::annotation::AnnotationKind;
 use viewer_core::config::ScaleFilterMode;
 
-use crate::annotate_session::{ActiveAnnotationTool, AnnotationSessionState};
+use crate::annotate_session::{
+    ActiveAnnotationTool, AnnotationSessionState, TEXT_SIZE_DEFAULT, TEXT_SIZE_MAX, TEXT_SIZE_MIN,
+};
 use crate::i18n::UiStrings;
 use crate::psd_session::{LayerRowInfo, PsdSessionState};
 use crate::theme;
 use crate::video_session::{VideoSessionState, SPEED_PRESETS};
 
-/// The five annotation swatches, in display order.
+/// The five preset annotation swatches, in display order (red, blue, green, white, black).
 pub const ANNOTATION_COLORS: [[u8; 4]; 5] = [
     [255, 48, 48, 255],
     [56, 152, 255, 255],
-    [255, 214, 10, 255],
+    [48, 209, 88, 255],
     [255, 255, 255, 255],
     [24, 24, 24, 255],
 ];
 
-/// Line-width slider bounds.
-pub const STROKE_WIDTH_MIN: f32 = 1.0;
+/// Line-width slider bounds (quadratic curve places default 3.0 px at ~1/3).
+pub const STROKE_WIDTH_MIN: f32 = 0.4;
 pub const STROKE_WIDTH_MAX: f32 = 24.0;
 
 /// Height of one compact layer row in the unified inspector.
@@ -54,7 +56,9 @@ pub const FLOATING_BAR_OFFSET: f32 = -14.0;
 pub enum AnnotationPanelAction {
     SelectTool(ActiveAnnotationTool),
     SetColor([u8; 4]),
+    SetOutline(bool, media_annotate::OutlineColor),
     SetStrokeWidth(f32),
+    SetTextSize(f32),
     SetTextDraft(String),
     Undo,
     Redo,
@@ -754,6 +758,87 @@ pub fn clamp_stroke_width(width: f32) -> f32 {
     }
 }
 
+/// Quadratic slider mapping: places default `3.0` at ~1/3 of the bar (`0.332`)
+/// so fine strokes (`0.4..=3.0`) get generous precision.
+pub fn stroke_width_to_slider_t(width: f32) -> f32 {
+    let w = clamp_stroke_width(width);
+    ((w - STROKE_WIDTH_MIN) / (STROKE_WIDTH_MAX - STROKE_WIDTH_MIN))
+        .clamp(0.0, 1.0)
+        .sqrt()
+}
+
+/// Inverse of [`stroke_width_to_slider_t`].
+pub fn slider_t_to_stroke_width(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    STROKE_WIDTH_MIN + (STROKE_WIDTH_MAX - STROKE_WIDTH_MIN) * t * t
+}
+
+/// Clamps a logical text font size into `[TEXT_SIZE_MIN, TEXT_SIZE_MAX]`.
+pub fn clamp_text_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(TEXT_SIZE_MIN, TEXT_SIZE_MAX)
+    } else {
+        TEXT_SIZE_DEFAULT
+    }
+}
+
+/// Quadratic slider mapping for text font sizes (`10..=140`, default `28` near 1/3).
+pub fn text_size_to_slider_t(size: f32) -> f32 {
+    let s = clamp_text_size(size);
+    ((s - TEXT_SIZE_MIN) / (TEXT_SIZE_MAX - TEXT_SIZE_MIN))
+        .clamp(0.0, 1.0)
+        .sqrt()
+}
+
+/// Inverse of [`text_size_to_slider_t`].
+pub fn slider_t_to_text_size(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    TEXT_SIZE_MIN + (TEXT_SIZE_MAX - TEXT_SIZE_MIN) * t * t
+}
+
+/// Corner of a selected text annotation's resize box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextResizeCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Returns the hit corner and its opposite anchor point in screen coordinates
+/// when `pos` is over one of the selected text item's corner handles.
+pub fn hit_test_text_resize_handle(text_rect: Rect, pos: Pos2) -> Option<(TextResizeCorner, Pos2)> {
+    const HANDLE_HIT_RADIUS: f32 = 9.0;
+    let corners = [
+        (
+            TextResizeCorner::BottomRight,
+            text_rect.right_bottom(),
+            text_rect.left_top(),
+        ),
+        (
+            TextResizeCorner::TopRight,
+            text_rect.right_top(),
+            text_rect.left_bottom(),
+        ),
+        (
+            TextResizeCorner::BottomLeft,
+            text_rect.left_bottom(),
+            text_rect.right_top(),
+        ),
+        (
+            TextResizeCorner::TopLeft,
+            text_rect.left_top(),
+            text_rect.right_bottom(),
+        ),
+    ];
+    for (corner, handle_pos, opposite) in corners {
+        if pos.distance(handle_pos) <= HANDLE_HIT_RADIUS {
+            return Some((corner, opposite));
+        }
+    }
+    None
+}
+
 /// Maps a normalized `0.0..=1.0` point onto `rect`, clamping first so
 /// out-of-range input never draws outside the image rectangle.
 pub fn normalized_to_pos(rect: Rect, point: [f32; 2]) -> Pos2 {
@@ -823,9 +908,57 @@ pub fn show_annotation_bar(
             });
         });
     let rect = resp.response.rect;
-    let hovered = ctx
+    let mut hovered = ctx
         .pointer_hover_pos()
         .is_some_and(|pos| rect.contains(pos));
+    if session.color_picker_open {
+        let picker_pos = egui::pos2(
+            (rect.center().x - 130.0).max(ctx.screen_rect().min.x + 8.0),
+            rect.max.y + 6.0,
+        );
+        let picker_resp = egui::Area::new(egui::Id::new("annotation_custom_color_picker"))
+            .fixed_pos(picker_pos)
+            .order(egui::Order::Foreground)
+            .interactable(true)
+            .movable(false)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(tokens.floating_bg)
+                    .stroke(Stroke::new(1.0_f32, tokens.border))
+                    .corner_radius(egui::CornerRadius::same(theme::StudioTokens::ISLAND_RADIUS))
+                    .inner_margin(egui::Margin::same(10))
+                    .shadow(theme::island_shadow(tokens))
+                    .show(ui, |ui| {
+                        let [r, g, b, _] = session.custom_color;
+                        let mut c32 = Color32::from_rgb(r, g, b);
+                        if egui::color_picker::color_picker_color32(
+                            ui,
+                            &mut c32,
+                            egui::color_picker::Alpha::Opaque,
+                        ) {
+                            let next = [c32.r(), c32.g(), c32.b(), 255];
+                            session.custom_color = next;
+                            actions.push(AnnotationPanelAction::SetColor(next));
+                        }
+                    });
+            });
+        let picker_rect = picker_resp.response.rect;
+        if ctx
+            .pointer_hover_pos()
+            .is_some_and(|pos| picker_rect.contains(pos))
+        {
+            hovered = true;
+        }
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.primary_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|pos| !picker_rect.contains(pos) && !rect.contains(pos))
+        });
+        if clicked_outside {
+            session.color_picker_open = false;
+        }
+    }
     let overlay_bottom_y = rect.max.y + 4.0;
     (actions, overlay_bottom_y, hovered)
 }
@@ -862,32 +995,174 @@ fn render_annotation_bar_inner(
             let radius = if hovered { 7.6 } else { 7.0 };
             ui.painter()
                 .circle_filled(center, radius, egui_color(color));
+            let is_dark_swatch =
+                (u16::from(color[0]) + u16::from(color[1]) + u16::from(color[2])) < 140;
+            let idle_ring = if tokens.dark && is_dark_swatch {
+                Stroke::new(
+                    1.25_f32,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 145),
+                )
+            } else if !tokens.dark && color[0] > 230 && color[1] > 230 && color[2] > 230 {
+                Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 95))
+            } else {
+                Stroke::new(0.85_f32, tokens.border)
+            };
+            ui.painter().circle_stroke(center, radius, idle_ring);
             if selected {
                 ui.painter()
-                    .circle_stroke(center, 9.0, Stroke::new(1.75_f32, tokens.accent));
+                    .circle_stroke(center, 9.2, Stroke::new(1.75_f32, tokens.accent));
             } else if hovered {
                 ui.painter()
-                    .circle_stroke(center, 8.8, Stroke::new(1.5_f32, tokens.text_primary));
-            } else {
-                ui.painter()
-                    .circle_stroke(center, 7.0, Stroke::new(0.75_f32, tokens.border));
+                    .circle_stroke(center, 9.0, Stroke::new(1.5_f32, tokens.text_primary));
             }
             if response.clicked() {
+                session.color_picker_open = false;
                 actions.push(AnnotationPanelAction::SetColor(color));
             }
         }
+        // 6th swatch: custom color picker (click to pick any RGB color).
+        {
+            let custom = session.custom_color;
+            let is_preset = ANNOTATION_COLORS.contains(&session.style.color);
+            let selected = !is_preset || session.color_picker_open;
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let center = rect.center();
+            let hovered = response.hovered();
+            let radius = if hovered { 7.6 } else { 7.0 };
+            ui.painter()
+                .circle_filled(center, radius, egui_color(custom));
+            let custom_luma = 0.299 * f32::from(custom[0])
+                + 0.587 * f32::from(custom[1])
+                + 0.114 * f32::from(custom[2]);
+            let pip_col = if custom_luma >= 145.0 {
+                Color32::from_rgba_unmultiplied(20, 20, 24, 210)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 225)
+            };
+            let pip_stroke = Stroke::new(1.25_f32, pip_col);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(center.x - 3.0, center.y),
+                    egui::pos2(center.x + 3.0, center.y),
+                ],
+                pip_stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(center.x, center.y - 3.0),
+                    egui::pos2(center.x, center.y + 3.0),
+                ],
+                pip_stroke,
+            );
+            if selected {
+                ui.painter()
+                    .circle_stroke(center, 9.2, Stroke::new(1.75_f32, tokens.accent));
+            } else if hovered {
+                ui.painter()
+                    .circle_stroke(center, 9.0, Stroke::new(1.5_f32, tokens.text_primary));
+            } else {
+                ui.painter()
+                    .circle_stroke(center, radius, Stroke::new(1.1_f32, tokens.text_muted));
+            }
+            if response.clicked() {
+                session.color_picker_open = !session.color_picker_open;
+                if session.color_picker_open {
+                    actions.push(AnnotationPanelAction::SetColor(custom));
+                }
+            }
+        }
         theme::island_divider(ui, tokens);
-        let stroke_response = theme::studio_slider(
-            ui,
-            &mut session.style.stroke_width,
-            STROKE_WIDTH_MIN..=STROKE_WIDTH_MAX,
-            84.0,
-            tokens,
-        );
-        if stroke_response.changed() {
-            actions.push(AnnotationPanelAction::SetStrokeWidth(
-                session.style.stroke_width,
+        if theme::pill_button(ui, strings.outline, session.style.outline, tokens).clicked() {
+            let next = !session.style.outline;
+            session.style.outline = next;
+            actions.push(AnnotationPanelAction::SetOutline(
+                next,
+                session.style.outline_mode,
             ));
+        }
+        for (mode, fill, tip) in [
+            (
+                media_annotate::OutlineColor::White,
+                Color32::from_rgb(255, 255, 255),
+                strings.bg_white,
+            ),
+            (
+                media_annotate::OutlineColor::Black,
+                Color32::from_rgb(20, 20, 20),
+                strings.bg_black,
+            ),
+        ] {
+            let active = session.style.outline && session.style.outline_mode == mode;
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+            let response = response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            let hovered = response.hovered();
+            let center = rect.center();
+            let radius = if hovered { 6.2_f32 } else { 5.4_f32 };
+            let paint_fill = if session.style.outline {
+                fill
+            } else {
+                fill.gamma_multiply(0.55)
+            };
+            ui.painter().circle_filled(center, radius, paint_fill);
+            if active {
+                ui.painter()
+                    .circle_stroke(center, 7.6_f32, Stroke::new(1.75_f32, tokens.accent));
+            } else if hovered {
+                ui.painter().circle_stroke(
+                    center,
+                    7.4_f32,
+                    Stroke::new(1.4_f32, tokens.text_primary),
+                );
+            } else if mode == media_annotate::OutlineColor::Black && ui.visuals().dark_mode {
+                ui.painter().circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(235, 238, 245, 165)),
+                );
+            } else {
+                ui.painter()
+                    .circle_stroke(center, radius, Stroke::new(1.0_f32, tokens.border));
+            }
+            if response.clicked() {
+                session.style.outline = true;
+                session.style.outline_mode = mode;
+                actions.push(AnnotationPanelAction::SetOutline(true, mode));
+            }
+        }
+        theme::island_divider(ui, tokens);
+        if session.active_tool == ActiveAnnotationTool::Text {
+            let mut t = text_size_to_slider_t(session.text_size);
+            let size_response = theme::studio_slider(ui, &mut t, 0.0..=1.0, 96.0, tokens);
+            if size_response.changed() {
+                let next = slider_t_to_text_size(t);
+                session.text_size = next;
+                actions.push(AnnotationPanelAction::SetTextSize(next));
+            }
+            ui.label(
+                RichText::new(format!("{:.0}", session.text_font_size()))
+                    .size(11.0)
+                    .monospace()
+                    .color(tokens.text_muted),
+            );
+        } else {
+            let mut t = stroke_width_to_slider_t(session.style.stroke_width);
+            let stroke_response = theme::studio_slider(ui, &mut t, 0.0..=1.0, 96.0, tokens);
+            if stroke_response.changed() {
+                let next = slider_t_to_stroke_width(t);
+                session.style.stroke_width = next;
+                actions.push(AnnotationPanelAction::SetStrokeWidth(next));
+            }
+            ui.label(
+                RichText::new(format!("{:.1}", session.style.stroke_width))
+                    .size(11.0)
+                    .monospace()
+                    .color(tokens.text_muted),
+            );
         }
         theme::island_divider(ui, tokens);
         ui.add_enabled_ui(session.history.can_undo(), |ui| {
@@ -1247,79 +1522,80 @@ fn render_layers_tab(
         return;
     }
     // One shared selected-layer control strip: name, blend-mode pill,
-    // full-width realtime opacity slider (0..100 %).
-    if let Some(selected_index) = psd.selected_layer {
-        if let Some(row) = rows
-            .iter()
-            .find(|candidate| candidate.layer_index == selected_index)
-        {
-            egui::Frame::NONE
-                .fill(tokens.surface_bg)
-                .stroke(Stroke::new(1.0_f32, tokens.border))
-                .corner_radius(egui::CornerRadius::same(theme::StudioTokens::ISLAND_RADIUS))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .shadow(theme::island_shadow(tokens))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(row.name.as_str())
-                                    .strong()
-                                    .color(tokens.text_primary),
-                            )
-                            .truncate(),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            egui::Frame::NONE
-                                .fill(tokens.hover_bg)
-                                .corner_radius(egui::CornerRadius::same(
-                                    theme::StudioTokens::CONTROL_RADIUS,
-                                ))
-                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(blend_mode_abbr(row.blend_mode))
-                                            .color(tokens.text_primary)
-                                            .size(10.0),
-                                    );
-                                });
-                        });
+    // realtime opacity slider (0..100 %), and an inline reset-to-original icon
+    // button that stays in a fixed slot so toggling layers never shifts the list.
+    let active_row = psd
+        .selected_layer
+        .and_then(|idx| rows.iter().find(|candidate| candidate.layer_index == idx))
+        .or_else(|| rows.first());
+    if let Some(row) = active_row {
+        let active_index = row.layer_index;
+        egui::Frame::NONE
+            .fill(tokens.surface_bg)
+            .stroke(Stroke::new(1.0_f32, tokens.border))
+            .corner_radius(egui::CornerRadius::same(theme::StudioTokens::ISLAND_RADIUS))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .shadow(theme::island_shadow(tokens))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(row.name.as_str())
+                                .strong()
+                                .color(tokens.text_primary),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::NONE
+                            .fill(tokens.hover_bg)
+                            .corner_radius(egui::CornerRadius::same(
+                                theme::StudioTokens::CONTROL_RADIUS,
+                            ))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(blend_mode_abbr(row.blend_mode))
+                                        .color(tokens.text_primary)
+                                        .size(10.0),
+                                );
+                            });
                     });
-                    ui.add_space(4.0);
-                    let mut percent_f = ((row.opacity as u32 * 100 + 127) / 255).min(100) as f32;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(strings.opacity)
-                                .color(tokens.text_muted)
-                                .size(11.0),
-                        );
-                        let slider_w = (ui.available_width() - 42.0).max(60.0);
-                        let response =
-                            theme::studio_slider(ui, &mut percent_f, 0.0..=100.0, slider_w, tokens);
-                        let percent = percent_f.round().clamp(0.0, 100.0) as u8;
-                        ui.label(
+                });
+                ui.add_space(4.0);
+                let mut percent_f = ((row.opacity as u32 * 100 + 127) / 255).min(100) as f32;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(strings.opacity)
+                            .color(tokens.text_muted)
+                            .size(11.0),
+                    );
+                    let slider_w = (ui.available_width() - 68.0).max(52.0);
+                    let response =
+                        theme::studio_slider(ui, &mut percent_f, 0.0..=100.0, slider_w, tokens);
+                    let percent = percent_f.round().clamp(0.0, 100.0) as u8;
+                    ui.add_sized(
+                        [34.0, 18.0],
+                        egui::Label::new(
                             RichText::new(format!("{percent}%"))
                                 .monospace()
                                 .color(tokens.text_primary)
                                 .size(11.0),
-                        );
-                        if response.changed() {
-                            actions.push(LayerPanelAction::SetOpacity {
-                                layer_index: selected_index,
-                                opacity: ((percent as u32 * 255 + 50) / 100).min(255) as u8,
-                            });
-                        }
-                    });
+                        ),
+                    );
+                    if layer_reset_icon_button(ui, psd.edited, strings.reset_to_original, tokens)
+                        .clicked()
+                    {
+                        actions.push(LayerPanelAction::ResetToOriginal);
+                    }
+                    if response.changed() {
+                        actions.push(LayerPanelAction::SetOpacity {
+                            layer_index: active_index,
+                            opacity: ((percent as u32 * 255 + 50) / 100).min(255) as u8,
+                        });
+                    }
                 });
-            ui.add_space(4.0);
-        }
-    }
-    // Placed below the selected-layer control strip so toggling `psd.edited`
-    // on the first opacity drag never shifts the slider out from under the pointer.
-    if psd.edited {
-        if theme::pill_button(ui, strings.reset_to_original, false, tokens).clicked() {
-            actions.push(LayerPanelAction::ResetToOriginal);
-        }
+            });
         ui.add_space(4.0);
     }
     egui::ScrollArea::vertical()
@@ -1332,6 +1608,95 @@ fn render_layers_tab(
                 });
             }
         });
+}
+
+/// Fixed-slot icon button next to the opacity slider that resets all layer
+/// edits back to the original PSD composite without shifting the layer list.
+fn layer_reset_icon_button(
+    ui: &mut Ui,
+    enabled: bool,
+    tooltip: &str,
+    tokens: &theme::StudioTokens,
+) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), sense);
+    if enabled {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    response = response.on_hover_text(tooltip);
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let bg = if enabled && response.is_pointer_button_down_on() {
+            tokens.active_bg
+        } else if enabled && response.hovered() {
+            tokens.hover_bg
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let border = if enabled && response.hovered() {
+            Stroke::new(1.0_f32, tokens.border)
+        } else {
+            Stroke::NONE
+        };
+        painter.rect(
+            rect,
+            egui::CornerRadius::same(theme::StudioTokens::CONTROL_RADIUS),
+            bg,
+            border,
+            egui::StrokeKind::Inside,
+        );
+
+        let icon_color = if enabled {
+            if response.hovered() {
+                tokens.text_primary
+            } else {
+                tokens.accent
+            }
+        } else {
+            tokens.text_muted.gamma_multiply(0.35)
+        };
+        let center = rect.center();
+        let radius = 5.5_f32;
+        let stroke = Stroke::new(1.6_f32, icon_color);
+        // Counter-clockwise arc from bottom-left (+135 deg) around bottom/right/top to top-left (-150 deg).
+        let start_deg = 135.0_f32;
+        let end_deg = -150.0_f32;
+        let steps = 16usize;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
+            pts.push(egui::pos2(
+                center.x + radius * rad.cos(),
+                center.y + radius * rad.sin(),
+            ));
+        }
+        painter.add(egui::Shape::line(pts, stroke));
+
+        // Arrowhead at the counter-clockwise end (-150 deg).
+        let end_rad = end_deg.to_radians();
+        let tip = egui::pos2(
+            center.x + radius * end_rad.cos(),
+            center.y + radius * end_rad.sin(),
+        );
+        // Direction pointing back along the arc (+tangent) and inward/outward wings.
+        let back = egui::vec2(-end_rad.sin(), end_rad.cos());
+        let wing_len = 3.4_f32;
+        let rot = |v: egui::Vec2, deg: f32| {
+            let r = deg.to_radians();
+            egui::vec2(v.x * r.cos() - v.y * r.sin(), v.x * r.sin() + v.y * r.cos())
+        };
+        let wing_a = tip + rot(back, 36.0) * wing_len;
+        let wing_b = tip + rot(back, -42.0) * wing_len;
+        painter.line_segment([tip, wing_a], stroke);
+        painter.line_segment([tip, wing_b], stroke);
+    }
+    response
 }
 
 fn render_details_tab(
@@ -1559,20 +1924,31 @@ fn draw_polyline(
     }
     let color = egui_color(style.color);
     let scale = annotation_display_scale(rect);
-    let width = (style.stroke_width * scale).max(1.0);
-    let radius = width * 0.5;
-    if raw.len() >= 2 {
-        let smoothed = smooth_stroke_positions(&raw);
-        if let Some(first) = smoothed.first() {
-            painter.circle_filled(*first, radius, color);
+    let width = (style.stroke_width * scale).max(0.5);
+    let paint_pass = |w: f32, col: Color32, smoothed: Option<&Vec<Pos2>>| {
+        let r = w * 0.5;
+        if let Some(pts) = smoothed {
+            if let Some(first) = pts.first() {
+                painter.circle_filled(*first, r, col);
+            }
+            if let Some(last) = pts.last() {
+                painter.circle_filled(*last, r, col);
+            }
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(w, col)));
+        } else if let Some(first) = raw.first() {
+            painter.circle_filled(*first, r, col);
         }
-        if let Some(last) = smoothed.last() {
-            painter.circle_filled(*last, radius, color);
-        }
-        painter.add(egui::Shape::line(smoothed, Stroke::new(width, color)));
-    } else if let Some(first) = raw.first() {
-        painter.circle_filled(*first, radius, color);
+    };
+    let smoothed = (raw.len() >= 2).then(|| smooth_stroke_positions(&raw));
+    if style.outline {
+        let outline_w = width + (2.5 * scale).max(2.0);
+        paint_pass(
+            outline_w,
+            egui_color(style.outline_color()),
+            smoothed.as_ref(),
+        );
     }
+    paint_pass(width, color, smoothed.as_ref());
 }
 
 /// Draws the annotations recorded for `frame_index` plus the in-progress
@@ -1610,11 +1986,36 @@ pub fn draw_annotations_overlay(
                 font_size,
             } => {
                 let screen_size = (font_size.unwrap_or(24.0) * scale).clamp(6.0, 240.0);
+                let base_pos = normalized_to_pos(image_rect, *position);
+                let font_id = FontId::proportional(screen_size);
+                if style.outline {
+                    let d = (screen_size * 0.075).clamp(1.2, 3.2);
+                    let d_diag = d * 0.72;
+                    let outline_col = egui_color(style.outline_color());
+                    for (ox, oy) in [
+                        (-d, 0.0),
+                        (d, 0.0),
+                        (0.0, -d),
+                        (0.0, d),
+                        (-d_diag, -d_diag),
+                        (d_diag, -d_diag),
+                        (-d_diag, d_diag),
+                        (d_diag, d_diag),
+                    ] {
+                        painter.text(
+                            egui::pos2(base_pos.x + ox, base_pos.y + oy),
+                            Align2::LEFT_TOP,
+                            text.as_str(),
+                            font_id.clone(),
+                            outline_col,
+                        );
+                    }
+                }
                 painter.text(
-                    normalized_to_pos(image_rect, *position),
+                    base_pos,
                     Align2::LEFT_TOP,
                     text.as_str(),
-                    FontId::proportional(screen_size),
+                    font_id,
                     egui_color(style.color),
                 );
                 if selected_item_index == Some(idx) {
@@ -1634,12 +2035,12 @@ pub fn draw_annotations_overlay(
                         text_rect.left_bottom(),
                         text_rect.right_bottom(),
                     ] {
-                        let handle = Rect::from_center_size(corner, egui::vec2(6.0, 6.0));
+                        let handle = Rect::from_center_size(corner, egui::vec2(7.0, 7.0));
                         painter.rect_filled(handle, egui::CornerRadius::same(1), Color32::WHITE);
                         painter.rect_stroke(
                             handle,
                             egui::CornerRadius::same(1),
-                            Stroke::new(1.0_f32, accent),
+                            Stroke::new(1.25_f32, accent),
                             egui::StrokeKind::Outside,
                         );
                     }
@@ -1669,7 +2070,7 @@ mod tests {
             [
                 [255, 48, 48, 255],
                 [56, 152, 255, 255],
-                [255, 214, 10, 255],
+                [48, 209, 88, 255],
                 [255, 255, 255, 255],
                 [24, 24, 24, 255],
             ]
@@ -1692,11 +2093,15 @@ mod tests {
 
     #[test]
     fn stroke_width_clamps_and_rejects_non_finite() {
-        assert_eq!(clamp_stroke_width(0.5), 1.0);
+        assert_eq!(clamp_stroke_width(0.1), STROKE_WIDTH_MIN);
+        assert_eq!(clamp_stroke_width(0.5), 0.5);
         assert_eq!(clamp_stroke_width(30.0), 24.0);
         assert_eq!(clamp_stroke_width(7.5), 7.5);
         assert_eq!(clamp_stroke_width(f32::NAN), 3.0);
         assert_eq!(clamp_stroke_width(f32::INFINITY), 3.0);
+        let default_t = stroke_width_to_slider_t(3.0);
+        assert!((default_t - (1.0 / 3.0)).abs() < 0.02);
+        assert!((slider_t_to_stroke_width(default_t) - 3.0).abs() < 1e-4);
     }
 
     #[test]
