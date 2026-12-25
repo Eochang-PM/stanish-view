@@ -190,6 +190,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn resolve_windows_executable_maps_clip_studio_hub_to_sibling_paint_when_present() {
         let temp = tempfile::tempdir().expect("tempdir");

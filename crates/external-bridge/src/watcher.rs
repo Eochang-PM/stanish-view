@@ -248,6 +248,13 @@ mod tests {
         let mut watcher =
             FileChangeWatcher::new_with_debounce(Duration::from_millis(100)).expect("watcher");
         watcher.watch(&file).expect("watch");
+        // On macOS, FSEvents may retroactively report the initial file creation
+        // that occurred just before `watch()`. Drain any startup event first,
+        // then verify that subsequent idle periods time out cleanly.
+        #[cfg(target_os = "macos")]
+        {
+            let _ = watcher.receive(Duration::from_millis(300));
+        }
         assert!(watcher
             .receive(Duration::from_millis(300))
             .expect("receive")
