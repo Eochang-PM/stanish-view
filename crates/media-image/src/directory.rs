@@ -76,13 +76,19 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-fn is_supported_image(path: &Path) -> bool {
-    path.is_file()
-        && path.extension().is_some_and(|extension| {
-            SUPPORTED_EXTENSIONS
-                .iter()
-                .any(|supported| extension.eq_ignore_ascii_case(supported))
-        })
+fn has_supported_image_extension(name: &std::ffi::OsStr) -> bool {
+    Path::new(name).extension().is_some_and(|extension| {
+        SUPPORTED_EXTENSIONS
+            .iter()
+            .any(|supported| extension.eq_ignore_ascii_case(supported))
+    })
+}
+
+fn file_name_cow(path: &Path) -> std::borrow::Cow<'_, str> {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy(),
+        None => path.to_string_lossy(),
+    }
 }
 
 /// Ordered list of supported images in one folder plus the current
@@ -96,18 +102,7 @@ pub struct FolderIndex {
 impl FolderIndex {
     /// Builds an index from an explicit path list (natural-sorted).
     pub fn new(mut paths: Vec<PathBuf>) -> Self {
-        paths.sort_by(|a, b| {
-            natural_cmp(
-                &a.file_name().map_or_else(
-                    || a.to_string_lossy().into_owned(),
-                    |name| name.to_string_lossy().into_owned(),
-                ),
-                &b.file_name().map_or_else(
-                    || b.to_string_lossy().into_owned(),
-                    |name| name.to_string_lossy().into_owned(),
-                ),
-            )
-        });
+        paths.sort_by(|a, b| natural_cmp(&file_name_cow(a), &file_name_cow(b)));
         Self {
             paths,
             current: None,
@@ -115,6 +110,10 @@ impl FolderIndex {
     }
 
     /// Scans `dir` for supported image files (non-recursive).
+    ///
+    /// Filters by extension on `DirEntry::file_name()` and checks
+    /// `DirEntry::file_type()` (cached from directory enumeration on Windows)
+    /// so network shares (SMB/NAS) never incur per-file `stat` RPCs.
     pub fn scan(dir: &Path) -> Result<Self> {
         if dir.as_os_str().is_empty() {
             return Err(viewer_core::error::MediaError::Decoder(
@@ -124,10 +123,14 @@ impl FolderIndex {
         let mut paths = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            let path = entry.path();
-            if is_supported_image(&path) {
-                paths.push(path);
+            let file_name = entry.file_name();
+            if !has_supported_image_extension(&file_name) {
+                continue;
             }
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            paths.push(entry.path());
         }
         Ok(Self::new(paths))
     }

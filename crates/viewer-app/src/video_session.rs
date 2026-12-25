@@ -628,7 +628,13 @@ impl VideoSessionState {
         {
             return None;
         }
-        let next_pts = self.pts_for_frame(self.current_frame.saturating_add(1));
+        let last_index = self.max_frame_index();
+        let next_pts = if self.current_frame >= last_index && self.loop_enabled {
+            let frame_ns = u64::try_from(self.info_fps().frame_duration_ns()).unwrap_or(0);
+            self.pts_for_frame(last_index).saturating_add(frame_ns)
+        } else {
+            self.pts_for_frame(self.current_frame.saturating_add(1))
+        };
         let delay_ns = self.clock.next_wake_delay_ns(next_pts)?;
         let delay = Duration::from_nanos(delay_ns);
         Some(delay.clamp(Duration::from_millis(1), Duration::from_millis(50)))

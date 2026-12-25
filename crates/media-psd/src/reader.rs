@@ -3,7 +3,8 @@
 //! metadata (`luni`, `lsct`/`lsdk`, clipping, layer masks, `lfx2`/`lrFX`)
 //! and decodes layer channels in parallel with `rayon`.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use rayon::prelude::*;
@@ -314,11 +315,74 @@ pub fn read_psd_composite_bytes(bytes: &[u8]) -> Result<PixelBuffer> {
     decode_image_data(cursor.remaining_slice(), &header)
 }
 
-/// Stage 1: reads a PSD file from disk, releases the OS file handle
-/// immediately, and decodes the merged composite preview.
+fn read_u32_be(reader: &mut impl Read, label: &str) -> Result<u32> {
+    let mut raw = [0u8; 4];
+    reader
+        .read_exact(&mut raw)
+        .map_err(|error| decoder_error(format!("{label}: {error}")))?;
+    Ok(u32::from_be_bytes(raw))
+}
+
+fn seek_skip_u32(
+    reader: &mut (impl Read + Seek),
+    len: u32,
+    file_size: u64,
+    label: &str,
+) -> Result<()> {
+    let target = reader
+        .stream_position()
+        .map_err(|error| decoder_error(format!("{label}: {error}")))?
+        .checked_add(u64::from(len))
+        .ok_or_else(|| decoder_error(format!("{label}: offset overflow")))?;
+    if target > file_size {
+        return Err(decoder_error(format!(
+            "{label}: unexpected EOF (need {len} bytes)"
+        )));
+    }
+    reader
+        .seek(SeekFrom::Start(target))
+        .map_err(|error| decoder_error(format!("{label}: {error}")))?;
+    Ok(())
+}
+
+/// Stage 1: opens `path`, seeks directly past Color Mode Data, Image
+/// Resources, and Layer and Mask Information (skipping tens/hundreds of MB
+/// of layer payloads on disk or SMB/NAS), reads only the merged composite
+/// Image Data section, immediately closes the OS file handle, and decodes
+/// the composite preview. Returns `(preview, file_size_bytes)`.
+pub fn read_psd_composite_with_size(path: &Path) -> Result<(PixelBuffer, u64)> {
+    let (header, image_data, file_size) = {
+        let mut file = File::open(path)?;
+        let file_size = file.metadata()?.len();
+        let mut header_bytes = [0u8; 26];
+        file.read_exact(&mut header_bytes)
+            .map_err(|error| decoder_error(format!("PSD header: unexpected EOF ({error})")))?;
+        let header = read_psd_header(&header_bytes)?;
+        let color_mode_len = read_u32_be(&mut file, "color mode data len")?;
+        seek_skip_u32(&mut file, color_mode_len, file_size, "color mode data")?;
+        let resources_len = read_u32_be(&mut file, "image resources len")?;
+        seek_skip_u32(&mut file, resources_len, file_size, "image resources")?;
+        let layer_mask_len = read_u32_be(&mut file, "layer and mask info len")?;
+        seek_skip_u32(&mut file, layer_mask_len, file_size, "layer and mask info")?;
+        let pos = file.stream_position()?;
+        let remaining = usize::try_from(file_size.saturating_sub(pos))
+            .map_err(|_| decoder_error("PSD image data size overflow"))?;
+        let mut image_data = Vec::new();
+        image_data
+            .try_reserve_exact(remaining)
+            .map_err(|error| decoder_error(format!("PSD image data allocation failed: {error}")))?;
+        file.read_to_end(&mut image_data)?;
+        (header, image_data, file_size)
+    };
+    let preview = decode_image_data(&image_data, &header)?;
+    Ok((preview, file_size))
+}
+
+/// Stage 1: reads a PSD file from disk by seeking directly past Layer and
+/// Mask Information, releases the OS file handle immediately, and decodes
+/// the merged composite preview.
 pub fn read_psd_composite(path: &Path) -> Result<PixelBuffer> {
-    let bytes = fs::read(path)?;
-    read_psd_composite_bytes(&bytes)
+    read_psd_composite_with_size(path).map(|(preview, _)| preview)
 }
 
 struct RawMaskHeader {
@@ -1188,5 +1252,36 @@ mod tests {
             read_psd_document_bytes(&truncated),
             Err(MediaError::Decoder(_))
         ));
+    }
+
+    #[test]
+    fn read_psd_composite_with_size_seeks_past_layer_payload_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layered.psd");
+        let mut psd = Vec::new();
+        psd.extend_from_slice(b"8BPS");
+        psd.extend_from_slice(&1u16.to_be_bytes());
+        psd.extend_from_slice(&[0u8; 6]);
+        psd.extend_from_slice(&3u16.to_be_bytes()); // RGB
+        psd.extend_from_slice(&1u32.to_be_bytes()); // height
+        psd.extend_from_slice(&2u32.to_be_bytes()); // width
+        psd.extend_from_slice(&8u16.to_be_bytes()); // depth
+        psd.extend_from_slice(&3u16.to_be_bytes()); // RGB mode
+        psd.extend_from_slice(&0u32.to_be_bytes()); // color mode len
+        psd.extend_from_slice(&0u32.to_be_bytes()); // image resources len
+                                                    // Large opaque layer & mask section that Stage 1 must seek past.
+        let fake_layers = vec![0xAAu8; 64 * 1024];
+        psd.extend_from_slice(&(fake_layers.len() as u32).to_be_bytes());
+        psd.extend_from_slice(&fake_layers);
+        // Raw (compression 0) 2x1 RGB merged composite: (10,20,30), (40,50,60).
+        psd.extend_from_slice(&0u16.to_be_bytes());
+        psd.extend_from_slice(&[10, 40, 20, 50, 30, 60]);
+        fs::write(&path, &psd).unwrap();
+
+        let (streaming, size) = read_psd_composite_with_size(&path).unwrap();
+        let from_bytes = read_psd_composite_bytes(&psd).unwrap();
+        assert_eq!(size, psd.len() as u64);
+        assert_eq!(streaming, from_bytes);
+        assert_eq!(streaming.rgba8, vec![10, 20, 30, 255, 40, 50, 60, 255]);
     }
 }

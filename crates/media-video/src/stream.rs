@@ -31,20 +31,23 @@ use std::time::{Duration, Instant};
 use viewer_core::color::{ColorMatrix, ColorRange};
 use viewer_core::config::HardwareProfilePref;
 use viewer_core::error::{MediaError, Result};
-use viewer_core::media::{DecodedVideoFrame, SessionId, VideoStreamInfo};
+use viewer_core::media::{
+    nv12_byte_len, DecodedVideoFrame, SessionId, VideoFrameFormat, VideoStreamInfo,
+};
 
 use crate::color::VideoColorInfo;
 use crate::ffmpeg::{configure_hidden_command, FfmpegToolchain};
 use crate::ring_buffer::resolve_budget_bytes;
 
 const NS_PER_SECOND: u64 = 1_000_000_000;
-/// Hard lower/upper bounds of the decoded-frame window (AGENTS.md
-/// invariant 5: the hardware profile scales the budget, not the sanity
-/// limits).
-const MIN_WINDOW_FRAMES: usize = 16;
-const MAX_WINDOW_FRAMES: usize = 96;
+/// Hard lower bound of the decoded-frame window; upper bound scales per
+/// [`HardwareProfilePref::tuning`] so low-spec machines stay lean while
+/// high-spec machines keep deeper playback/stepping headroom.
+const MIN_WINDOW_FRAMES: usize = 8;
 /// Minimum prefetch/keep-behind margin in frames.
-const MIN_WINDOW_MARGIN: usize = 8;
+const MIN_WINDOW_MARGIN: usize = 4;
+/// Decoder thread count used for single-frame scrub keyframe previews.
+const SCRUB_DECODE_THREADS: u32 = 2;
 /// Maximum delta (in frames) for a backward move to count as consecutive
 /// frame-by-frame stepping rather than a general backward jump/seek.
 const BACKWARD_STEP_THRESHOLD: u64 = 4;
@@ -101,17 +104,54 @@ pub(crate) fn initial_use_hwaccel(profile: HardwareProfilePref) -> bool {
     !matches!(profile, HardwareProfilePref::Safe)
 }
 
+/// True when `info` can be streamed as semi-planar NV12 (1.5 bytes/pixel,
+/// 62.5% less RAM and pipe bandwidth than RGBA8) without losing alpha or
+/// RGB chroma fidelity.
+pub fn supports_nv12_stream_output(info: &VideoStreamInfo) -> bool {
+    if info.width == 0
+        || info.height == 0
+        || !info.width.is_multiple_of(2)
+        || !info.height.is_multiple_of(2)
+    {
+        return false;
+    }
+    let fmt = info.pixel_format.to_ascii_lowercase();
+    if fmt.starts_with("yuva")
+        || fmt.contains("rgba")
+        || fmt.contains("bgra")
+        || fmt.contains("argb")
+        || fmt.contains("abgr")
+        || fmt.starts_with("gbrap")
+        || fmt.starts_with("ya")
+        || fmt == "pal8"
+    {
+        return false;
+    }
+    fmt.starts_with("yuv")
+        || fmt.starts_with("nv12")
+        || fmt.starts_with("nv21")
+        || fmt.starts_with("p010")
+        || fmt.starts_with("p016")
+        || fmt.starts_with("yuyv")
+        || fmt.starts_with("uyvy")
+}
+
 /// Full argument list for one streaming `ffmpeg` spawn with explicit decode
-/// mode and probe profile.
-pub(crate) fn stream_decode_args_for_mode(
+/// mode, probe profile, output pixel format (`Rgba8` or `Nv12`), and bounded
+/// decoder thread count (placed before `-i` so libavcodec never allocates
+/// full-logical-core DPB/surface pools on high-core CPUs).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_decode_args_for_format(
     mode: DecodeMode,
     use_hwaccel: bool,
     probe: ProbeProfile,
+    output_format: VideoFrameFormat,
+    decode_threads: u32,
     seek_seconds: &str,
     path: &Path,
     scale_filter: &str,
 ) -> Vec<OsString> {
-    let mut args: Vec<OsString> = ["-hide_banner", "-loglevel", "error"]
+    let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-loglevel", "error"]
         .iter()
         .map(OsString::from)
         .collect();
@@ -122,6 +162,12 @@ pub(crate) fn stream_decode_args_for_mode(
         args.push("-hwaccel".into());
         args.push("auto".into());
     }
+    let effective_threads = match mode {
+        DecodeMode::Playback => decode_threads.max(1),
+        DecodeMode::ScrubKeyframe => SCRUB_DECODE_THREADS,
+    };
+    args.push("-threads".into());
+    args.push(effective_threads.to_string().into());
     let (probesize, analyzeduration) = match probe {
         ProbeProfile::Fast => ("512k", "500000"),
         ProbeProfile::Relaxed => ("5M", "2000000"),
@@ -150,11 +196,13 @@ pub(crate) fn stream_decode_args_for_mode(
     }
     args.extend(["-ss", seek_seconds, "-i"].iter().map(OsString::from));
     args.push(path.as_os_str().to_owned());
-    args.extend(
-        ["-map", "0:v:0", "-vf", scale_filter]
-            .iter()
-            .map(OsString::from),
-    );
+    let (vf, pix_fmt) = match output_format {
+        VideoFrameFormat::Rgba8 => (scale_filter, "rgba"),
+        // NV12 keeps native YUV samples (matrix and range preserved for the
+        // GPU fragment shader) and skips CPU swscale YUV->RGB conversion.
+        VideoFrameFormat::Nv12 => ("format=nv12", "nv12"),
+    };
+    args.extend(["-map", "0:v:0", "-vf", vf].iter().map(OsString::from));
     match mode {
         DecodeMode::Playback => {
             args.extend(["-fps_mode", "passthrough"].iter().map(OsString::from));
@@ -165,12 +213,35 @@ pub(crate) fn stream_decode_args_for_mode(
     }
     args.extend(
         [
-            "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1",
+            "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1",
         ]
         .iter()
         .map(OsString::from),
     );
     args
+}
+
+/// Full argument list for one streaming `ffmpeg` RGBA8 spawn with explicit
+/// decode mode and probe profile.
+#[cfg(test)]
+pub(crate) fn stream_decode_args_for_mode(
+    mode: DecodeMode,
+    use_hwaccel: bool,
+    probe: ProbeProfile,
+    seek_seconds: &str,
+    path: &Path,
+    scale_filter: &str,
+) -> Vec<OsString> {
+    stream_decode_args_for_format(
+        mode,
+        use_hwaccel,
+        probe,
+        VideoFrameFormat::Rgba8,
+        HardwareProfilePref::Auto.tuning().ffmpeg_decode_threads,
+        seek_seconds,
+        path,
+        scale_filter,
+    )
 }
 
 /// Batch I (P0): full argument list for one streaming `ffmpeg` playback spawn.
@@ -330,10 +401,7 @@ pub(crate) fn backward_restart_lead_in(keep_behind: usize, frame_bytes: usize) -
     keep_behind.min(cap)
 }
 
-/// Window size and margins derived from the hardware budget.
-///
-/// `max_frames = clamp(budget / frame_bytes, 16, 96)`; both
-/// `prefetch_ahead` and `keep_behind` are `(max_frames / 2).max(8)`.
+/// Window size and margins derived from the hardware budget and profile cap.
 pub(crate) fn compute_window(
     profile: HardwareProfilePref,
     frame_bytes: usize,
@@ -343,9 +411,11 @@ pub(crate) fn compute_window(
             "streaming window: frame byte size must be greater than 0".into(),
         ));
     }
+    let tuning = profile.tuning();
     let budget = resolve_budget_bytes(profile, None);
     let budgeted = budget / frame_bytes;
-    let max_frames = budgeted.clamp(MIN_WINDOW_FRAMES, MAX_WINDOW_FRAMES);
+    let upper = tuning.video_max_window_frames.max(MIN_WINDOW_FRAMES);
+    let max_frames = budgeted.clamp(MIN_WINDOW_FRAMES, upper);
     let margin = (max_frames / 2).max(MIN_WINDOW_MARGIN);
     Ok((max_frames, margin))
 }
@@ -508,10 +578,10 @@ fn evict_stale_frames_in_mode(
     }
     evicted
 }
-fn pool_limit(live_frames: usize, max_frames: usize) -> usize {
-    // Keep total live + pooled frame buffers bounded near `max_frames` so a
-    // seek or eviction wave can recycle allocations without doubling peak RAM.
-    max_frames.saturating_sub(live_frames).max(2)
+fn pool_limit(live_frames: usize, max_frames: usize, max_free_buffers: usize) -> usize {
+    let cap = max_free_buffers.max(1);
+    let floor = cap.min(2);
+    max_frames.saturating_sub(live_frames).clamp(floor, cap)
 }
 
 fn return_raw_buffer(
@@ -519,10 +589,11 @@ fn return_raw_buffer(
     free_buffers: &mut Vec<Vec<u8>>,
     live_frames: usize,
     max_frames: usize,
+    max_free_buffers: usize,
     frame_bytes: usize,
 ) {
     buffer.clear();
-    let limit = pool_limit(live_frames, max_frames);
+    let limit = pool_limit(live_frames, max_frames, max_free_buffers);
     if free_buffers.len() < limit && buffer.capacity() >= frame_bytes {
         free_buffers.push(buffer);
     }
@@ -533,6 +604,7 @@ fn reclaim_frame(
     free_buffers: &mut Vec<Vec<u8>>,
     live_frames: usize,
     max_frames: usize,
+    max_free_buffers: usize,
     frame_bytes: usize,
 ) {
     let Ok(mut frame) = Arc::try_unwrap(frame) else {
@@ -540,11 +612,19 @@ fn reclaim_frame(
         return;
     };
     let buffer = std::mem::take(&mut frame.rgba8);
-    return_raw_buffer(buffer, free_buffers, live_frames, max_frames, frame_bytes);
+    return_raw_buffer(
+        buffer,
+        free_buffers,
+        live_frames,
+        max_frames,
+        max_free_buffers,
+        frame_bytes,
+    );
 }
 
 fn reclaim_frames(shared: &mut Shared, evicted: Vec<Arc<DecodedVideoFrame>>, max_frames: usize) {
     let frame_bytes = shared.frame_bytes;
+    let max_free = shared.max_free_buffers;
     let live_frames = shared.frames.len();
     for frame in evicted {
         reclaim_frame(
@@ -552,6 +632,7 @@ fn reclaim_frames(shared: &mut Shared, evicted: Vec<Arc<DecodedVideoFrame>>, max
             &mut shared.free_buffers,
             live_frames,
             max_frames,
+            max_free,
             frame_bytes,
         );
     }
@@ -559,6 +640,13 @@ fn reclaim_frames(shared: &mut Shared, evicted: Vec<Arc<DecodedVideoFrame>>, max
 
 fn clear_frames(shared: &mut Shared, max_frames: usize) {
     let evicted = std::mem::take(&mut shared.frames).into_values().collect();
+    reclaim_frames(shared, evicted, max_frames);
+}
+
+fn clear_loop_head(shared: &mut Shared, max_frames: usize) {
+    let evicted = std::mem::take(&mut shared.loop_head)
+        .into_values()
+        .collect();
     reclaim_frames(shared, evicted, max_frames);
 }
 
@@ -571,12 +659,14 @@ fn install_preview_frame(
     let previous = shared.preview_frame.replace((generation, frame));
     if let Some((_, previous)) = previous {
         let frame_bytes = shared.frame_bytes;
+        let max_free = shared.max_free_buffers;
         let live_frames = shared.frames.len();
         reclaim_frame(
             previous,
             &mut shared.free_buffers,
             live_frames,
             max_frames,
+            max_free,
             frame_bytes,
         );
     }
@@ -586,12 +676,14 @@ fn clear_preview_frame(shared: &mut Shared, max_frames: usize) {
     let previous = shared.preview_frame.take();
     if let Some((_, frame)) = previous {
         let frame_bytes = shared.frame_bytes;
+        let max_free = shared.max_free_buffers;
         let live_frames = shared.frames.len();
         reclaim_frame(
             frame,
             &mut shared.free_buffers,
             live_frames,
             max_frames,
+            max_free,
             frame_bytes,
         );
     }
@@ -600,9 +692,19 @@ fn clear_preview_frame(shared: &mut Shared, max_frames: usize) {
 /// Whole-state shared between the UI thread and the reader thread.
 struct Shared {
     frames: BTreeMap<u64, Arc<DecodedVideoFrame>>,
+    /// Pre-decoded frames starting from frame 0, warmed in the background as
+    /// soon as the forward decoder hits EOF so loop wrap-around is seamless
+    /// with zero ffmpeg restart hitch.
+    loop_head: BTreeMap<u64, Arc<DecodedVideoFrame>>,
+    /// Whether seamless loop pre-warming is enabled for this session.
+    loop_enabled: bool,
+    /// True while the reader has reached EOF and is pre-decoding frames
+    /// `0..prefetch_ahead` into `loop_head` ahead of the playhead wrapping.
+    loop_prefetching: bool,
     /// Direction-aware window margins and reusable frame allocations.
     window_mode: WindowMode,
     free_buffers: Vec<Vec<u8>>,
+    max_free_buffers: usize,
     frame_bytes: usize,
     /// Whether the UI is actively scrubbing and wants fast keyframe previews.
     preview_active: bool,
@@ -831,6 +933,7 @@ fn read_exact_frame(
 pub struct StreamingVideoSession {
     info: VideoStreamInfo,
     color: VideoColorInfo,
+    output_format: VideoFrameFormat,
     session_id: SessionId,
     /// Batch I (P1): kept so the hover-thumbnail worker can reuse the
     /// same toolchain and media path without another probe.
@@ -908,27 +1011,65 @@ impl StreamingVideoSession {
         session_id: SessionId,
         frame_ready: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
+        Self::open_with_session_color_and_format(
+            toolchain,
+            path,
+            info,
+            color,
+            VideoFrameFormat::Rgba8,
+            profile,
+            session_id,
+            frame_ready,
+        )
+    }
+
+    /// Opens a streaming session with an explicit output pixel format
+    /// (`VideoFrameFormat::Nv12` for low-RAM GPU shader rendering, or
+    /// `VideoFrameFormat::Rgba8` for alpha / software fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_session_color_and_format(
+        toolchain: FfmpegToolchain,
+        path: PathBuf,
+        info: VideoStreamInfo,
+        color: VideoColorInfo,
+        requested_format: VideoFrameFormat,
+        profile: HardwareProfilePref,
+        session_id: SessionId,
+        frame_ready: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
         if path.as_os_str().is_empty() {
             return Err(MediaError::Config(
                 "streaming session: file path must not be empty".into(),
             ));
         }
-        let frame_bytes = (info.width as usize)
-            .checked_mul(info.height as usize)
-            .and_then(|bytes| bytes.checked_mul(4))
-            .ok_or_else(|| {
-                MediaError::Config(format!(
-                    "streaming session: {}x{} overflows the RGBA8 frame size",
-                    info.width, info.height
-                ))
-            })?;
+        let output_format = match requested_format {
+            VideoFrameFormat::Nv12 if supports_nv12_stream_output(&info) => VideoFrameFormat::Nv12,
+            _ => VideoFrameFormat::Rgba8,
+        };
+        let frame_bytes = match output_format {
+            VideoFrameFormat::Nv12 => nv12_byte_len(info.width, info.height)?,
+            VideoFrameFormat::Rgba8 => (info.width as usize)
+                .checked_mul(info.height as usize)
+                .and_then(|bytes| bytes.checked_mul(4))
+                .ok_or_else(|| {
+                    MediaError::Config(format!(
+                        "streaming session: {}x{} overflows the RGBA8 frame size",
+                        info.width, info.height
+                    ))
+                })?,
+        };
+        let tuning = profile.tuning();
         let (max_frames, margin) = compute_window(profile, frame_bytes)?;
         let use_hwaccel = initial_use_hwaccel(profile);
         let child_cond = Arc::new(Condvar::new());
         let shared = Arc::new(Mutex::new(Shared {
             frames: BTreeMap::new(),
+            loop_head: BTreeMap::new(),
+            loop_enabled: true,
+            loop_prefetching: false,
             window_mode: WindowMode::Forward,
             free_buffers: Vec::new(),
+            max_free_buffers: tuning.video_max_free_buffers,
             frame_bytes,
             preview_frame: None,
             preview_active: false,
@@ -962,11 +1103,14 @@ impl StreamingVideoSession {
                             path,
                             info: info_for_reader,
                             color,
+                            output_format,
                             session_id,
                             frame_bytes,
                             max_frames,
                             prefetch_ahead: margin,
                             keep_behind: margin,
+                            max_loop_head_frames: tuning.video_max_loop_head_frames,
+                            decode_threads: tuning.ffmpeg_decode_threads,
                             use_hwaccel,
                             frame_ready,
                         },
@@ -981,6 +1125,7 @@ impl StreamingVideoSession {
         Ok(Self {
             info,
             color: color_for_session,
+            output_format,
             session_id,
             ffmpeg: ffmpeg_for_session,
             media_path,
@@ -991,6 +1136,22 @@ impl StreamingVideoSession {
             child_cond,
             reader: Some(reader),
         })
+    }
+
+    /// Output pixel format produced by this streaming session (`Nv12` or `Rgba8`).
+    pub fn output_format(&self) -> VideoFrameFormat {
+        self.output_format
+    }
+
+    /// Releases pooled scratch buffers (and idle `loop_head` frames) on window
+    /// minimize or prolonged pause so background memory stays minimal.
+    pub fn trim_idle_buffers(&self) {
+        let mut guard = lock_shared(&self.shared);
+        guard.free_buffers.clear();
+        guard.free_buffers.shrink_to_fit();
+        if !guard.loop_prefetching {
+            guard.loop_head.clear();
+        }
     }
 
     /// Stream metadata the session was opened with.
@@ -1059,6 +1220,19 @@ impl StreamingVideoSession {
             .or_else(|| guard.frames.values().next_back().cloned())
     }
 
+    /// Enables or disables seamless loop pre-warming at EOF.
+    pub fn set_loop_enabled(&self, enabled: bool) {
+        {
+            let mut guard = lock_shared(&self.shared);
+            guard.loop_enabled = enabled;
+            if !enabled && guard.loop_prefetching {
+                clear_loop_head(&mut guard, self.max_frames);
+                guard.loop_prefetching = false;
+            }
+        }
+        self.child_cond.notify_all();
+    }
+
     /// Enables live decoded-frame notifications for the duration of a scrub.
     pub fn begin_stream_preview(&self) {
         lock_shared(&self.shared).preview_active = true;
@@ -1093,6 +1267,8 @@ impl StreamingVideoSession {
         let result = {
             let mut guard = lock_shared(&self.shared);
             guard.preview_active = false;
+            guard.loop_prefetching = false;
+            clear_loop_head(&mut guard, self.max_frames);
             clear_preview_frame(&mut guard, self.max_frames);
             guard.window_mode = WindowMode::Forward;
             guard.playhead = frame_index;
@@ -1142,9 +1318,24 @@ impl StreamingVideoSession {
         // notify would leave a parked reader asleep with nothing to do.
         let result = {
             let mut guard = lock_shared(&self.shared);
-            // Advance the playhead and evict stale frames on the move
-            // itself, not only when the reader inserts a frame.
-            advance_playhead(&mut guard, frame_index, self.keep_behind, self.max_frames);
+            // Seamless loop wrap: if the playhead wrapped back to the start
+            // and the reader already pre-decoded head frames into `loop_head`,
+            // promote them straight into `frames` with zero ffmpeg restart.
+            if frame_index < guard.playhead
+                && (guard.loop_head.contains_key(&frame_index)
+                    || (frame_index == 0 && guard.loop_prefetching))
+            {
+                let promoted = std::mem::take(&mut guard.loop_head);
+                clear_frames(&mut guard, self.max_frames);
+                guard.frames = promoted;
+                guard.loop_prefetching = false;
+                guard.window_mode = WindowMode::Forward;
+                guard.playhead = frame_index;
+            } else {
+                // Advance the playhead and evict stale frames on the move
+                // itself, not only when the reader inserts a frame.
+                advance_playhead(&mut guard, frame_index, self.keep_behind, self.max_frames);
+            }
             let prefetch_ahead = window_margins(
                 guard.window_mode,
                 self.max_frames,
@@ -1231,7 +1422,9 @@ impl Drop for StreamingVideoSession {
             let mut guard = lock_shared(&self.shared);
             guard.shutdown = true;
             guard.pending_seek = None;
+            guard.loop_prefetching = false;
             guard.frames.clear();
+            guard.loop_head.clear();
             guard.free_buffers.clear();
             guard.free_buffers.shrink_to_fit();
             guard.preview_frame = None;
@@ -1254,11 +1447,14 @@ struct ReaderConfig {
     path: PathBuf,
     info: VideoStreamInfo,
     color: VideoColorInfo,
+    output_format: VideoFrameFormat,
     session_id: SessionId,
     frame_bytes: usize,
     max_frames: usize,
     prefetch_ahead: usize,
     keep_behind: usize,
+    max_loop_head_frames: usize,
+    decode_threads: u32,
     /// Batch I (P0): initial hardware-decode flag (see [`initial_use_hwaccel`]).
     use_hwaccel: bool,
     frame_ready: Arc<dyn Fn() + Send + Sync>,
@@ -1275,14 +1471,18 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
         path,
         info,
         color,
+        output_format,
         session_id,
         frame_bytes,
         max_frames,
         prefetch_ahead,
         keep_behind,
+        max_loop_head_frames,
+        decode_threads,
         mut use_hwaccel,
         frame_ready,
     } = config;
+    let loop_head_target = prefetch_ahead.clamp(1, max_loop_head_frames.max(1));
     let scale_filter = rgba_scale_filter(&color);
     let frame_ns = u64::try_from(info.fps.frame_duration_ns()).unwrap_or(u64::MAX);
     let mut stdout: Option<ChildStdout> = None;
@@ -1316,6 +1516,8 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
             let _ = join_stderr(&mut stderr_drain);
             deferred_failure = None;
             let mut guard = lock_shared(&shared);
+            guard.loop_prefetching = false;
+            clear_loop_head(&mut guard, max_frames);
             clear_frames(&mut guard, max_frames);
             // A frame_ready notification is asynchronous. Keep the retained
             // preview while scrubbing so the UI can still display the frame
@@ -1369,10 +1571,12 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
             let mut command = Command::new(&ffmpeg);
             configure_hidden_command(&mut command);
             command
-                .args(stream_decode_args_for_mode(
+                .args(stream_decode_args_for_format(
                     mode,
                     use_hwaccel,
                     probe_profile,
+                    output_format,
+                    decode_threads,
                     &seek_seconds,
                     &path,
                     &scale_filter,
@@ -1452,18 +1656,23 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                 if guard.shutdown || eof || guard.pending_seek.is_some() {
                     break 'read;
                 }
-                reader_can_decode(
-                    next_frame,
-                    guard.playhead,
-                    ahead_limit_for_mode(
-                        guard.window_mode,
+                if guard.loop_prefetching {
+                    let limit = u64::try_from(loop_head_target).unwrap_or(u64::MAX);
+                    guard.loop_head.len() < loop_head_target && next_frame < limit
+                } else {
+                    reader_can_decode(
+                        next_frame,
+                        guard.playhead,
+                        ahead_limit_for_mode(
+                            guard.window_mode,
+                            max_frames,
+                            prefetch_ahead,
+                            keep_behind,
+                        ),
+                        guard.frames.len(),
                         max_frames,
-                        prefetch_ahead,
-                        keep_behind,
-                    ),
-                    guard.frames.len(),
-                    max_frames,
-                )
+                    )
+                }
             };
             if !should_decode {
                 if current_mode == DecodeMode::ScrubKeyframe {
@@ -1479,18 +1688,23 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                 while !guard.shutdown
                     && guard.pending_seek.is_none()
                     && !eof
-                    && reader_should_park(
-                        next_frame,
-                        guard.playhead,
-                        ahead_limit_for_mode(
-                            guard.window_mode,
+                    && if guard.loop_prefetching {
+                        let limit = u64::try_from(loop_head_target).unwrap_or(u64::MAX);
+                        guard.loop_head.len() >= loop_head_target || next_frame >= limit
+                    } else {
+                        reader_should_park(
+                            next_frame,
+                            guard.playhead,
+                            ahead_limit_for_mode(
+                                guard.window_mode,
+                                max_frames,
+                                prefetch_ahead,
+                                keep_behind,
+                            ),
+                            guard.frames.len(),
                             max_frames,
-                            prefetch_ahead,
-                            keep_behind,
-                        ),
-                        guard.frames.len(),
-                        max_frames,
-                    )
+                        )
+                    }
                 {
                     guard = child_cond
                         .wait(guard)
@@ -1514,11 +1728,13 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                     {
                         let mut guard = lock_shared(&shared);
                         let live = guard.frames.len();
+                        let max_free = guard.max_free_buffers;
                         return_raw_buffer(
                             buf,
                             &mut guard.free_buffers,
                             live,
                             max_frames,
+                            max_free,
                             frame_bytes,
                         );
                     }
@@ -1529,11 +1745,13 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                     let (interrupted, notify) = {
                         let mut guard = lock_shared(&shared);
                         let live = guard.frames.len();
+                        let max_free = guard.max_free_buffers;
                         return_raw_buffer(
                             buf,
                             &mut guard.free_buffers,
                             live,
                             max_frames,
+                            max_free,
                             frame_bytes,
                         );
                         let interrupted =
@@ -1572,14 +1790,25 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                 }
             }
             let pts_ns = frame_pts_ns(frame_ns, next_frame);
-            match DecodedVideoFrame::new(
-                session_id,
-                next_frame,
-                pts_ns,
-                info.width,
-                info.height,
-                buf,
-            ) {
+            let frame_result = match output_format {
+                VideoFrameFormat::Nv12 => DecodedVideoFrame::new_nv12(
+                    session_id,
+                    next_frame,
+                    pts_ns,
+                    info.width,
+                    info.height,
+                    buf,
+                ),
+                VideoFrameFormat::Rgba8 => DecodedVideoFrame::new(
+                    session_id,
+                    next_frame,
+                    pts_ns,
+                    info.width,
+                    info.height,
+                    buf,
+                ),
+            };
+            match frame_result {
                 Ok(frame) => {
                     let frame = Arc::new(frame);
                     if current_mode == DecodeMode::ScrubKeyframe {
@@ -1598,11 +1827,13 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                                 true
                             } else {
                                 let live = guard.frames.len();
+                                let max_free = guard.max_free_buffers;
                                 reclaim_frame(
                                     frame,
                                     &mut guard.free_buffers,
                                     live,
                                     max_frames,
+                                    max_free,
                                     frame_bytes,
                                 );
                                 false
@@ -1624,53 +1855,75 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                         let frame_index = next_frame;
                         let playhead = guard.playhead;
                         let preview_active = guard.preview_active;
-                        let needs_preview = pending_seek || preview_active;
-                        // Move the ring owned Arc into the map before eviction.
-                        // A separate local clone would prevent Arc::try_unwrap
-                        // from reclaiming a frame that is immediately evicted.
-                        let preview = if needs_preview {
-                            Some(Arc::clone(&frame))
+                        if guard.loop_prefetching && !pending_seek && !preview_active {
+                            if let Some(replaced) = guard.loop_head.insert(frame_index, frame) {
+                                let frame_bytes = guard.frame_bytes;
+                                let max_free = guard.max_free_buffers;
+                                let live = guard.frames.len() + guard.loop_head.len();
+                                reclaim_frame(
+                                    replaced,
+                                    &mut guard.free_buffers,
+                                    live,
+                                    max_frames,
+                                    max_free,
+                                    frame_bytes,
+                                );
+                            }
+                            frames_from_this_spawn = frames_from_this_spawn.saturating_add(1);
+                            next_frame = next_frame.wrapping_add(1);
+                            guard.next_frame = next_frame;
+                            (false, false)
                         } else {
-                            None
-                        };
-                        if let Some(replaced) = guard.frames.insert(frame_index, frame) {
-                            let frame_bytes = guard.frame_bytes;
-                            let live = guard.frames.len();
-                            reclaim_frame(
-                                replaced,
-                                &mut guard.free_buffers,
-                                live,
+                            let needs_preview = pending_seek || preview_active;
+                            // Move the ring owned Arc into the map before eviction.
+                            // A separate local clone would prevent Arc::try_unwrap
+                            // from reclaiming a frame that is immediately evicted.
+                            let preview = if needs_preview {
+                                Some(Arc::clone(&frame))
+                            } else {
+                                None
+                            };
+                            if let Some(replaced) = guard.frames.insert(frame_index, frame) {
+                                let frame_bytes = guard.frame_bytes;
+                                let max_free = guard.max_free_buffers;
+                                let live = guard.frames.len();
+                                reclaim_frame(
+                                    replaced,
+                                    &mut guard.free_buffers,
+                                    live,
+                                    max_frames,
+                                    max_free,
+                                    frame_bytes,
+                                );
+                            }
+                            let (_, keep) = window_margins(
+                                guard.window_mode,
                                 max_frames,
-                                frame_bytes,
+                                prefetch_ahead,
+                                keep_behind,
                             );
+                            let mode = guard.window_mode;
+                            let evicted = evict_stale_frames_in_mode(
+                                &mut guard.frames,
+                                playhead,
+                                keep,
+                                max_frames,
+                                mode,
+                            );
+                            reclaim_frames(&mut guard, evicted, max_frames);
+                            frames_from_this_spawn = frames_from_this_spawn.saturating_add(1);
+                            next_frame = next_frame.wrapping_add(1);
+                            guard.next_frame = next_frame;
+                            if let Some(preview) = preview {
+                                install_preview_frame(&mut guard, generation, preview, max_frames);
+                            }
+                            (
+                                pending_seek
+                                    || preview_active
+                                    || should_notify_frame(frame_index, playhead),
+                                pending_seek,
+                            )
                         }
-                        let (_, keep) = window_margins(
-                            guard.window_mode,
-                            max_frames,
-                            prefetch_ahead,
-                            keep_behind,
-                        );
-                        let mode = guard.window_mode;
-                        let evicted = evict_stale_frames_in_mode(
-                            &mut guard.frames,
-                            playhead,
-                            keep,
-                            max_frames,
-                            mode,
-                        );
-                        reclaim_frames(&mut guard, evicted, max_frames);
-                        frames_from_this_spawn = frames_from_this_spawn.saturating_add(1);
-                        next_frame = next_frame.wrapping_add(1);
-                        guard.next_frame = next_frame;
-                        if let Some(preview) = preview {
-                            install_preview_frame(&mut guard, generation, preview, max_frames);
-                        }
-                        (
-                            pending_seek
-                                || preview_active
-                                || should_notify_frame(frame_index, playhead),
-                            pending_seek,
-                        )
                     };
                     if notify {
                         frame_ready();
@@ -1764,9 +2017,28 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                 }
             } else {
                 let mut guard = lock_shared(&shared);
+                let should_prefetch_loop = current_mode == DecodeMode::Playback
+                    && guard.loop_enabled
+                    && !dead
+                    && !guard.shutdown
+                    && !guard.preview_active
+                    && guard.pending_seek.is_none()
+                    && !guard.killed_for_seek
+                    && !guard.loop_prefetching
+                    && !guard.frames.contains_key(&0);
                 guard.killed_for_seek = false;
                 guard.decoder_running = false;
                 guard.child_spawned_at = None;
+                if should_prefetch_loop {
+                    clear_loop_head(&mut guard, max_frames);
+                    guard.loop_prefetching = true;
+                    guard.next_frame = 0;
+                    next_frame = 0;
+                    eof = false;
+                    dead = false;
+                    drop(guard);
+                    continue;
+                }
             }
         }
         if stdout.is_none() && lock_shared(&shared).child.is_none() {
@@ -1877,14 +2149,20 @@ mod tests {
     fn compute_window_scales_with_profile_and_clamps() {
         // 16x16 RGBA = 1024 bytes per frame.
         let frame_bytes = 16 * 16 * 4;
-        // Safe = 128 MiB budget -> 131072 budgeted frames -> clamped to 96.
+        // Safe = 24 MiB budget -> clamped to Safe cap (12).
         let (max, margin) = compute_window(HardwareProfilePref::Safe, frame_bytes).unwrap();
-        assert_eq!(max, MAX_WINDOW_FRAMES);
-        assert_eq!(margin, MAX_WINDOW_FRAMES / 2);
-        // Eco = 256 MiB -> 262144 -> clamped to 96.
+        assert_eq!(
+            max,
+            HardwareProfilePref::Safe.tuning().video_max_window_frames
+        );
+        assert_eq!(margin, max / 2);
+        // Eco = 36 MiB -> clamped to Eco cap (16).
         let (max, margin) = compute_window(HardwareProfilePref::Eco, frame_bytes).unwrap();
-        assert_eq!(max, MAX_WINDOW_FRAMES);
-        assert_eq!(margin, 48);
+        assert_eq!(
+            max,
+            HardwareProfilePref::Eco.tuning().video_max_window_frames
+        );
+        assert_eq!(margin, max / 2);
         // A huge frame size drives the budget below the floor.
         let (max, margin) = compute_window(HardwareProfilePref::Safe, 1 << 30).unwrap();
         assert_eq!(max, MIN_WINDOW_FRAMES);
@@ -1894,16 +2172,89 @@ mod tests {
     }
 
     #[test]
-    fn window_margin_is_half_window_with_floor_of_eight() {
-        // 1920x1080 RGBA (8,294,400 bytes): Safe budget 128 MiB -> 16 frames.
-        let (max, margin) = compute_window(HardwareProfilePref::Safe, 1920 * 1080 * 4).unwrap();
-        assert_eq!(max, 16);
-        assert_eq!(margin, 8);
-        // Performance budget 1024 MiB -> 127 -> clamped to 96, margin 48.
-        let (max, margin) =
-            compute_window(HardwareProfilePref::Performance, 1920 * 1080 * 4).unwrap();
-        assert_eq!(max, MAX_WINDOW_FRAMES);
-        assert_eq!(margin, 48);
+    fn window_margin_scales_for_nv12_and_rgba_hd_streams() {
+        // 1920x1080 NV12 (3,110,400 bytes): Auto budget 48 MiB -> 16 frames (~48 MiB).
+        let nv12_hd = 1920 * 1080 * 3 / 2;
+        let (max_nv12, margin_nv12) = compute_window(HardwareProfilePref::Auto, nv12_hd).unwrap();
+        assert_eq!(max_nv12, 16);
+        assert_eq!(margin_nv12, 8);
+        // Safe budget 24 MiB with 1080p RGBA8 (8.3 MB) -> floors at MIN_WINDOW_FRAMES (8).
+        let (max_safe, margin_safe) =
+            compute_window(HardwareProfilePref::Safe, 1920 * 1080 * 4).unwrap();
+        assert_eq!(max_safe, MIN_WINDOW_FRAMES);
+        assert_eq!(margin_safe, MIN_WINDOW_MARGIN);
+        // Performance budget 96 MiB with 1080p NV12 -> 32 frames (matches Performance cap).
+        let (max_perf, margin_perf) =
+            compute_window(HardwareProfilePref::Performance, nv12_hd).unwrap();
+        assert_eq!(
+            max_perf,
+            HardwareProfilePref::Performance
+                .tuning()
+                .video_max_window_frames
+        );
+        assert_eq!(margin_perf, max_perf / 2);
+    }
+
+    #[test]
+    fn supports_nv12_stream_output_filters_alpha_rgb_and_odd_sizes() {
+        let mk = |w, h, fmt: &str| VideoStreamInfo {
+            width: w,
+            height: h,
+            fps: RationalFps { num: 24, den: 1 },
+            total_frames: Some(10),
+            duration_ns: None,
+            pixel_format: fmt.to_owned(),
+        };
+        assert!(supports_nv12_stream_output(&mk(1920, 1080, "yuv420p")));
+        assert!(supports_nv12_stream_output(&mk(1920, 1080, "yuvj420p")));
+        assert!(supports_nv12_stream_output(&mk(1920, 1080, "nv12")));
+        assert!(supports_nv12_stream_output(&mk(1920, 1080, "yuv420p10le")));
+        assert!(!supports_nv12_stream_output(&mk(1920, 1080, "yuva420p")));
+        assert!(!supports_nv12_stream_output(&mk(1920, 1080, "rgba")));
+        assert!(!supports_nv12_stream_output(&mk(1920, 1080, "rgb24")));
+        assert!(!supports_nv12_stream_output(&mk(1921, 1080, "yuv420p")));
+        assert!(!supports_nv12_stream_output(&mk(1920, 1081, "yuv420p")));
+    }
+
+    #[test]
+    fn stream_decode_args_for_nv12_uses_format_nv12_and_input_threads() {
+        let path = Path::new("clip.mp4");
+        let args = stream_decode_args_for_format(
+            DecodeMode::Playback,
+            true,
+            ProbeProfile::Fast,
+            VideoFrameFormat::Nv12,
+            4,
+            "1.500000",
+            path,
+            "scale=ignored",
+        );
+        let threads_pos = args.iter().position(|arg| arg == "-threads").unwrap();
+        let input_pos = args.iter().position(|arg| arg == "-i").unwrap();
+        assert!(
+            threads_pos < input_pos,
+            "-threads must precede -i to bound decoder thread/DPB allocation"
+        );
+        assert_eq!(args[threads_pos + 1], "4");
+        assert!(args.iter().any(|arg| arg == "-nostdin"));
+        let vf = args.iter().position(|arg| arg == "-vf").unwrap();
+        assert_eq!(args[vf + 1], "format=nv12");
+        let pix_fmt = args.iter().position(|arg| arg == "-pix_fmt").unwrap();
+        assert_eq!(args[pix_fmt + 1], "nv12");
+
+        // Scrub previews always cap threads at SCRUB_DECODE_THREADS (2).
+        let scrub = stream_decode_args_for_format(
+            DecodeMode::ScrubKeyframe,
+            true,
+            ProbeProfile::Fast,
+            VideoFrameFormat::Nv12,
+            6,
+            "3.000000",
+            path,
+            "scale=ignored",
+        );
+        let scrub_threads = scrub.iter().position(|arg| arg == "-threads").unwrap();
+        assert_eq!(scrub[scrub_threads + 1], "2");
     }
 
     #[test]
@@ -2176,8 +2527,12 @@ mod tests {
     fn backward_window_distinguishes_frame_step_from_general_backward_jump() {
         let mut shared = Shared {
             frames: frames_range(70, 100),
+            loop_head: BTreeMap::new(),
+            loop_enabled: true,
+            loop_prefetching: false,
             window_mode: WindowMode::Forward,
             free_buffers: Vec::new(),
+            max_free_buffers: 4,
             frame_bytes: 4,
             preview_frame: None,
             preview_active: false,
@@ -2211,8 +2566,12 @@ mod tests {
     fn evicted_buffers_are_reclaimed_and_reused_within_cap() {
         let shared = Mutex::new(Shared {
             frames: frames_range(0, 4),
+            loop_head: BTreeMap::new(),
+            loop_enabled: true,
+            loop_prefetching: false,
             window_mode: WindowMode::Forward,
             free_buffers: Vec::new(),
+            max_free_buffers: 4,
             frame_bytes: 4,
             preview_frame: None,
             preview_active: false,
@@ -2234,7 +2593,8 @@ mod tests {
             reclaim_frames(&mut guard, evicted, 2);
             assert_eq!(guard.free_buffers.len(), 2);
             let live = guard.frames.len();
-            reclaim_frame(make_frame(4), &mut guard.free_buffers, live, 2, 4);
+            let max_free = guard.max_free_buffers;
+            reclaim_frame(make_frame(4), &mut guard.free_buffers, live, 2, max_free, 4);
             assert_eq!(guard.free_buffers.len(), 2);
             guard.free_buffers.last().unwrap().as_ptr()
         };
@@ -2328,8 +2688,12 @@ mod tests {
     fn advance_playhead_evicts_stale_frames_on_move() {
         let mut shared = Shared {
             frames: frames_range(0, 10),
+            loop_head: BTreeMap::new(),
+            loop_enabled: true,
+            loop_prefetching: false,
             window_mode: WindowMode::Forward,
             free_buffers: Vec::new(),
+            max_free_buffers: 4,
             frame_bytes: 4,
             preview_frame: None,
             preview_active: false,
@@ -2429,14 +2793,20 @@ mod tests {
     #[test]
     fn return_raw_buffer_respects_total_live_plus_pool_ceiling() {
         let mut free_buffers = Vec::new();
-        // With max_frames=4 and live_frames=3, pool_limit is max(4-3, 2) = 2.
+        // With max_frames=4, max_free=4, live_frames=3 -> pool_limit = 2.
         for _ in 0..5 {
-            return_raw_buffer(Vec::with_capacity(16), &mut free_buffers, 3, 4, 16);
+            return_raw_buffer(Vec::with_capacity(16), &mut free_buffers, 3, 4, 4, 16);
         }
         assert_eq!(free_buffers.len(), 2);
+        // Even with a large max_frames and 0 live frames, pool never exceeds max_free_buffers.
+        free_buffers.clear();
+        for _ in 0..16 {
+            return_raw_buffer(Vec::with_capacity(16), &mut free_buffers, 0, 32, 3, 16);
+        }
+        assert_eq!(free_buffers.len(), 3);
         // Undersized buffers are never pooled.
         free_buffers.clear();
-        return_raw_buffer(Vec::with_capacity(8), &mut free_buffers, 0, 4, 16);
+        return_raw_buffer(Vec::with_capacity(8), &mut free_buffers, 0, 4, 4, 16);
         assert!(free_buffers.is_empty());
     }
 

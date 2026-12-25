@@ -8,6 +8,7 @@
 
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::Arc;
 
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use viewer_core::color::{AlphaMode, ColorMetadata, ColorRange, TransferFunc};
@@ -28,7 +29,9 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedImage {
     /// Validated RGBA8 pixel data (sRGB when an ICC profile was applied).
-    pub buffer: PixelBuffer,
+    /// Shared via [`Arc`] so LRU cache hits and the active viewport share one
+    /// allocation without duplicating multi-megabyte RGBA buffers.
+    pub buffer: Arc<PixelBuffer>,
     /// Color metadata describing the decoded pixels.
     pub color: ColorMetadata,
     /// Normalized source format name, e.g. `"png"` or `"jpeg"`.
@@ -37,6 +40,34 @@ pub struct DecodedImage {
     pub has_icc_profile: bool,
     /// Size of the source file / byte slice in bytes.
     pub file_size_bytes: u64,
+}
+
+impl DecodedImage {
+    /// True while full RGBA8 pixel bytes remain resident in CPU RAM.
+    pub fn has_cpu_pixels(&self) -> bool {
+        !self.buffer.rgba8.is_empty()
+    }
+
+    /// Resident CPU pixel payload size in bytes (`0` once evicted to GPU).
+    pub fn cpu_pixel_bytes(&self) -> usize {
+        self.buffer.rgba8.len()
+    }
+
+    /// Returns a metadata-preserving clone whose CPU pixel buffer has been
+    /// emptied (`width` / `height` remain intact for layout, zoom, and details).
+    pub fn without_cpu_pixels(&self) -> Self {
+        Self {
+            buffer: Arc::new(PixelBuffer {
+                width: self.buffer.width,
+                height: self.buffer.height,
+                rgba8: Vec::new(),
+            }),
+            color: self.color.clone(),
+            source_format: self.source_format.clone(),
+            has_icc_profile: self.has_icc_profile,
+            file_size_bytes: self.file_size_bytes,
+        }
+    }
 }
 
 /// Decodes PNG / JPEG / WebP / GIF / BMP / TGA / TIFF via the `image`
@@ -101,13 +132,44 @@ pub fn detect_format(magic_bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Reads `path` fully into memory (releasing the file handle
-/// immediately) and decodes it from the byte slice.
+/// immediately) and decodes it from the byte slice, dropping the raw
+/// compressed file bytes before RGBA conversion and ICC transforms so peak
+/// RAM stays lower for large images.
 pub fn decode_file(path: &Path) -> Result<DecodedImage> {
     if path.as_os_str().is_empty() {
         return Err(MediaError::Decoder("decode_file: empty path".into()));
     }
     let bytes = std::fs::read(path)?;
-    decode_bytes(&bytes)
+    decode_owned_bytes(bytes)
+}
+
+fn decode_owned_bytes(bytes: Vec<u8>) -> Result<DecodedImage> {
+    if bytes.is_empty() {
+        return Err(MediaError::Decoder("decode_bytes: empty input".into()));
+    }
+    let file_size_bytes = bytes.len() as u64;
+    let (dynamic, format, icc_profile) = {
+        let reader = ImageReader::new(Cursor::new(bytes.as_slice()))
+            .with_guessed_format()
+            .map_err(|error| MediaError::Decoder(format!("cannot sniff image format: {error}")))?;
+        let (reader, format) = match reader.format() {
+            Some(format) => (reader, format),
+            None => (
+                ImageReader::with_format(Cursor::new(bytes.as_slice()), ImageFormat::Tga),
+                ImageFormat::Tga,
+            ),
+        };
+        let mut decoder = reader
+            .into_decoder()
+            .map_err(|error| MediaError::Decoder(format!("cannot open image decoder: {error}")))?;
+        let icc_profile = decoder.icc_profile().unwrap_or_default();
+        let dynamic = DynamicImage::from_decoder(decoder)
+            .map_err(|error| MediaError::Decoder(format!("image decode failed: {error}")))?;
+        (dynamic, format, icc_profile)
+    };
+    // Release compressed file bytes before RGBA8 conversion and ICC processing.
+    drop(bytes);
+    finalize_decoded_image(dynamic, format, icc_profile, file_size_bytes)
 }
 
 /// Decodes an image from an in-memory byte slice.
@@ -137,11 +199,20 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage> {
         .into_decoder()
         .map_err(|error| MediaError::Decoder(format!("cannot open image decoder: {error}")))?;
     let icc_profile = decoder.icc_profile().unwrap_or_default();
+    let dynamic = DynamicImage::from_decoder(decoder)
+        .map_err(|error| MediaError::Decoder(format!("image decode failed: {error}")))?;
+    finalize_decoded_image(dynamic, format, icc_profile, bytes.len() as u64)
+}
+
+fn finalize_decoded_image(
+    dynamic: DynamicImage,
+    format: ImageFormat,
+    icc_profile: Option<Vec<u8>>,
+    file_size_bytes: u64,
+) -> Result<DecodedImage> {
     let has_icc_profile = icc_profile
         .as_ref()
         .is_some_and(|profile| !profile.is_empty());
-    let dynamic = DynamicImage::from_decoder(decoder)
-        .map_err(|error| MediaError::Decoder(format!("image decode failed: {error}")))?;
     // Consume `dynamic` in-place so already-RGBA8 sources avoid a full-buffer clone.
     let rgba = dynamic.into_rgba8();
     let (width, height) = rgba.dimensions();
@@ -160,11 +231,11 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<DecodedImage> {
     color.transfer = TransferFunc::Srgb;
     color.alpha = AlphaMode::Straight;
     Ok(DecodedImage {
-        buffer,
+        buffer: Arc::new(buffer),
         color,
         source_format: format_name(format).to_owned(),
         has_icc_profile,
-        file_size_bytes: bytes.len() as u64,
+        file_size_bytes,
     })
 }
 
@@ -287,6 +358,27 @@ mod tests {
     #[test]
     fn decode_bytes_rejects_empty_input() {
         assert!(matches!(decode_bytes(&[]), Err(MediaError::Decoder(_))));
+    }
+
+    #[test]
+    fn decoded_image_without_cpu_pixels_preserves_metadata_and_frees_bytes() {
+        let full = DecodedImage {
+            buffer: Arc::new(PixelBuffer::new(4, 2, vec![128; 32]).unwrap()),
+            color: ColorMetadata::default(),
+            source_format: "psd".to_owned(),
+            has_icc_profile: true,
+            file_size_bytes: 999,
+        };
+        assert!(full.has_cpu_pixels());
+        assert_eq!(full.cpu_pixel_bytes(), 32);
+
+        let evicted = full.without_cpu_pixels();
+        assert!(!evicted.has_cpu_pixels());
+        assert_eq!(evicted.cpu_pixel_bytes(), 0);
+        assert_eq!((evicted.buffer.width, evicted.buffer.height), (4, 2));
+        assert_eq!(evicted.source_format, "psd");
+        assert!(evicted.has_icc_profile);
+        assert_eq!(evicted.file_size_bytes, 999);
     }
 
     #[test]

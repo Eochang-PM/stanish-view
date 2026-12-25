@@ -45,8 +45,8 @@ pub use audio::{
 pub use backend::{is_video_magic, GopRange, SyntheticVideoBackend, VideoDecodeBackend};
 pub use clock::{select_frame_for_pts, ClockSource, PlaybackClock};
 pub use color::{
-    nv12_to_rgba8, p010_to_rgba8, rotate_rgba8, unpremultiply_rgba8, yuv_to_rgb, VideoColorInfo,
-    VideoRotation,
+    decoded_frame_to_pixel_buffer, nv12_to_rgba8, p010_to_rgba8, rotate_rgba8, unpremultiply_rgba8,
+    yuv_to_rgb, VideoColorInfo, VideoRotation,
 };
 pub use engine::{FrameStepResult, StudioVideoEngine};
 pub use ffi::{probe_ffmpeg_dlls, FfmpegDllReport, FfmpegLibraryVersion};
@@ -56,7 +56,7 @@ pub use ffmpeg::{
     DEFAULT_FFMPEG_LGPL_ZIP_URL,
 };
 pub use ring_buffer::{resolve_budget_bytes, GopRingBuffer, DEFAULT_PREFETCH_MARGIN_FRAMES};
-pub use stream::StreamingVideoSession;
+pub use stream::{supports_nv12_stream_output, StreamingVideoSession};
 pub use thumbnail::{
     thumbnail_bucket, thumbnail_dimensions, DebounceDecision, HoverDebounce, ThumbnailCache,
     ThumbnailImage, ThumbnailWorker, THUMBNAIL_CACHE_CAPACITY, THUMBNAIL_CACHE_MAX_BYTES,

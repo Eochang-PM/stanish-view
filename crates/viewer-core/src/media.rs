@@ -176,6 +176,18 @@ impl PixelBuffer {
     }
 }
 
+/// Pixel payload encoding carried by a [`DecodedVideoFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VideoFrameFormat {
+    /// Interleaved 8-bit RGBA (4 bytes/pixel).
+    #[default]
+    Rgba8,
+    /// Semi-planar 4:2:0 YUV (`Y` plane `W*H` bytes followed immediately by
+    /// interleaved `UV` plane `W*(H/2)` bytes; 1.5 bytes/pixel for even
+    /// dimensions).
+    Nv12,
+}
+
 /// One decoded video frame tagged with its session generation and
 /// presentation timestamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,11 +197,14 @@ pub struct DecodedVideoFrame {
     pub pts_ns: u64,
     pub width: u32,
     pub height: u32,
+    pub format: VideoFrameFormat,
+    /// Raw pixel payload (`RGBA8` when `format == VideoFrameFormat::Rgba8`,
+    /// or packed `Y` + `UV` planes when `format == VideoFrameFormat::Nv12`).
     pub rgba8: Vec<u8>,
 }
 
 impl DecodedVideoFrame {
-    /// Creates a frame, validating dimensions and RGBA8 payload length
+    /// Creates an RGBA8 frame, validating dimensions and payload length
     /// exactly like [`PixelBuffer::new`].
     pub fn new(
         session_id: SessionId,
@@ -213,9 +228,90 @@ impl DecodedVideoFrame {
             pts_ns,
             width,
             height,
+            format: VideoFrameFormat::Rgba8,
             rgba8,
         })
     }
+
+    /// Creates a semi-planar NV12 frame (`1.5 bytes/pixel`), requiring even
+    /// non-zero dimensions and a payload of `width * height * 3 / 2` bytes.
+    pub fn new_nv12(
+        session_id: SessionId,
+        frame_index: u64,
+        pts_ns: u64,
+        width: u32,
+        height: u32,
+        nv12: Vec<u8>,
+    ) -> Result<Self> {
+        validate_dimensions(width, height)?;
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(MediaError::Decoder(format!(
+                "DecodedVideoFrame: NV12 requires even dimensions (got {width}x{height})"
+            )));
+        }
+        let expected = nv12_byte_len(width, height)?;
+        if nv12.len() != expected {
+            return Err(MediaError::Decoder(format!(
+                "DecodedVideoFrame: expected {expected} bytes for {width}x{height} NV12, got {}",
+                nv12.len()
+            )));
+        }
+        Ok(Self {
+            session_id,
+            frame_index,
+            pts_ns,
+            width,
+            height,
+            format: VideoFrameFormat::Nv12,
+            rgba8: nv12,
+        })
+    }
+
+    /// Exact byte length of the frame payload regardless of pixel format.
+    pub fn byte_len(&self) -> usize {
+        self.rgba8.len()
+    }
+
+    /// Returns the `(y_plane, uv_plane)` slices when this frame is NV12.
+    pub fn nv12_planes(&self) -> Option<(&[u8], &[u8])> {
+        if self.format != VideoFrameFormat::Nv12 {
+            return None;
+        }
+        let y_len = (self.width as usize).checked_mul(self.height as usize)?;
+        if y_len > self.rgba8.len() {
+            return None;
+        }
+        Some(self.rgba8.split_at(y_len))
+    }
+}
+
+/// Computes the exact byte length of a packed NV12 frame for even dimensions.
+pub fn nv12_byte_len(width: u32, height: u32) -> Result<usize> {
+    validate_dimensions(width, height)?;
+    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(MediaError::Config(format!(
+            "NV12 requires even dimensions (got {width}x{height})"
+        )));
+    }
+    let y_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| {
+            MediaError::Config(format!(
+                "pixel dimensions {width}x{height} overflow the NV12 Y-plane size"
+            ))
+        })?;
+    let uv_bytes = (width as usize)
+        .checked_mul((height as usize) / 2)
+        .ok_or_else(|| {
+            MediaError::Config(format!(
+                "pixel dimensions {width}x{height} overflow the NV12 UV-plane size"
+            ))
+        })?;
+    y_bytes.checked_add(uv_bytes).ok_or_else(|| {
+        MediaError::Config(format!(
+            "pixel dimensions {width}x{height} overflow the NV12 buffer size calculation"
+        ))
+    })
 }
 
 /// Stream-level metadata for a video source.
@@ -418,8 +514,22 @@ mod tests {
     fn decoded_frame_validation() {
         let frame = DecodedVideoFrame::new(SessionId::new(7), 42, 1_750_000_000, 1, 1, vec![9; 4]);
         assert!(frame.is_ok());
-        assert_eq!(frame.unwrap().session_id.get(), 7);
+        let ok = frame.unwrap();
+        assert_eq!(ok.session_id.get(), 7);
+        assert_eq!(ok.format, VideoFrameFormat::Rgba8);
+        assert!(ok.nv12_planes().is_none());
         assert!(DecodedVideoFrame::new(SessionId::new(1), 0, 0, 1, 1, vec![0; 3]).is_err());
+
+        let nv12 =
+            DecodedVideoFrame::new_nv12(SessionId::new(8), 3, 125_000_000, 4, 2, vec![128; 12])
+                .unwrap();
+        assert_eq!(nv12.format, VideoFrameFormat::Nv12);
+        assert_eq!(nv12.byte_len(), 12);
+        let (y, uv) = nv12.nv12_planes().unwrap();
+        assert_eq!(y.len(), 8);
+        assert_eq!(uv.len(), 4);
+        assert!(DecodedVideoFrame::new_nv12(SessionId::new(1), 0, 0, 3, 2, vec![0; 9]).is_err());
+        assert!(DecodedVideoFrame::new_nv12(SessionId::new(1), 0, 0, 4, 2, vec![0; 11]).is_err());
     }
 
     #[test]

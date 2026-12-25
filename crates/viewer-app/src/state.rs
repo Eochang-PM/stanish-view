@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use media_image::{DecodedImage, FolderIndex, LoadResult};
-use viewer_core::command::{CommandId, CommandRegistry};
+use viewer_core::command::CommandRegistry;
 use viewer_core::config::{AppConfig, ScaleFilterMode};
 use viewer_core::media::SessionId;
 
@@ -35,12 +35,7 @@ pub struct ViewerState {
 
 impl ViewerState {
     pub fn new(config: AppConfig) -> Self {
-        let mut commands = CommandRegistry::default();
-        for (id, binding) in &config.shortcuts {
-            // Invalid or conflicting user overrides are ignored so startup
-            // continues with the remaining valid bindings.
-            let _ = commands.set_user_binding(&CommandId::new(id.as_str()), binding);
-        }
+        let commands = CommandRegistry::from_defaults_with_overrides(&config.shortcuts);
         Self {
             current_session: SessionId::default(),
             current_image: None,
@@ -63,16 +58,18 @@ impl ViewerState {
         }
     }
 
-    /// Marks a new visible load generation and clears the previous image.
+    /// Rebuilds the active shortcut table from `config.shortcuts`.
+    pub fn rebuild_commands_from_config(&mut self) {
+        self.commands = CommandRegistry::from_defaults_with_overrides(&self.config.shortcuts);
+    }
+
+    /// Marks a new visible load generation while keeping the previous image
+    /// on screen until the replacement finishes decoding (prevents flicker).
     pub fn begin_load(&mut self, session_id: SessionId, path: PathBuf) {
         self.current_session = session_id;
         self.current_path = Some(path);
-        self.current_image = None;
         self.status_message = Some("Loading image...".to_owned());
         self.status_expires_at = Some(Instant::now() + Duration::from_millis(1800));
-        self.zoom = 1.0;
-        self.pan = [0.0; 2];
-        self.fit_to_window = true;
     }
 
     /// Sets a transient status toast expiring 1.8 s after `now`.
@@ -91,6 +88,7 @@ impl ViewerState {
         match result.result {
             Ok(image) => {
                 self.current_image = Some(image);
+                self.reset_view();
                 self.status_message = None;
                 self.status_expires_at = None;
                 true
@@ -190,7 +188,7 @@ mod tests {
 
     fn image() -> DecodedImage {
         DecodedImage {
-            buffer: PixelBuffer::new(1, 1, vec![10, 20, 30, 255]).unwrap(),
+            buffer: std::sync::Arc::new(PixelBuffer::new(1, 1, vec![10, 20, 30, 255]).unwrap()),
             color: ColorMetadata::default(),
             source_format: "png".to_owned(),
             has_icc_profile: false,
@@ -321,7 +319,7 @@ mod tests {
         assert_eq!(
             state
                 .commands
-                .find(&CommandId::new("mpc-be.mute"))
+                .find(&viewer_core::command::CommandId::new("mpc-be.mute"))
                 .map(|meta| meta.binding.as_str()),
             Some("M")
         );

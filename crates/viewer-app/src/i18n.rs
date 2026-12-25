@@ -489,7 +489,7 @@ pub const fn scale_filter_name(lang: UiLanguage, mode: ScaleFilterMode) -> &'sta
         UiLanguage::En => match mode {
             ScaleFilterMode::Smooth => "Smooth",
             ScaleFilterMode::Nearest => "Nearest (pixelated)",
-            ScaleFilterMode::AutoNearestAbove200 => "Auto (nearest above 200%)",
+            ScaleFilterMode::AutoNearestAbove200 => "Auto (smooth out, pixel in)",
         },
     }
 }

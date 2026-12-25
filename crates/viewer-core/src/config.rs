@@ -38,10 +38,11 @@ pub enum TransparentBgMode {
 /// Image scaling filter selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ScaleFilterMode {
-    #[default]
     Smooth,
     Nearest,
-    /// Nearest above 200 % zoom, smooth otherwise.
+    /// Zoom-adaptive interpolation: smooth/mipmapped when zoomed out,
+    /// progressively transitioning to crisp nearest-neighbor when zoomed in.
+    #[default]
     AutoNearestAbove200,
 }
 
@@ -63,6 +64,122 @@ pub enum HardwareProfilePref {
     Eco,
     Performance,
     Safe,
+}
+
+/// Unified resource-tuning parameters derived from [`HardwareProfilePref`].
+///
+/// Keeps high-spec (`Auto` / `Performance`) machines snappy while cutting
+/// redundant thread pools, decoder frame buffers, and resident CPU image
+/// duplicates, and constrains low-spec (`Safe` / `Eco`) machines to lean RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareTuning {
+    /// Video ring-buffer budget in MiB (when no explicit override is set).
+    pub video_ring_budget_mb: usize,
+    /// Hard upper bound on decoded frames retained in the streaming window.
+    pub video_max_window_frames: usize,
+    /// Maximum recycled raw frame buffers kept in the streaming free pool.
+    pub video_max_free_buffers: usize,
+    /// Maximum pre-warmed frames retained in `loop_head` for seamless looping.
+    pub video_max_loop_head_frames: usize,
+    /// Decoder thread count passed via FFmpeg input `-threads` for playback.
+    pub ffmpeg_decode_threads: u32,
+    /// Still-image LRU cache budget in MiB (when no explicit override is set).
+    pub image_cache_budget_mb: usize,
+    /// Upper cap on `AsyncImageLoader` Rayon worker threads.
+    pub image_loader_max_threads: usize,
+    /// Byte threshold above which a still image / PSD Stage-1 CPU pixel buffer
+    /// is evicted after GPU upload and reloaded on demand for copy/export.
+    pub cpu_image_evict_threshold_bytes: usize,
+    /// Maximum GPU mip levels (including base level 0) generated for still images.
+    pub still_gpu_max_mip_levels: u32,
+    /// Maximum long-edge resolution for Tier-1 (fit/zoomed-out) GPU textures
+    /// of oversized still images / PSDs before zooming triggers a seamless
+    /// full-resolution Tier-2 upgrade.
+    pub still_tier1_max_dim: u32,
+    /// Number of neighboring still images prefetched on local fast storage.
+    pub prefetch_neighbor_count: usize,
+}
+
+impl HardwareProfilePref {
+    /// Returns the unified resource-tuning table for this effective profile.
+    pub const fn tuning(self) -> HardwareTuning {
+        const MIB: usize = 1024 * 1024;
+        match self {
+            Self::Safe => HardwareTuning {
+                video_ring_budget_mb: 24,
+                video_max_window_frames: 12,
+                video_max_free_buffers: 2,
+                video_max_loop_head_frames: 4,
+                ffmpeg_decode_threads: 2,
+                image_cache_budget_mb: 24,
+                image_loader_max_threads: 1,
+                cpu_image_evict_threshold_bytes: 16 * MIB,
+                still_gpu_max_mip_levels: 5,
+                still_tier1_max_dim: 2048,
+                prefetch_neighbor_count: 1,
+            },
+            Self::Eco => HardwareTuning {
+                video_ring_budget_mb: 36,
+                video_max_window_frames: 16,
+                video_max_free_buffers: 2,
+                video_max_loop_head_frames: 6,
+                ffmpeg_decode_threads: 3,
+                image_cache_budget_mb: 40,
+                image_loader_max_threads: 2,
+                cpu_image_evict_threshold_bytes: 32 * MIB,
+                still_gpu_max_mip_levels: 6,
+                still_tier1_max_dim: 3072,
+                prefetch_neighbor_count: 1,
+            },
+            Self::Auto => HardwareTuning {
+                video_ring_budget_mb: 48,
+                video_max_window_frames: 20,
+                video_max_free_buffers: 3,
+                video_max_loop_head_frames: 6,
+                ffmpeg_decode_threads: 4,
+                image_cache_budget_mb: 64,
+                image_loader_max_threads: 4,
+                cpu_image_evict_threshold_bytes: 64 * MIB,
+                still_gpu_max_mip_levels: 6,
+                still_tier1_max_dim: 4096,
+                prefetch_neighbor_count: 2,
+            },
+            Self::Performance => HardwareTuning {
+                video_ring_budget_mb: 96,
+                video_max_window_frames: 32,
+                video_max_free_buffers: 4,
+                video_max_loop_head_frames: 8,
+                ffmpeg_decode_threads: 6,
+                image_cache_budget_mb: 128,
+                image_loader_max_threads: 8,
+                cpu_image_evict_threshold_bytes: 160 * MIB,
+                still_gpu_max_mip_levels: 7,
+                still_tier1_max_dim: 4096,
+                prefetch_neighbor_count: 2,
+            },
+        }
+    }
+}
+
+/// Resolves `HardwareProfilePref::Auto` against host physical RAM and logical
+/// CPU core count so low-spec machines automatically use tighter cache and
+/// thread budgets without slowing down mid/high-spec PCs. Explicit user
+/// selections (`Eco`, `Performance`, `Safe`) are returned unchanged.
+pub fn resolve_effective_hardware_profile(
+    pref: HardwareProfilePref,
+    total_ram_mb: Option<u64>,
+    logical_cores: usize,
+) -> HardwareProfilePref {
+    if pref != HardwareProfilePref::Auto {
+        return pref;
+    }
+    if total_ram_mb.is_some_and(|mb| mb <= 4_608) || logical_cores <= 2 {
+        HardwareProfilePref::Safe
+    } else if total_ram_mb.is_some_and(|mb| mb <= 8_704) || logical_cores <= 4 {
+        HardwareProfilePref::Eco
+    } else {
+        HardwareProfilePref::Auto
+    }
 }
 
 /// One registered external application preset.
@@ -134,6 +251,8 @@ pub struct AppConfig {
     pub transparent_bg: TransparentBgMode,
     pub scale_filter: ScaleFilterMode,
     pub wheel_action: WheelAction,
+    pub default_stroke_width: f32,
+    pub video_seek_seconds: u32,
     pub ui_idle_hide_ms: u64,
     pub single_instance: bool,
     pub hardware_profile: HardwareProfilePref,
@@ -156,8 +275,10 @@ impl Default for AppConfig {
             language: UiLanguage::Ja,
             theme: ThemeMode::System,
             transparent_bg: TransparentBgMode::Checker,
-            scale_filter: ScaleFilterMode::Smooth,
+            scale_filter: ScaleFilterMode::AutoNearestAbove200,
             wheel_action: WheelAction::Navigate,
+            default_stroke_width: 3.0,
+            video_seek_seconds: 5,
             ui_idle_hide_ms: 2200,
             single_instance: true,
             hardware_profile: HardwareProfilePref::Auto,
@@ -182,6 +303,18 @@ impl AppConfig {
         if self.schema_version == 0 {
             return Err(MediaError::Config(
                 "AppConfig: schema_version must be >= 1".into(),
+            ));
+        }
+        if !self.default_stroke_width.is_finite()
+            || !(0.4..=24.0).contains(&self.default_stroke_width)
+        {
+            return Err(MediaError::Config(
+                "AppConfig: default_stroke_width must be between 0.4 and 24.0".into(),
+            ));
+        }
+        if !(1..=120).contains(&self.video_seek_seconds) {
+            return Err(MediaError::Config(
+                "AppConfig: video_seek_seconds must be between 1 and 120".into(),
             ));
         }
         if let Some(mb) = self.ring_buffer_budget_mb {
@@ -335,7 +468,7 @@ mod tests {
         assert_eq!(cfg.language, UiLanguage::Ja);
         assert_eq!(cfg.theme, ThemeMode::System);
         assert_eq!(cfg.transparent_bg, TransparentBgMode::Checker);
-        assert_eq!(cfg.scale_filter, ScaleFilterMode::Smooth);
+        assert_eq!(cfg.scale_filter, ScaleFilterMode::AutoNearestAbove200);
         assert_eq!(cfg.ui_idle_hide_ms, 2200);
         assert!(cfg.single_instance);
         assert_eq!(cfg.hardware_profile, HardwareProfilePref::Auto);
@@ -444,5 +577,33 @@ mod tests {
         let resolved = resolve_config_path(&dir);
         assert!(resolved.ends_with("config.toml"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hardware_tuning_scales_monotonically_across_profiles() {
+        let safe = HardwareProfilePref::Safe.tuning();
+        let eco = HardwareProfilePref::Eco.tuning();
+        let auto = HardwareProfilePref::Auto.tuning();
+        let perf = HardwareProfilePref::Performance.tuning();
+
+        assert!(safe.video_ring_budget_mb < eco.video_ring_budget_mb);
+        assert!(eco.video_ring_budget_mb < auto.video_ring_budget_mb);
+        assert!(auto.video_ring_budget_mb < perf.video_ring_budget_mb);
+
+        assert!(safe.ffmpeg_decode_threads < eco.ffmpeg_decode_threads);
+        assert!(eco.ffmpeg_decode_threads < auto.ffmpeg_decode_threads);
+        assert!(auto.ffmpeg_decode_threads < perf.ffmpeg_decode_threads);
+
+        assert!(safe.cpu_image_evict_threshold_bytes < eco.cpu_image_evict_threshold_bytes);
+        assert!(eco.cpu_image_evict_threshold_bytes < auto.cpu_image_evict_threshold_bytes);
+        assert!(auto.cpu_image_evict_threshold_bytes < perf.cpu_image_evict_threshold_bytes);
+
+        assert!(safe.image_loader_max_threads <= eco.image_loader_max_threads);
+        assert!(eco.image_loader_max_threads <= auto.image_loader_max_threads);
+        assert!(auto.image_loader_max_threads <= perf.image_loader_max_threads);
+
+        assert!(safe.still_tier1_max_dim <= eco.still_tier1_max_dim);
+        assert!(eco.still_tier1_max_dim <= auto.still_tier1_max_dim);
+        assert!(auto.still_tier1_max_dim <= perf.still_tier1_max_dim);
     }
 }

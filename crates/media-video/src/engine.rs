@@ -877,15 +877,16 @@ mod tests {
 
     #[test]
     fn cache_stats_reflect_configured_budget() {
+        let expected_budget = HardwareProfilePref::Safe.tuning().video_ring_budget_mb * 1024 * 1024;
         let backend = SyntheticVideoBackend::new(2, 2, fps(), 100, 10);
         let engine = StudioVideoEngine::new(Arc::new(backend), HardwareProfilePref::Safe, None);
-        assert_eq!(engine.cache_stats(), (0, 0, 128 * 1024 * 1024));
+        assert_eq!(engine.cache_stats(), (0, 0, expected_budget));
         let session = engine.begin_session(path());
         engine.step_to_frame(session, path(), 5).unwrap();
         let (len, bytes, max) = engine.cache_stats();
         assert_eq!(len, 10);
         assert_eq!(bytes, 10 * 16);
-        assert_eq!(max, 128 * 1024 * 1024);
+        assert_eq!(max, expected_budget);
     }
 
     #[test]

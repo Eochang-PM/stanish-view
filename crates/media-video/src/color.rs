@@ -3,7 +3,7 @@
 
 use viewer_core::color::{AlphaMode, ColorMatrix, ColorRange, TransferFunc};
 use viewer_core::error::{MediaError, Result};
-use viewer_core::media::PixelBuffer;
+use viewer_core::media::{DecodedVideoFrame, PixelBuffer, VideoFrameFormat};
 
 /// Rotation applied to an RGBA frame before presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -188,25 +188,68 @@ pub fn nv12_to_rgba8(
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| decoder_error("RGBA buffer length overflow"))?;
     let mut rgba8 = vec![0u8; rgba_len];
-    for y in 0..height {
-        for x in 0..width {
-            let y_offset = y as usize * y_stride + x as usize;
-            let uv_offset = (y as usize / 2) * uv_stride + (x as usize / 2) * 2;
-            let rgb = yuv_to_rgb(
-                y_plane[y_offset] as f32 / 255.0,
-                uv_plane[uv_offset] as f32 / 255.0,
-                uv_plane[uv_offset + 1] as f32 / 255.0,
-                color.matrix,
-                color.range,
-            );
-            let rgba_offset = (y as usize * w + x as usize) * 4;
-            rgba8[rgba_offset] = rgb[0];
-            rgba8[rgba_offset + 1] = rgb[1];
-            rgba8[rgba_offset + 2] = rgb[2];
-            rgba8[rgba_offset + 3] = 255;
+    // Precompute linear matrix/range coefficients outside the pixel loop so
+    // single-frame NV12->RGBA8 conversions (screenshots, clipboard, Glow
+    // fallback) run several times faster than calling `yuv_to_rgb` per pixel.
+    let (y_bias, y_scale, uv_scale) = match color.range {
+        ColorRange::Tv => (16.0_f32 / 255.0, 255.0_f32 / 219.0, 255.0_f32 / 224.0),
+        ColorRange::Pc => (0.0_f32, 1.0_f32, 1.0_f32),
+    };
+    let (cr_r, cb_g, cr_g, cb_b) = match color.matrix {
+        ColorMatrix::Bt601 => (1.402_f32, -0.344_136_f32, -0.714_136_f32, 1.772_f32),
+        ColorMatrix::Bt709 => (1.5748_f32, -0.187_324_f32, -0.468_124_f32, 1.8556_f32),
+        ColorMatrix::Bt2020 => (1.4746_f32, -0.164_553_f32, -0.571_353_f32, 1.8814_f32),
+    };
+    let inv255 = 1.0_f32 / 255.0;
+    let half_u8 = 128.0_f32 / 255.0;
+    for y in 0..h {
+        let y_row = &y_plane[y * y_stride..y * y_stride + w];
+        let uv_row_base = (y / 2) * uv_stride;
+        let out_row = &mut rgba8[y * w * 4..(y + 1) * w * 4];
+        for (x, &y_sample) in y_row.iter().enumerate() {
+            let uv_offset = uv_row_base + (x / 2) * 2;
+            let yn = ((f32::from(y_sample) * inv255 - y_bias) * y_scale).clamp(0.0, 1.0);
+            let un =
+                ((f32::from(uv_plane[uv_offset]) * inv255 - half_u8) * uv_scale).clamp(-0.5, 0.5);
+            let vn = ((f32::from(uv_plane[uv_offset + 1]) * inv255 - half_u8) * uv_scale)
+                .clamp(-0.5, 0.5);
+            let r = yn + cr_r * vn;
+            let g = yn + cb_g * un + cr_g * vn;
+            let b = yn + cb_b * un;
+            let o = x * 4;
+            out_row[o] = channel_to_u8(r);
+            out_row[o + 1] = channel_to_u8(g);
+            out_row[o + 2] = channel_to_u8(b);
+            out_row[o + 3] = 255;
         }
     }
     make_pixel_buffer(width, height, rgba8)
+}
+
+/// Converts any [`DecodedVideoFrame`] (RGBA8 or NV12) into an RGBA8
+/// [`PixelBuffer`] using `color` when NV12 YUV->RGB conversion is needed.
+pub fn decoded_frame_to_pixel_buffer(
+    frame: &DecodedVideoFrame,
+    color: &VideoColorInfo,
+) -> Result<PixelBuffer> {
+    match frame.format {
+        VideoFrameFormat::Rgba8 => PixelBuffer::new(frame.width, frame.height, frame.rgba8.clone())
+            .map_err(|error| decoder_error(error.to_string())),
+        VideoFrameFormat::Nv12 => {
+            let (y_plane, uv_plane) = frame
+                .nv12_planes()
+                .ok_or_else(|| decoder_error("invalid NV12 frame plane layout"))?;
+            nv12_to_rgba8(
+                y_plane,
+                uv_plane,
+                frame.width,
+                frame.height,
+                frame.width as usize,
+                frame.width as usize,
+                color,
+            )
+        }
+    }
 }
 
 /// Converts P010 (upper-ten-bit samples) planes into an RGBA8 buffer.
@@ -484,5 +527,31 @@ mod tests {
         assert_eq!(&rgba[..4], &[0, 0, 0, 0]);
         assert_eq!(&rgba[4..8], &[20, 40, 60, 128]);
         assert_eq!(&rgba[8..12], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn decoded_frame_to_pixel_buffer_converts_nv12_and_clones_rgba8() {
+        use viewer_core::media::SessionId;
+
+        let color = info(ColorMatrix::Bt709, ColorRange::Tv);
+        // 2x2 NV12: Y = [16, 235, 16, 235], UV = [128, 128]
+        let nv12 = DecodedVideoFrame::new_nv12(
+            SessionId::new(3),
+            0,
+            0,
+            2,
+            2,
+            vec![16, 235, 16, 235, 128, 128],
+        )
+        .unwrap();
+        let converted = decoded_frame_to_pixel_buffer(&nv12, &color).unwrap();
+        assert_eq!((converted.width, converted.height), (2, 2));
+        assert_eq!(&converted.rgba8[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&converted.rgba8[4..8], &[255, 255, 255, 255]);
+
+        let rgba =
+            DecodedVideoFrame::new(SessionId::new(3), 1, 0, 1, 1, vec![12, 34, 56, 200]).unwrap();
+        let copied = decoded_frame_to_pixel_buffer(&rgba, &color).unwrap();
+        assert_eq!(copied.rgba8, vec![12, 34, 56, 200]);
     }
 }

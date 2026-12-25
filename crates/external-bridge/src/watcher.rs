@@ -75,6 +75,13 @@ impl FileChangeWatcher {
         self.watch_with_mode(path, mode)
     }
 
+    /// Watches `path` non-recursively (only direct entries inside a directory).
+    /// Avoids expensive OS subtree watches (`bWatchSubtree = TRUE`) when only
+    /// files in the immediate folder matter.
+    pub fn watch_non_recursive(&mut self, path: &Path) -> Result<()> {
+        self.watch_with_mode(path, RecursiveMode::NonRecursive)
+    }
+
     /// Watches `path` with an explicit [`RecursiveMode`].
     pub fn watch_with_mode(&mut self, path: &Path, mode: RecursiveMode) -> Result<()> {
         if path.as_os_str().is_empty() {

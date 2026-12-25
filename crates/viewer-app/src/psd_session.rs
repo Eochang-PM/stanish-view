@@ -38,14 +38,26 @@ use viewer_core::media::PixelBuffer;
 /// Media file extensions recognized when scanning a folder for
 /// navigation (compared ASCII-case-insensitively).
 pub const MEDIA_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tga", "tif", "tiff", "psd", "mp4", "mov", "m4v",
-    "mkv", "webm", "avi",
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tga", "tif", "tiff", "psd", "clip", "mp4", "mov",
+    "m4v", "mkv", "webm", "avi",
 ];
 
 /// True when `path` carries a `psd` extension (ASCII case-insensitive).
 pub fn is_psd_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("psd"))
+}
+
+/// True when `path` carries a `clip` (CLIP STUDIO PAINT) extension (ASCII case-insensitive).
+pub fn is_clip_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("clip"))
+}
+
+/// True when `path` is a layered raster document supported by the Stage 1 + Stage 2
+/// preview/layer pipeline (`.psd` or `.clip`).
+pub fn is_layered_image_path(path: &Path) -> bool {
+    is_psd_path(path) || is_clip_path(path)
 }
 
 /// Scans the folder containing `current_path` (non-recursive) for
@@ -75,20 +87,26 @@ pub fn scan_media_folder(current_path: &Path) -> Result<FolderIndex> {
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(parent)? {
         let entry = entry?;
-        // Only regular files count; symlinks, directories, and other
-        // entry types are skipped (entry errors propagate).
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let is_media = path.extension().is_some_and(|extension| {
+        // Filter by extension on the bare file name BEFORE calling
+        // `entry.path()` or `entry.file_type()` so non-media files avoid
+        // `PathBuf` allocations and metadata checks in large NAS folders.
+        let file_name = entry.file_name();
+        let name_path = Path::new(&file_name);
+        let is_media = name_path.extension().is_some_and(|extension| {
             MEDIA_EXTENSIONS
                 .iter()
                 .any(|media| extension.eq_ignore_ascii_case(media))
         });
-        if is_media && crate::video_session::is_video_path(&path) == target_is_video {
-            paths.push(path);
+        if !is_media || crate::video_session::is_video_path(name_path) != target_is_video {
+            continue;
         }
+        // Only regular files count; symlinks, directories, and other
+        // entry types are skipped. On Windows `DirEntry::file_type()` reads
+        // attributes straight from `WIN32_FIND_DATAW` (zero per-file SMB RPC).
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        paths.push(entry.path());
     }
     let mut index = FolderIndex::new(paths);
     index.select(current_path);
@@ -331,7 +349,7 @@ impl PsdSessionState {
         let buffer = self
             .original_composite
             .as_ref()
-            .map(|image| image.buffer.clone());
+            .map(|image| (*image.buffer).clone());
         if let Some(buffer) = buffer.clone() {
             document.composite_preview = Some(buffer);
         }
@@ -759,11 +777,11 @@ mod tests {
     /// tests.
     fn decoded(rgba8: Vec<u8>) -> DecodedImage {
         DecodedImage {
-            buffer: PixelBuffer {
+            buffer: std::sync::Arc::new(PixelBuffer {
                 width: 1,
                 height: 1,
                 rgba8,
-            },
+            }),
             color: viewer_core::color::ColorMetadata::default(),
             source_format: "psd".to_owned(),
             has_icc_profile: false,

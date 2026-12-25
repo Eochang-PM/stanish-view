@@ -730,9 +730,11 @@ fn map_color_space(value: Option<&Value>, width: u32, height: u32) -> ColorMatri
     }
 }
 
-fn map_color_range(value: Option<&Value>) -> ColorRange {
+fn map_color_range(value: Option<&Value>, pixel_format: &str) -> ColorRange {
     match field_as_string(value).as_deref() {
-        Some("pc") => ColorRange::Pc,
+        Some("pc") | Some("jpeg") => ColorRange::Pc,
+        Some("tv") | Some("mpeg") => ColorRange::Tv,
+        _ if pixel_format.to_ascii_lowercase().starts_with("yuvj") => ColorRange::Pc,
         _ => ColorRange::Tv,
     }
 }
@@ -768,7 +770,7 @@ fn parse_stream_metadata_with_fallback(
     let info = VideoStreamInfo::new(width, height, fps, total_frames, duration_ns, pixel_format)?;
     let color = VideoColorInfo {
         matrix: map_color_space(stream.get("color_space"), width, height),
-        range: map_color_range(stream.get("color_range")),
+        range: map_color_range(stream.get("color_range"), &info.pixel_format),
         transfer: map_color_transfer(stream.get("color_transfer")),
         alpha: viewer_core::color::AlphaMode::Straight,
         rotation: VideoRotation::from_degrees(extract_rotation(stream)),
@@ -832,17 +834,24 @@ fn parse_ffprobe_probe_json(json: &str) -> Result<(VideoStreamInfo, VideoColorIn
 }
 
 /// ffprobe arguments for the header-only fast probe: first video stream,
-/// capped probing (`-probesize 5M -analyzeduration 2000000`), stream
-/// metadata plus `stream_side_data=rotation` and `format=duration`,
-/// JSON output.
+/// lean probe caps (`-probesize 1M -analyzeduration 1000000`) to avoid multi-MB
+/// network reads on SMB/NAS, stream metadata plus `stream_side_data=rotation`
+/// and `format=duration`, JSON output.
 fn probe_stream_fast_args() -> Vec<&'static str> {
+    probe_stream_fast_args_with_caps("1M", "1000000")
+}
+
+fn probe_stream_fast_args_with_caps(
+    probesize: &'static str,
+    analyzeduration: &'static str,
+) -> Vec<&'static str> {
     vec![
         "-v",
         "error",
         "-probesize",
-        "5M",
+        probesize,
         "-analyzeduration",
-        "2000000",
+        analyzeduration,
         "-select_streams",
         "v:0",
         "-show_entries",
@@ -970,9 +979,20 @@ impl FfmpegProcessBackend {
         &self,
         path: &Path,
     ) -> Result<(VideoStreamInfo, VideoColorInfo)> {
-        let args = probe_stream_fast_args();
-        let stream_json = self.run_ffprobe(&args, path)?;
-        parse_ffprobe_probe_json(&stream_json)
+        let fast_args = probe_stream_fast_args();
+        match self
+            .run_ffprobe(&fast_args, path)
+            .and_then(|json| parse_ffprobe_probe_json(&json))
+        {
+            Ok(parsed) => Ok(parsed),
+            Err(_) => {
+                // Retry once with wider caps for exotic containers whose header
+                // or stream parameters sit deeper in the file.
+                let relaxed_args = probe_stream_fast_args_with_caps("5M", "2000000");
+                let stream_json = self.run_ffprobe(&relaxed_args, path)?;
+                parse_ffprobe_probe_json(&stream_json)
+            }
+        }
     }
 
     fn lock_cache(&self) -> MutexGuard<'_, HashMap<PathBuf, Arc<IndexedVideoStream>>> {
@@ -1359,8 +1379,8 @@ mod tests {
         let show = args.iter().position(|arg| *arg == "-show_entries").unwrap();
         let of = args.iter().position(|arg| *arg == "-of").unwrap();
         assert!(probesize < select && analyzed < select && select < show && show < of);
-        assert_eq!(args[probesize + 1], "5M");
-        assert_eq!(args[analyzed + 1], "2000000");
+        assert_eq!(args[probesize + 1], "1M");
+        assert_eq!(args[analyzed + 1], "1000000");
         assert_eq!(args[select + 1], "v:0");
         assert_eq!(args[of + 1], "json");
         let entries = args[show + 1];
@@ -1380,6 +1400,14 @@ mod tests {
         assert_eq!(info.duration_ns, Some(4_000_000_000));
         assert_eq!(info.total_frames, Some(100));
         assert_eq!(color.rotation, VideoRotation::Deg0);
+        assert_eq!(color.range, ColorRange::Tv);
+    }
+
+    #[test]
+    fn probe_json_infers_pc_range_for_yuvj_pixel_formats() {
+        let json = r#"{"streams":[{"width":1920,"height":1080,"r_frame_rate":"30/1","avg_frame_rate":"30/1","nb_frames":"90","duration":"3.0","pix_fmt":"yuvj420p"}]}"#;
+        let (_info, color) = parse_ffprobe_probe_json(json).unwrap();
+        assert_eq!(color.range, ColorRange::Pc);
     }
 
     #[test]

@@ -11,16 +11,15 @@ pub const DEFAULT_PREFETCH_MARGIN_FRAMES: usize = 20;
 const MIB: usize = 1024 * 1024;
 
 /// Resolves the configured ring-buffer budget in bytes.
+///
+/// Tuned for lean studio RAM (~150-250 MB total at 1080p NV12) while keeping
+/// enough lookahead and keep-behind frames for smooth playback and instant
+/// frame-by-frame stepping.
 pub fn resolve_budget_bytes(profile: HardwareProfilePref, override_mb: Option<usize>) -> usize {
     if let Some(megabytes) = override_mb {
-        return megabytes.clamp(16, 4096) * MIB;
+        return megabytes.clamp(8, 4096) * MIB;
     }
-    match profile {
-        HardwareProfilePref::Safe => 128 * MIB,
-        HardwareProfilePref::Eco => 256 * MIB,
-        HardwareProfilePref::Auto => 512 * MIB,
-        HardwareProfilePref::Performance => 1024 * MIB,
-    }
+    profile.tuning().video_ring_budget_mb * MIB
 }
 
 /// An ascending frame-index cache with byte-budget eviction.
@@ -44,7 +43,7 @@ impl GopRingBuffer {
     }
 
     fn frame_bytes(frame: &DecodedVideoFrame) -> usize {
-        frame.rgba8.len()
+        frame.byte_len()
     }
 
     fn continuous_len(&self) -> Option<u64> {
@@ -242,23 +241,23 @@ mod tests {
     fn budget_defaults_and_override_clamping() {
         assert_eq!(
             resolve_budget_bytes(HardwareProfilePref::Safe, None),
-            128 * MIB
+            24 * MIB
         );
         assert_eq!(
             resolve_budget_bytes(HardwareProfilePref::Eco, None),
-            256 * MIB
+            36 * MIB
         );
         assert_eq!(
             resolve_budget_bytes(HardwareProfilePref::Auto, None),
-            512 * MIB
+            48 * MIB
         );
         assert_eq!(
             resolve_budget_bytes(HardwareProfilePref::Performance, None),
-            1024 * MIB
+            96 * MIB
         );
         assert_eq!(
             resolve_budget_bytes(HardwareProfilePref::Auto, Some(0)),
-            16 * MIB
+            8 * MIB
         );
         assert_eq!(
             resolve_budget_bytes(HardwareProfilePref::Auto, Some(8192)),

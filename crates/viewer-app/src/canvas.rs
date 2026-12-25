@@ -24,6 +24,177 @@ pub fn texture_options(mode: ScaleFilterMode, zoom: f32) -> TextureOptions {
     }
 }
 
+/// Physical screen pixels per source image pixel, accounting for fit-to-window
+/// scaling, manual zoom, and HiDPI `pixels_per_point`.
+pub fn effective_display_scale(
+    viewport: Rect,
+    image_size: (u32, u32),
+    zoom: f32,
+    fit_to_window: bool,
+    pixels_per_point: f32,
+) -> f32 {
+    let (w, h) = image_size;
+    if w == 0 || h == 0 {
+        return (zoom * pixels_per_point).max(0.001);
+    }
+    let fit = if fit_to_window && viewport.width() > 0.0 && viewport.height() > 0.0 {
+        (viewport.width() / w as f32).min(viewport.height() / h as f32)
+    } else {
+        1.0
+    };
+    (fit * zoom * pixels_per_point.max(0.5)).max(0.001)
+}
+
+/// Progressive blend factor `[0.0, 1.0]` for `Auto` interpolation as the user
+/// zooms in: `0.0` (pure smooth) at `<= 1.0x`, smoothly sharpening on a
+/// logarithmic curve between `1.0x` and `4.0x`, and `1.0` (pure crisp nearest
+/// pixels) at `>= 4.0x`.
+pub fn auto_pixel_blend(effective_scale: f32) -> f32 {
+    const FULL_PIXEL_SCALE: f32 = 4.0;
+    if !effective_scale.is_finite() || effective_scale <= 1.0 {
+        return 0.0;
+    }
+    if effective_scale >= FULL_PIXEL_SCALE {
+        return 1.0;
+    }
+    (effective_scale.ln() / FULL_PIXEL_SCALE.ln()).clamp(0.0, 1.0)
+}
+
+/// Selects the 2x box-filter mipmap level (`0..=max_level`) for zoomed-out
+/// rendering on the software/Glow fallback path. Keeps Mip 0 down to ~54%
+/// scale (`LOD_BIAS = +0.08`) so 70–95% fit views never upscale a half-res mip
+/// and blur fine lines, while still anti-aliasing <=50% downscales cleanly.
+pub fn mip_level_for_scale(effective_scale: f32, max_level: usize) -> usize {
+    const DOWNSCALE_LOD_BIAS: f32 = 0.08;
+    if max_level == 0 || !effective_scale.is_finite() || effective_scale >= 0.56 {
+        return 0;
+    }
+    let level = (-effective_scale.log2() + DOWNSCALE_LOD_BIAS)
+        .floor()
+        .max(0.0) as usize;
+    level.min(max_level)
+}
+
+/// Snaps a logical-point media rectangle onto physical display pixel
+/// boundaries so 1:1 (100%) display aligns source pixels cleanly without
+/// half-pixel resampling blur, and scaled edges stay crisp.
+pub fn snap_rect_to_physical_pixels(
+    rect: Rect,
+    pixels_per_point: f32,
+    image_size: (u32, u32),
+) -> Rect {
+    if !rect.min.x.is_finite()
+        || !rect.min.y.is_finite()
+        || !rect.max.x.is_finite()
+        || !rect.max.y.is_finite()
+    {
+        return rect;
+    }
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let (img_w, img_h) = image_size;
+    let raw_w_px = rect.width() * ppp;
+    let raw_h_px = rect.height() * ppp;
+    let near_actual_size = img_w > 0
+        && img_h > 0
+        && (raw_w_px - img_w as f32).abs() <= 0.75
+        && (raw_h_px - img_h as f32).abs() <= 0.75;
+    if near_actual_size {
+        let size_px = Vec2::new(img_w as f32, img_h as f32);
+        let min_px = (rect.center() * ppp - size_px * 0.5).round();
+        return Rect::from_min_size(
+            Pos2::new(min_px.x / ppp, min_px.y / ppp),
+            Vec2::new(size_px.x / ppp, size_px.y / ppp),
+        );
+    }
+    let min_x = (rect.min.x * ppp).round();
+    let min_y = (rect.min.y * ppp).round();
+    let max_x = (rect.max.x * ppp).round().max(min_x + 1.0);
+    let max_y = (rect.max.y * ppp).round().max(min_y + 1.0);
+    Rect::from_min_max(
+        Pos2::new(min_x / ppp, min_y / ppp),
+        Pos2::new(max_x / ppp, max_y / ppp),
+    )
+}
+
+/// Downsamples an RGBA8 image by 2x using an alpha-weighted box filter so
+/// transparent edges do not pick up dark halos while opaque regions run on a
+/// fast integer average path.
+pub fn downsample_rgba_2x(width: usize, height: usize, rgba: &[u8]) -> (usize, usize, Vec<u8>) {
+    let dst_w = (width / 2).max(1);
+    let dst_h = (height / 2).max(1);
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return (dst_w, dst_h, out);
+    }
+    for dy in 0..dst_h {
+        let sy0 = dy * 2;
+        let sy1 = (sy0 + 1).min(height - 1);
+        let row0 = sy0 * width * 4;
+        let row1 = sy1 * width * 4;
+        let dst_row = dy * dst_w * 4;
+        for dx in 0..dst_w {
+            let sx0 = dx * 2;
+            let sx1 = (sx0 + 1).min(width - 1);
+            let i00 = row0 + sx0 * 4;
+            let i10 = row0 + sx1 * 4;
+            let i01 = row1 + sx0 * 4;
+            let i11 = row1 + sx1 * 4;
+            let a00 = u32::from(rgba[i00 + 3]);
+            let a10 = u32::from(rgba[i10 + 3]);
+            let a01 = u32::from(rgba[i01 + 3]);
+            let a11 = u32::from(rgba[i11 + 3]);
+            let a_sum = a00 + a10 + a01 + a11;
+            let o = dst_row + dx * 4;
+            if a_sum == 0 {
+                continue;
+            } else if a_sum == 1020 {
+                out[o] = ((u32::from(rgba[i00])
+                    + u32::from(rgba[i10])
+                    + u32::from(rgba[i01])
+                    + u32::from(rgba[i11])
+                    + 2)
+                    >> 2) as u8;
+                out[o + 1] = ((u32::from(rgba[i00 + 1])
+                    + u32::from(rgba[i10 + 1])
+                    + u32::from(rgba[i01 + 1])
+                    + u32::from(rgba[i11 + 1])
+                    + 2)
+                    >> 2) as u8;
+                out[o + 2] = ((u32::from(rgba[i00 + 2])
+                    + u32::from(rgba[i10 + 2])
+                    + u32::from(rgba[i01 + 2])
+                    + u32::from(rgba[i11 + 2])
+                    + 2)
+                    >> 2) as u8;
+                out[o + 3] = 255;
+            } else {
+                let half = a_sum / 2;
+                let r = u32::from(rgba[i00]) * a00
+                    + u32::from(rgba[i10]) * a10
+                    + u32::from(rgba[i01]) * a01
+                    + u32::from(rgba[i11]) * a11;
+                let g = u32::from(rgba[i00 + 1]) * a00
+                    + u32::from(rgba[i10 + 1]) * a10
+                    + u32::from(rgba[i01 + 1]) * a01
+                    + u32::from(rgba[i11 + 1]) * a11;
+                let b = u32::from(rgba[i00 + 2]) * a00
+                    + u32::from(rgba[i10 + 2]) * a10
+                    + u32::from(rgba[i01 + 2]) * a01
+                    + u32::from(rgba[i11 + 2]) * a11;
+                out[o] = ((r + half) / a_sum) as u8;
+                out[o + 1] = ((g + half) / a_sum) as u8;
+                out[o + 2] = ((b + half) / a_sum) as u8;
+                out[o + 3] = ((a_sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    (dst_w, dst_h, out)
+}
+
 pub fn background_color(mode: TransparentBgMode, dark: bool) -> Color32 {
     match mode {
         TransparentBgMode::Checker => Color32::from_gray(if dark { 45 } else { 225 }),
@@ -309,7 +480,7 @@ impl Canvas {
                             let now = Instant::now();
                             let double_click = self.last_click.is_some_and(|last| {
                                 now.checked_duration_since(last)
-                                    .is_some_and(|elapsed| elapsed <= Duration::from_millis(350))
+                                    .is_some_and(|elapsed| elapsed <= Duration::from_millis(500))
                             });
                             if double_click {
                                 result.fullscreen = true;
@@ -445,6 +616,28 @@ impl Canvas {
         image_size: Option<(u32, u32)>,
         video_active: bool,
     ) {
+        self.paint_in_rects_with_overlay(
+            ui,
+            state,
+            texture,
+            None,
+            bg_viewport,
+            media_viewport,
+            image_size,
+            video_active,
+        );
+    }
+
+    /// Paints only the edge-to-edge canvas background (video dark backdrop,
+    /// tiled GPU checkerboard, or solid color) so custom `wgpu` media renderers
+    /// can composite directly on top without duplicating background logic.
+    pub fn paint_canvas_background(
+        &mut self,
+        ui: &mut Ui,
+        state: &ViewerState,
+        bg_viewport: Rect,
+        video_active: bool,
+    ) {
         let dark = ui.visuals().dark_mode;
         if video_active {
             if bg_viewport.width() > 0.0 && bg_viewport.height() > 0.0 {
@@ -472,8 +665,25 @@ impl Canvas {
         } else {
             paint_background(ui.painter(), bg_viewport, state.config.transparent_bg, dark);
         }
+    }
+
+    /// Same as [`Self::paint_in_rects`], plus an optional `(nearest_texture, blend)`
+    /// overlay for progressive smooth-to-pixel zoom transitions in `Auto` mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_in_rects_with_overlay(
+        &mut self,
+        ui: &mut Ui,
+        state: &ViewerState,
+        texture: &TextureHandle,
+        nearest_overlay: Option<(&TextureHandle, f32)>,
+        bg_viewport: Rect,
+        media_viewport: Rect,
+        image_size: Option<(u32, u32)>,
+        video_active: bool,
+    ) {
+        self.paint_canvas_background(ui, state, bg_viewport, video_active);
         if let Some((width, height)) = image_size {
-            let rect = image_rect(
+            let raw_rect = image_rect(
                 media_viewport,
                 width,
                 height,
@@ -481,12 +691,26 @@ impl Canvas {
                 state.pan,
                 state.fit_to_window,
             );
-            ui.painter().with_clip_rect(bg_viewport).image(
-                texture.id(),
-                rect,
-                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
+            let rect = snap_rect_to_physical_pixels(
+                raw_rect,
+                ui.ctx().pixels_per_point(),
+                (width, height),
             );
+            let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+            let painter = ui.painter().with_clip_rect(bg_viewport);
+            match nearest_overlay {
+                Some((nearest_tex, blend)) if blend >= 0.996 => {
+                    painter.image(nearest_tex.id(), rect, uv, Color32::WHITE);
+                }
+                Some((nearest_tex, blend)) if blend > 0.004 => {
+                    painter.image(texture.id(), rect, uv, Color32::WHITE);
+                    let alpha = (blend.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    painter.image(nearest_tex.id(), rect, uv, Color32::from_white_alpha(alpha));
+                }
+                _ => {
+                    painter.image(texture.id(), rect, uv, Color32::WHITE);
+                }
+            }
         }
     }
 }
@@ -507,6 +731,57 @@ mod tests {
     }
 
     #[test]
+    fn auto_pixel_blend_and_mip_levels_scale_progressively() {
+        assert_eq!(auto_pixel_blend(0.5), 0.0);
+        assert_eq!(auto_pixel_blend(1.0), 0.0);
+        let mid = auto_pixel_blend(2.0);
+        assert!((mid - 0.5).abs() < 0.01);
+        assert!(auto_pixel_blend(3.0) > mid);
+        assert_eq!(auto_pixel_blend(4.0), 1.0);
+        assert_eq!(auto_pixel_blend(8.0), 1.0);
+
+        assert_eq!(mip_level_for_scale(1.0, 4), 0);
+        assert_eq!(mip_level_for_scale(0.85, 4), 0);
+        assert_eq!(mip_level_for_scale(0.78, 4), 0);
+        assert_eq!(mip_level_for_scale(0.60, 4), 0);
+        assert_eq!(mip_level_for_scale(0.5, 4), 1);
+        assert_eq!(mip_level_for_scale(0.35, 4), 1);
+        assert_eq!(mip_level_for_scale(0.25, 4), 2);
+        assert_eq!(mip_level_for_scale(0.125, 4), 3);
+        assert_eq!(mip_level_for_scale(0.01, 4), 4);
+    }
+
+    #[test]
+    fn snap_rect_to_physical_pixels_locks_actual_size_and_aligns_edges() {
+        // Fractional 1:1 rectangle locks to exact integer physical pixels.
+        let raw = Rect::from_min_size(Pos2::new(10.37, 20.62), Vec2::new(100.2, 50.1));
+        let snapped = snap_rect_to_physical_pixels(raw, 1.0, (100, 50));
+        assert_eq!(snapped.min.x, snapped.min.x.round());
+        assert_eq!(snapped.min.y, snapped.min.y.round());
+        assert!((snapped.width() - 100.0).abs() < 1e-5);
+        assert!((snapped.height() - 50.0).abs() < 1e-5);
+
+        // HiDPI (1.5x) scaled rectangle aligns both edges onto physical pixels.
+        let scaled = Rect::from_min_size(Pos2::new(5.2, 7.1), Vec2::new(123.3, 61.7));
+        let snapped_hidpi = snap_rect_to_physical_pixels(scaled, 1.5, (1920, 1080));
+        assert!(((snapped_hidpi.min.x * 1.5) - (snapped_hidpi.min.x * 1.5).round()).abs() < 1e-4);
+        assert!(((snapped_hidpi.min.y * 1.5) - (snapped_hidpi.min.y * 1.5).round()).abs() < 1e-4);
+        assert!(((snapped_hidpi.max.x * 1.5) - (snapped_hidpi.max.x * 1.5).round()).abs() < 1e-4);
+        assert!(((snapped_hidpi.max.y * 1.5) - (snapped_hidpi.max.y * 1.5).round()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn downsample_rgba_2x_preserves_opaque_and_transparent_edges() {
+        // 2x2: one opaque white pixel + three fully transparent black pixels.
+        let src = [255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (w, h, dst) = downsample_rgba_2x(2, 2, &src);
+        assert_eq!((w, h), (1, 1));
+        // Alpha-weighted RGB stays pure white (255,255,255) instead of dark-fringed gray.
+        assert_eq!(&dst[..3], &[255, 255, 255]);
+        assert_eq!(dst[3], 64);
+    }
+
+    #[test]
     fn image_rect_centers_and_pans() {
         let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0));
         let rect = image_rect(viewport, 100, 50, 1.0, [10.0, 0.0], true);
@@ -520,11 +795,11 @@ mod tests {
         let anchor = Pos2::new(100.0, 120.0);
         let mut state = ViewerState {
             current_image: Some(DecodedImage {
-                buffer: PixelBuffer {
+                buffer: std::sync::Arc::new(PixelBuffer {
                     width: 6000,
                     height: 4000,
                     rgba8: Vec::new(),
-                },
+                }),
                 color: ColorMetadata::default(),
                 source_format: "psd".to_owned(),
                 has_icc_profile: false,

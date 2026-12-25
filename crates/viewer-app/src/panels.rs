@@ -1157,12 +1157,21 @@ fn render_annotation_bar_inner(
                 session.style.stroke_width = next;
                 actions.push(AnnotationPanelAction::SetStrokeWidth(next));
             }
-            ui.label(
-                RichText::new(format!("{:.1}", session.style.stroke_width))
-                    .size(11.0)
-                    .monospace()
-                    .color(tokens.text_muted),
-            );
+            let mut width_val = session.style.stroke_width;
+            let drag = ui
+                .add(
+                    egui::DragValue::new(&mut width_val)
+                        .range(STROKE_WIDTH_MIN..=STROKE_WIDTH_MAX)
+                        .speed(0.1)
+                        .max_decimals(1)
+                        .suffix("px"),
+                )
+                .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            if drag.changed() {
+                let next = clamp_stroke_width(width_val);
+                session.style.stroke_width = next;
+                actions.push(AnnotationPanelAction::SetStrokeWidth(next));
+            }
         }
         theme::island_divider(ui, tokens);
         ui.add_enabled_ui(session.history.can_undo(), |ui| {

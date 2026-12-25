@@ -11,19 +11,24 @@ static SOURCE_HAN_SANS_JP: &[u8] = include_bytes!("../assets/fonts/SourceHanSans
 /// Family name registered for the embedded Source Han Sans JP Regular face.
 pub const SOURCE_HAN_SANS_JP_FAMILY: &str = "source_han_sans_jp";
 
-/// Builds the egui font definitions: the built-in defaults plus the embedded
-/// Source Han Sans JP Regular as the first (primary) proportional font and as
-/// a monospace fallback, so Japanese glyphs never depend on system fonts.
+/// Builds the egui font definitions: the embedded Source Han Sans JP Regular
+/// as the primary proportional font and monospace fallback, while pruning the
+/// redundant default `Ubuntu-Light` face (covered by Source Han Sans JP) to
+/// trim font-parser RAM and startup time. `Hack` (monospace) and the symbol/
+/// emoji fallbacks remain intact.
 pub fn build_font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
+    fonts.font_data.remove("Ubuntu-Light");
     fonts.font_data.insert(
         SOURCE_HAN_SANS_JP_FAMILY.to_owned(),
         std::sync::Arc::new(FontData::from_static(SOURCE_HAN_SANS_JP)),
     );
     if let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional) {
+        proportional.retain(|name| name != "Ubuntu-Light");
         proportional.insert(0, SOURCE_HAN_SANS_JP_FAMILY.to_owned());
     }
     if let Some(monospace) = fonts.families.get_mut(&FontFamily::Monospace) {
+        monospace.retain(|name| name != "Ubuntu-Light");
         monospace.push(SOURCE_HAN_SANS_JP_FAMILY.to_owned());
     }
     fonts
@@ -533,8 +538,6 @@ pub enum StudioIcon {
     FolderOpen,
     ZoomOut,
     ZoomIn,
-    SmoothInterp,
-    PixelInterp,
     BgChecker,
     BgWhite,
     BgBlack,
@@ -618,39 +621,6 @@ fn paint_studio_icon(
         StudioIcon::ZoomIn => {
             painter.line_segment([egui::pos2(c.x - 4.5, c.y), egui::pos2(c.x + 4.5, c.y)], s);
             painter.line_segment([egui::pos2(c.x, c.y - 4.5), egui::pos2(c.x, c.y + 4.5)], s);
-        }
-        StudioIcon::SmoothInterp => {
-            // Smooth S-curve representing bilinear/smooth filtering.
-            let pts = vec![
-                egui::pos2(c.x - 6.0, c.y + 4.2),
-                egui::pos2(c.x - 3.0, c.y + 3.6),
-                egui::pos2(c.x - 0.8, c.y + 0.8),
-                egui::pos2(c.x + 0.8, c.y - 0.8),
-                egui::pos2(c.x + 3.0, c.y - 3.6),
-                egui::pos2(c.x + 6.0, c.y - 4.2),
-            ];
-            painter.add(egui::Shape::line(pts, s));
-        }
-        StudioIcon::PixelInterp => {
-            // Crisp 2x2 pixel grid representing nearest-neighbor mode.
-            let box_r = 2.4_f32;
-            let gap = 1.6_f32;
-            for (dx, dy, filled) in [
-                (-gap - box_r * 0.5, -gap - box_r * 0.5, true),
-                (gap + box_r * 0.5, -gap - box_r * 0.5, false),
-                (-gap - box_r * 0.5, gap + box_r * 0.5, false),
-                (gap + box_r * 0.5, gap + box_r * 0.5, true),
-            ] {
-                let r = egui::Rect::from_center_size(
-                    egui::pos2(c.x + dx, c.y + dy),
-                    Vec2::splat(box_r * 2.0),
-                );
-                if filled {
-                    painter.rect_filled(r, 0.5, fg);
-                } else {
-                    painter.rect_stroke(r, 0.5, thin, egui::StrokeKind::Inside);
-                }
-            }
         }
         StudioIcon::BgChecker => {
             let outer = egui::Rect::from_center_size(c, Vec2::splat(12.0));

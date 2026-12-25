@@ -10,6 +10,8 @@ flate2 = "1"
 rayon = "1"
 thiserror = "2"
 encoding_rs = "0.8"
+clipfile = { version = "1.2", features = ["raster", "image"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [dev-dependencies]
 tempfile = "3"

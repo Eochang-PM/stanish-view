@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use viewer_core::config::{AppConfig, HardwareProfilePref};
+use viewer_core::config::AppConfig;
 use viewer_core::error::{MediaError, Result};
 use viewer_core::media::SessionId;
 
@@ -66,6 +66,17 @@ impl Cache {
         }
     }
 
+    fn retain_only(&mut self, keep: Option<&Path>) {
+        match keep {
+            Some(keep_path) => {
+                self.entries.retain(|path, _| path.as_path() == keep_path);
+                self.entries.shrink_to_fit();
+                self.total_bytes = self.entries.values().map(|e| e.byte_size).sum();
+            }
+            None => self.clear(),
+        }
+    }
+
     fn insert(&mut self, path: PathBuf, image: DecodedImage) {
         let byte_size = image.buffer.rgba8.len();
         if let Some(previous) = self.entries.remove(&path) {
@@ -103,27 +114,13 @@ fn cache_budget_bytes(config: &AppConfig) -> usize {
     if let Some(megabytes) = config.ring_buffer_budget_mb {
         return megabytes.saturating_mul(1024 * 1024);
     }
-    match config.hardware_profile {
-        HardwareProfilePref::Eco => 128 * 1024 * 1024,
-        HardwareProfilePref::Performance => 512 * 1024 * 1024,
-        HardwareProfilePref::Safe => 64 * 1024 * 1024,
-        HardwareProfilePref::Auto => 128 * 1024 * 1024,
-    }
+    config.hardware_profile.tuning().image_cache_budget_mb * 1024 * 1024
 }
 
 fn thread_count(config: &AppConfig) -> usize {
-    match config.hardware_profile {
-        HardwareProfilePref::Eco => {
-            let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            cores.saturating_sub(1).clamp(1, 4)
-        }
-        HardwareProfilePref::Safe => 1,
-        HardwareProfilePref::Performance | HardwareProfilePref::Auto => {
-            std::thread::available_parallelism()
-                .map_or(1, std::num::NonZeroUsize::get)
-                .max(1)
-        }
-    }
+    let max_threads = config.hardware_profile.tuning().image_loader_max_threads;
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    cores.clamp(1, max_threads.max(1))
 }
 
 fn lock_cache(cache: &Mutex<Cache>) -> MutexGuard<'_, Cache> {
@@ -240,25 +237,75 @@ impl AsyncImageLoader {
 
     /// Warms the cache for neighboring paths without emitting UI results.
     pub fn prefetch_neighbors(&self, paths: &[PathBuf]) {
-        if self.is_shutdown() {
+        self.prefetch_neighbors_for_session(None, paths, false);
+    }
+
+    /// Session-guarded neighbor prefetch. When `session_id` is provided,
+    /// tasks bail out before opening files if the user has already navigated
+    /// away. When `sequential` is true (network/removable drives), neighbors
+    /// are decoded one-by-one on a single worker task to avoid parallel random
+    /// I/O thrashing over SMB/NAS or HDD.
+    pub fn prefetch_neighbors_for_session(
+        &self,
+        session_id: Option<SessionId>,
+        paths: &[PathBuf],
+        sequential: bool,
+    ) {
+        if self.is_shutdown() || paths.is_empty() {
             return;
         }
-        for path in paths {
-            let path = path.clone();
-            if path.as_os_str().is_empty() {
-                continue;
-            }
+        let filtered: Vec<PathBuf> = paths
+            .iter()
+            .filter(|path| !path.as_os_str().is_empty())
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        if sequential {
             let cache = Arc::clone(&self.cache);
             let shutdown = Arc::clone(&self.shutdown);
+            let next_session = Arc::clone(&self.next_session);
+            self.pool.spawn(move || {
+                for path in filtered {
+                    if shutdown.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if session_id.is_some_and(|sid| !Self::is_current(&next_session, sid)) {
+                        return;
+                    }
+                    if lock_cache(&cache).contains(&path) {
+                        continue;
+                    }
+                    if let Ok(image) = decode_file(&path) {
+                        if !shutdown.load(Ordering::SeqCst)
+                            && session_id.is_none_or(|sid| Self::is_current(&next_session, sid))
+                        {
+                            lock_cache(&cache).insert(path, image);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        for path in filtered {
+            let cache = Arc::clone(&self.cache);
+            let shutdown = Arc::clone(&self.shutdown);
+            let next_session = Arc::clone(&self.next_session);
             self.pool.spawn(move || {
                 if shutdown.load(Ordering::SeqCst) {
+                    return;
+                }
+                if session_id.is_some_and(|sid| !Self::is_current(&next_session, sid)) {
                     return;
                 }
                 if lock_cache(&cache).contains(&path) {
                     return;
                 }
                 if let Ok(image) = decode_file(&path) {
-                    if !shutdown.load(Ordering::SeqCst) {
+                    if !shutdown.load(Ordering::SeqCst)
+                        && session_id.is_none_or(|sid| Self::is_current(&next_session, sid))
+                    {
                         lock_cache(&cache).insert(path, image);
                     }
                 }
@@ -299,6 +346,12 @@ impl AsyncImageLoader {
         lock_cache(&self.cache).clear();
     }
 
+    /// Drops all cached still images except `keep` (the currently displayed
+    /// image) to trim background RAM on window minimize or prolonged idle.
+    pub fn retain_only(&self, keep: Option<&Path>) {
+        lock_cache(&self.cache).retain_only(keep);
+    }
+
     pub fn cache_len(&self) -> usize {
         lock_cache(&self.cache).entries.len()
     }
@@ -337,6 +390,7 @@ impl Drop for AsyncImageLoader {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
+    use viewer_core::config::HardwareProfilePref;
 
     fn write_png(path: &Path, width: u32, height: u32) {
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
@@ -355,15 +409,24 @@ mod tests {
     #[test]
     fn cache_budget_by_hardware_profile_and_override() {
         let eco = AsyncImageLoader::new(&config_with(HardwareProfilePref::Eco, None)).unwrap();
-        assert_eq!(eco.cache_budget_bytes(), 128 * 1024 * 1024);
+        assert_eq!(eco.cache_budget_bytes(), 40 * 1024 * 1024);
+        let auto = AsyncImageLoader::new(&config_with(HardwareProfilePref::Auto, None)).unwrap();
+        assert_eq!(auto.cache_budget_bytes(), 64 * 1024 * 1024);
         let perf =
             AsyncImageLoader::new(&config_with(HardwareProfilePref::Performance, None)).unwrap();
-        assert_eq!(perf.cache_budget_bytes(), 512 * 1024 * 1024);
+        assert_eq!(perf.cache_budget_bytes(), 128 * 1024 * 1024);
         let safe = AsyncImageLoader::new(&config_with(HardwareProfilePref::Safe, None)).unwrap();
-        assert_eq!(safe.cache_budget_bytes(), 64 * 1024 * 1024);
+        assert_eq!(safe.cache_budget_bytes(), 24 * 1024 * 1024);
         let overridden =
             AsyncImageLoader::new(&config_with(HardwareProfilePref::Performance, Some(7))).unwrap();
         assert_eq!(overridden.cache_budget_bytes(), 7 * 1024 * 1024);
+        assert_eq!(
+            thread_count(&config_with(HardwareProfilePref::Safe, None)),
+            1
+        );
+        assert!(thread_count(&config_with(HardwareProfilePref::Eco, None)) <= 2);
+        assert!(thread_count(&config_with(HardwareProfilePref::Auto, None)) <= 4);
+        assert!(thread_count(&config_with(HardwareProfilePref::Performance, None)) <= 8);
     }
 
     #[test]
@@ -442,7 +505,9 @@ mod tests {
     fn cache_budget_clamps_oversized_entries() {
         let mut cache = Cache::new(3);
         let image = DecodedImage {
-            buffer: viewer_core::media::PixelBuffer::new(1, 1, vec![1, 2, 3, 255]).unwrap(),
+            buffer: Arc::new(
+                viewer_core::media::PixelBuffer::new(1, 1, vec![1, 2, 3, 255]).unwrap(),
+            ),
             color: viewer_core::color::ColorMetadata::default(),
             source_format: "png".into(),
             has_icc_profile: false,
@@ -458,7 +523,9 @@ mod tests {
         let mut cache = Cache::new(4);
         for name in ["a.png", "b.png"] {
             let image = DecodedImage {
-                buffer: viewer_core::media::PixelBuffer::new(1, 1, vec![1, 2, 3, 255]).unwrap(),
+                buffer: Arc::new(
+                    viewer_core::media::PixelBuffer::new(1, 1, vec![1, 2, 3, 255]).unwrap(),
+                ),
                 color: viewer_core::color::ColorMetadata::default(),
                 source_format: "png".into(),
                 has_icc_profile: false,
@@ -488,5 +555,34 @@ mod tests {
         loader.clear_cache();
         assert_eq!(loader.cache_len(), 0);
         assert_eq!(loader.cache_total_bytes(), 0);
+    }
+
+    #[test]
+    fn prefetch_neighbors_for_session_skips_stale_and_runs_sequential() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.png");
+        let second = dir.path().join("b.png");
+        write_png(&first, 2, 2);
+        write_png(&second, 2, 2);
+        let loader = AsyncImageLoader::new(&AppConfig::default()).unwrap();
+        let stale = loader.next_session_id();
+        let current = loader.next_session_id();
+        // Stale session prefetch must not populate cache.
+        loader.prefetch_neighbors_for_session(Some(stale), std::slice::from_ref(&first), true);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(loader.cache_len(), 0);
+        // Current session sequential prefetch warms both files cleanly.
+        loader.prefetch_neighbors_for_session(
+            Some(current),
+            &[first.clone(), second.clone()],
+            true,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && loader.cache_len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(loader.cache_len(), 2);
+        assert!(loader.cached(&first).is_some());
+        assert!(loader.cached(&second).is_some());
     }
 }

@@ -188,6 +188,16 @@ impl CommandRegistry {
         self.binding_index.insert(key, id.clone());
         Ok(())
     }
+
+    /// Rebuilds the registry from built-in defaults and applies user overrides
+    /// (ignoring invalid or conflicting entries so startup/import never fails).
+    pub fn from_defaults_with_overrides(overrides: &BTreeMap<String, String>) -> Self {
+        let mut registry = Self::default();
+        for (id, binding) in overrides {
+            let _ = registry.set_user_binding(&CommandId::new(id.as_str()), binding);
+        }
+        registry
+    }
 }
 
 impl Default for CommandRegistry {
@@ -287,10 +297,106 @@ pub fn default_mpc_be_commands() -> Vec<CommandMeta> {
             "Tab",
         ),
         CommandMeta::new(
+            CommandId::new("mpc-be.layers_panel"),
+            "Toggle layers panel",
+            "view",
+            "L",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.zoom_fit"),
+            "Fit to window",
+            "view",
+            "Ctrl+0",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.zoom_actual"),
+            "Actual size (100%)",
+            "view",
+            "Ctrl+1",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.next_file"),
+            "Next file",
+            "playback",
+            "PageDown",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.prev_file"),
+            "Previous file",
+            "playback",
+            "PageUp",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.pen_tool"),
+            "Pen / Brush tool",
+            "annotation",
+            "B",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.eraser_tool"),
+            "Eraser tool",
+            "annotation",
+            "E",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.text_tool"),
+            "Text tool",
+            "annotation",
+            "T",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.brush_smaller"),
+            "Decrease brush size",
+            "annotation",
+            "[",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.brush_larger"),
+            "Increase brush size",
+            "annotation",
+            "]",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.toggle_annotations"),
+            "Show/hide annotations",
+            "annotation",
+            "H",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.undo"),
+            "Undo annotation",
+            "annotation",
+            "Ctrl+Z",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.redo"),
+            "Redo annotation",
+            "annotation",
+            "Ctrl+Shift+Z",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.export_psd"),
+            "Export PSD (Save As)",
+            "export",
+            "Ctrl+S",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.export_png"),
+            "Export PNG (Save As)",
+            "export",
+            "Ctrl+Alt+S",
+        ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.quick_screenshot"),
+            "Quick screenshot (PNG)",
+            "export",
+            "Alt+I",
+        ),
+        CommandMeta::new(
             CommandId::new("mpc-be.external_app"),
             "Launch external app",
             "external",
-            "E",
+            "Shift+E",
         ),
         CommandMeta::new(
             CommandId::new("mpc-be.copy_image"),
@@ -304,18 +410,6 @@ pub fn default_mpc_be_commands() -> Vec<CommandMeta> {
             "clipboard",
             "Ctrl+Shift+C",
         ),
-        CommandMeta::new(
-            CommandId::new("mpc-be.pen_tool"),
-            "Pen annotation tool",
-            "annotation",
-            "P",
-        ),
-        CommandMeta::new(
-            CommandId::new("mpc-be.text_tool"),
-            "Text annotation tool",
-            "annotation",
-            "T",
-        ),
     ]
 }
 
@@ -327,7 +421,7 @@ mod tests {
     fn default_registry_contains_mpc_be_baseline() {
         let registry = CommandRegistry::default();
         assert_eq!(registry.commands().len(), default_mpc_be_commands().len());
-        assert_eq!(registry.commands().len(), 19);
+        assert_eq!(registry.commands().len(), 33);
 
         assert_eq!(
             registry.find_by_binding("Space").map(|m| m.id.clone()),
@@ -386,7 +480,7 @@ mod tests {
             Some(CommandId::new("mpc-be.details_panel"))
         );
         assert_eq!(
-            registry.find_by_binding("E").map(|m| m.id.clone()),
+            registry.find_by_binding("Shift+E").map(|m| m.id.clone()),
             Some(CommandId::new("mpc-be.external_app"))
         );
         assert_eq!(
@@ -396,8 +490,12 @@ mod tests {
             Some(CommandId::new("mpc-be.copy_files"))
         );
         assert_eq!(
-            registry.find_by_binding("P").map(|m| m.id.clone()),
+            registry.find_by_binding("B").map(|m| m.id.clone()),
             Some(CommandId::new("mpc-be.pen_tool"))
+        );
+        assert_eq!(
+            registry.find_by_binding("E").map(|m| m.id.clone()),
+            Some(CommandId::new("mpc-be.eraser_tool"))
         );
         assert_eq!(
             registry.find_by_binding("T").map(|m| m.id.clone()),
