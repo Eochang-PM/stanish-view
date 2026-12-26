@@ -6581,7 +6581,7 @@ impl StudioViewer {
                                 UiLanguage::En => "In Finder, select a file → Get Info → Open with → Change All to set as default app.",
                             })
                             .size(11.0)
-                            .color(tokens.text_secondary),
+                            .color(tokens.text_muted),
                         );
                         ui.add_space(8.0);
                         ui.strong(
