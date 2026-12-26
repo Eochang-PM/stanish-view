@@ -63,5 +63,9 @@ GitHub の **Releases** ページから、お使いの OS に合ったファイ�
 
 ## ライセンス
 
-**MIT License** で公開しています（詳細は [LICENSE](LICENSE) / [NOTICE](NOTICE) を参照）。  
-動画デコードには FFmpeg（LGPL v2.1+）をランタイム連携で利用しています。
+本プロジェクトは **MIT License** で公開しています（詳細は [LICENSE](LICENSE) / [NOTICE](NOTICE) を参照）。
+
+- **PSD 実装**: `storytold/photocraft`（MIT / Apache-2.0）を参照しています。
+- **CLIP 読み込み**: `clipfile` を利用しています。
+- **フォント**: Source Han Sans JP（SIL Open Font License 1.1）を同梱しています。
+- **動画デコード**: FFmpeg（LGPL v2.1+）をランタイム連携で動的に利用しています（Windows のアプリ内セットアップでは BtbN LGPL 共有ビルドを取得）。
