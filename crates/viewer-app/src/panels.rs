@@ -1506,7 +1506,34 @@ fn render_layers_tab(
     actions: &mut Vec<LayerPanelAction>,
 ) {
     if psd.stage2_loading {
-        ui.label(strings.loading_layers);
+        let avail = ui.available_size();
+        let box_size = egui::vec2(avail.x.max(60.0), avail.y.max(140.0));
+        let (rect, _) = ui.allocate_exact_size(box_size, egui::Sense::hover());
+        let center = rect.center();
+        let radius = 14.0_f32;
+        let stroke_w = 2.6_f32;
+        // Subtle circular track + smoothly rotating accent arc.
+        ui.painter()
+            .circle_stroke(center, radius, Stroke::new(stroke_w, tokens.border));
+        let t = ui.input(|i| i.time) as f32;
+        let start_angle = t * 4.2_f32;
+        let sweep = std::f32::consts::TAU * 0.32_f32;
+        let segments = 24_usize;
+        let points: Vec<Pos2> = (0..=segments)
+            .map(|i| {
+                let frac = i as f32 / segments as f32;
+                let angle = start_angle + sweep * frac;
+                Pos2::new(
+                    center.x + radius * angle.cos(),
+                    center.y + radius * angle.sin(),
+                )
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(
+            points,
+            Stroke::new(stroke_w, tokens.accent),
+        ));
+        ui.ctx().request_repaint();
         return;
     }
     if psd.has_unrendered_effects() {

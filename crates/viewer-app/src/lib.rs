@@ -3,6 +3,7 @@
 pub mod annotate_session;
 pub mod app;
 pub mod canvas;
+pub mod compare;
 pub mod i18n;
 pub mod panels;
 pub mod psd_session;

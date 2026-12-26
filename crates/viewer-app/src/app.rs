@@ -22,7 +22,7 @@ use external_bridge::platform::{
 };
 use external_bridge::watcher::FileChangeWatcher;
 use media_annotate::FlatPngExporter;
-use media_image::{AsyncImageLoader, DecodedImage, FolderIndex, LoadResult};
+use media_image::{decode_file, AsyncImageLoader, DecodedImage, FolderIndex, LoadResult};
 use media_psd::{
     composite_prepared_with_overrides, read_clip_document_bytes, read_clip_preview_bytes,
     read_clip_preview_file, read_psd_composite_bytes, read_psd_composite_with_size,
@@ -48,6 +48,7 @@ use viewer_core::traits::{ClipboardBridge, MediaExporter, OsAssociationBridge};
 
 use crate::annotate_session::{ActiveAnnotationTool, AnnotationSessionState};
 use crate::canvas::{self, Canvas};
+use crate::compare::{CompareLayoutMode, CompareState};
 use crate::panels::{
     AnnotationPanelAction, DetailsData, LayerPanelAction, MetaRow, ScrubHover, VideoPanelAction,
 };
@@ -149,6 +150,22 @@ enum UiMessage {
     ExternalLaunch(std::result::Result<(), String>),
     ShortcutPresetExported(std::result::Result<PathBuf, String>),
     ShortcutPresetImported(std::result::Result<std::collections::BTreeMap<String, String>, String>),
+    CompareSlotImageLoaded {
+        slot_id: u64,
+        generation: u64,
+        path: PathBuf,
+        result: std::result::Result<Arc<DecodedImage>, String>,
+    },
+    CompareSlotVideoOpened {
+        slot_id: u64,
+        generation: u64,
+        path: PathBuf,
+        result: std::result::Result<Arc<StreamingVideoSession>, String>,
+    },
+    CompareSlotVideoFrameReady {
+        slot_id: u64,
+        generation: u64,
+    },
 }
 
 /// State shared with the file-watcher thread. Only the currently displayed
@@ -166,6 +183,12 @@ enum VideoWorkerCommand {
     /// `StreamingVideoSession`. Supersedes queued steps like `Open`.
     OpenStream {
         ui_session: SessionId,
+        path: PathBuf,
+    },
+    /// Opens a secondary video stream for Compare Mode (slots 1..=3).
+    OpenCompareStream {
+        slot_id: u64,
+        generation: u64,
         path: PathBuf,
     },
     Step {
@@ -393,6 +416,7 @@ struct TopBarOutcome {
     open: bool,
     pen: bool,
     toggle_annotations_visible: bool,
+    compare: bool,
     layers: bool,
     details: bool,
     settings: bool,
@@ -1061,6 +1085,18 @@ fn spawn_video_worker(
                             });
                             effective.push(command);
                         }
+                        VideoWorkerCommand::OpenCompareStream { slot_id, .. } => {
+                            effective.retain(|queued| {
+                                !matches!(
+                                    queued,
+                                    VideoWorkerCommand::OpenCompareStream {
+                                        slot_id: prev_slot,
+                                        ..
+                                    } if *prev_slot == slot_id
+                                )
+                            });
+                            effective.push(command);
+                        }
                         VideoWorkerCommand::Step {
                             ui_session,
                             engine_session,
@@ -1166,6 +1202,94 @@ fn spawn_video_worker(
                                 &ctx,
                                 UiMessage::VideoStreamOpened {
                                     ui_session,
+                                    path,
+                                    result,
+                                },
+                            );
+                        }
+                        VideoWorkerCommand::OpenCompareStream {
+                            slot_id,
+                            generation,
+                            path,
+                        } => {
+                            let make_frame_ready = || -> Arc<dyn Fn() + Send + Sync> {
+                                let frame_tx = ui_tx.clone();
+                                let frame_ctx = ctx.clone();
+                                Arc::new(move || {
+                                    if frame_tx
+                                        .send(UiMessage::CompareSlotVideoFrameReady {
+                                            slot_id,
+                                            generation,
+                                        })
+                                        .is_ok()
+                                    {
+                                        frame_ctx.request_repaint();
+                                    }
+                                })
+                            };
+                            let requested_format = if prefer_nv12 {
+                                VideoFrameFormat::Nv12
+                            } else {
+                                VideoFrameFormat::Rgba8
+                            };
+                            let fallback_ffmpeg = process_backend
+                                .as_ref()
+                                .map(|b| b.toolchain().ffmpeg.clone());
+                            let compare_session = SessionId::new(generation.max(1));
+                            let ffi_attempt = ffi_api.as_ref().map(|api| {
+                                StreamingVideoSession::open_with_ffi(
+                                    Arc::clone(api),
+                                    fallback_ffmpeg,
+                                    path.clone(),
+                                    requested_format,
+                                    hardware_profile,
+                                    compare_session,
+                                    make_frame_ready(),
+                                )
+                                .map(Arc::new)
+                            });
+                            let result = match ffi_attempt {
+                                Some(Ok(session)) => Ok(session),
+                                ffi_err => {
+                                    if let Some(backend) = process_backend.as_ref() {
+                                        match backend.probe_stream_fast_with_color(&path) {
+                                            Ok((info, color)) => {
+                                                let process_format = if prefer_nv12
+                                                    && supports_nv12_stream_output(&info)
+                                                {
+                                                    VideoFrameFormat::Nv12
+                                                } else {
+                                                    VideoFrameFormat::Rgba8
+                                                };
+                                                StreamingVideoSession::open_with_session_color_and_format(
+                                                    backend.toolchain().clone(),
+                                                    path.clone(),
+                                                    info,
+                                                    color,
+                                                    process_format,
+                                                    hardware_profile,
+                                                    compare_session,
+                                                    make_frame_ready(),
+                                                )
+                                                .map(Arc::new)
+                                                .map_err(|error| error.to_string())
+                                            }
+                                            Err(probe_error) => Err(probe_error.to_string()),
+                                        }
+                                    } else {
+                                        match ffi_err {
+                                            Some(Err(err)) => Err(err.to_string()),
+                                            _ => Err("no FFmpeg backend available".to_owned()),
+                                        }
+                                    }
+                                }
+                            };
+                            notify(
+                                &ui_tx,
+                                &ctx,
+                                UiMessage::CompareSlotVideoOpened {
+                                    slot_id,
+                                    generation,
                                     path,
                                     result,
                                 },
@@ -1325,6 +1449,7 @@ struct StudioViewer {
     idle_cache_trimmed: bool,
     video_worker_tx: Option<Sender<VideoWorkerCommand>>,
     video_backend_probed: bool,
+    video_ffi_active: bool,
     psd_worker: Option<Arc<PsdCompositorQueue>>,
     psd_worker_handle: Option<std::thread::JoinHandle<()>>,
     video_backend_error: Option<String>,
@@ -1339,6 +1464,13 @@ struct StudioViewer {
     /// explicit panel toggle. Reset on entering fullscreen so panels hide
     /// by default; non-fullscreen rendering ignores this flag.
     fullscreen_chrome_visible: bool,
+    /// Bottom edge of the top floating chrome stack (including compare bar)
+    /// measured on the previous frame, used for fullscreen keep-open hysteresis.
+    last_fs_top_edge: f32,
+    /// Last pointer position observed inside the window for cursor auto-hide.
+    last_cursor_pos: Option<Pos2>,
+    /// Last instant the pointer moved, clicked, or scrolled inside the window.
+    last_cursor_move: Instant,
     /// Last minimum inner window width sent to the OS viewport so floating
     /// top islands never overlap when resizing narrower.
     last_min_inner_width: f32,
@@ -1374,6 +1506,7 @@ struct StudioViewer {
     sequence_end_frame: u64,
     sequence_include_annotations: bool,
     export_progress: Option<String>,
+    compare: CompareState,
 }
 
 impl StudioViewer {
@@ -1440,6 +1573,7 @@ impl StudioViewer {
             idle_cache_trimmed: false,
             video_worker_tx: startup.video_worker_tx,
             video_backend_probed: false,
+            video_ffi_active: false,
             psd_worker: startup.psd_worker,
             psd_worker_handle: startup.psd_worker_handle,
             video_backend_error: startup.video_backend_error,
@@ -1451,6 +1585,9 @@ impl StudioViewer {
             stream: None,
             current_stream_frame: None,
             fullscreen_chrome_visible: false,
+            last_fs_top_edge: 0.0,
+            last_cursor_pos: None,
+            last_cursor_move: Instant::now(),
             last_min_inner_width: 0.0,
             last_top_right_width: 0.0,
             style_key: None,
@@ -1478,6 +1615,7 @@ impl StudioViewer {
             sequence_end_frame: 0,
             sequence_include_annotations: true,
             export_progress: None,
+            compare: CompareState::new(),
         }
     }
 
@@ -1532,10 +1670,11 @@ impl StudioViewer {
         // frame. Do not start another decode for an older desired frame;
         // explicit manual seeks are the exception because they intentionally
         // move backwards.
+        let primary_target = target.min(self.video.primary_max_frame_index());
         if self
             .video
             .displayed_frame
-            .is_some_and(|displayed| target < displayed)
+            .is_some_and(|displayed| primary_target < displayed)
             && self.video.explicit_seek_frame != Some(target)
         {
             return;
@@ -1544,6 +1683,7 @@ impl StudioViewer {
         // bounded window. This path never blocks the UI thread.
         if self.stream.is_some() {
             self.request_stream_frame(target);
+            self.sync_compare_video_slots(target);
             return;
         }
         let Some(engine_session) = self.video_engine_session else {
@@ -1605,13 +1745,14 @@ impl StudioViewer {
             self.set_status(format!("Video decode failed: {error}"));
             return;
         }
-        let requested = session.request_frame(target);
+        let primary_target = target.min(self.video.primary_max_frame_index());
+        let requested = session.request_frame(primary_target);
         if self.video.scrubber_dragging {
             // Prefer an exact requested frame when it has arrived. The
             // retained preview is only a fallback for an in-flight seek;
             // otherwise a newer decoder generation could mask the final
             // target until ScrubEnded.
-            if let Some(frame) = requested.filter(|frame| frame.frame_index == target) {
+            if let Some(frame) = requested.filter(|frame| frame.frame_index == primary_target) {
                 self.display_stream_frame(&frame);
             } else if let Some(frame) = session.latest_stream_frame() {
                 self.display_stream_frame(&frame);
@@ -1619,7 +1760,7 @@ impl StudioViewer {
             return;
         }
         match requested {
-            Some(frame) if frame.frame_index == target => {
+            Some(frame) if frame.frame_index == primary_target => {
                 self.display_stream_frame(&frame);
             }
             Some(_) | None => {
@@ -1717,14 +1858,16 @@ impl StudioViewer {
             self.set_status(format!("Video decode failed: {error}"));
             return;
         }
-        match session.finish_scrub_seek(target) {
-            Some(frame) if frame.frame_index == target => {
+        let primary_target = target.min(self.video.primary_max_frame_index());
+        match session.finish_scrub_seek(primary_target) {
+            Some(frame) if frame.frame_index == primary_target => {
                 self.display_stream_frame(&frame);
             }
             Some(_) | None => {
                 self.video.begin_hold(target);
             }
         }
+        self.finish_scrub_compare_video_slots(target);
     }
 
     fn handle_video_action(&mut self, action: VideoPanelAction) {
@@ -1753,6 +1896,11 @@ impl StudioViewer {
                 if let Some(session) = self.stream.as_ref() {
                     session.begin_stream_preview();
                 }
+                for slot in self.compare.secondary_slots.iter().flatten() {
+                    if let Some(session) = slot.stream.as_ref() {
+                        session.begin_stream_preview();
+                    }
+                }
             }
             VideoPanelAction::ScrubEnded(frame) => {
                 self.state.video_scrubbing = false;
@@ -1768,8 +1916,15 @@ impl StudioViewer {
                     } else {
                         self.request_video_frame(target);
                     }
-                } else if let Some(session) = self.stream.as_ref() {
-                    session.clear_stream_preview();
+                } else {
+                    if let Some(session) = self.stream.as_ref() {
+                        session.clear_stream_preview();
+                    }
+                    for slot in self.compare.secondary_slots.iter().flatten() {
+                        if let Some(session) = slot.stream.as_ref() {
+                            session.clear_stream_preview();
+                        }
+                    }
                 }
             }
             VideoPanelAction::SetSpeed(speed) => self.video.set_speed(speed),
@@ -1780,6 +1935,11 @@ impl StudioViewer {
                 self.video.loop_enabled = !self.video.loop_enabled;
                 if let Some(stream) = &self.stream {
                     stream.set_loop_enabled(self.video.loop_enabled);
+                }
+                for slot in self.compare.secondary_slots.iter().flatten() {
+                    if let Some(stream) = slot.stream.as_ref() {
+                        stream.set_loop_enabled(self.video.loop_enabled);
+                    }
                 }
             }
             VideoPanelAction::ToggleMute => {
@@ -2026,6 +2186,7 @@ impl StudioViewer {
                             }
                             let info = session.info().clone();
                             self.video.apply_opened(info, Vec::new());
+                            self.refresh_compare_timeline_length();
                             session.set_loop_enabled(self.video.loop_enabled);
                             self.stream = Some(session);
                             self.current_stream_frame = None;
@@ -2194,6 +2355,7 @@ impl StudioViewer {
                     match result {
                         Ok(dir) => match detect_video_backends(&dir) {
                             Ok(detected) => {
+                                let ffi_active = detected.ffi.is_some();
                                 let (tx, rx) = mpsc::channel::<VideoWorkerCommand>();
                                 spawn_video_worker(
                                     detected.ffi,
@@ -2206,6 +2368,7 @@ impl StudioViewer {
                                 );
                                 self.video_worker_tx = Some(tx);
                                 self.video_backend_probed = true;
+                                self.video_ffi_active = ffi_active;
                                 self.video_backend_error = None;
                                 self.ffmpeg_prompt_open = false;
                                 self.set_status("FFmpeg installed and ready.");
@@ -2405,6 +2568,110 @@ impl StudioViewer {
                         self.set_status(msg);
                     }
                 },
+                UiMessage::CompareSlotImageLoaded {
+                    slot_id,
+                    generation,
+                    path,
+                    result,
+                } => {
+                    if let Some(slot) = self.compare.slot_mut(slot_id, generation) {
+                        if slot.path == path {
+                            slot.loading = false;
+                            match result {
+                                Ok(image) => {
+                                    slot.width = image.buffer.width;
+                                    slot.height = image.buffer.height;
+                                    slot.image = Some(image);
+                                    slot.texture = None;
+                                    slot.texture_dirty = true;
+                                    slot.error = None;
+                                }
+                                Err(cause) => {
+                                    slot.error = Some(cause);
+                                }
+                            }
+                        }
+                    }
+                }
+                UiMessage::CompareSlotVideoOpened {
+                    slot_id,
+                    generation,
+                    path,
+                    result,
+                } => {
+                    if let Some(slot) = self.compare.slot_mut(slot_id, generation) {
+                        if slot.path == path {
+                            slot.loading = false;
+                            match result {
+                                Ok(session) => {
+                                    let info = session.info().clone();
+                                    session.set_loop_enabled(self.video.loop_enabled);
+                                    slot.width = info.width;
+                                    slot.height = info.height;
+                                    slot.total_frames = info.total_frames.unwrap_or(0);
+                                    slot.fps = info.fps.as_f64();
+                                    let primary_fps =
+                                        self.video.info.as_ref().map_or(0.0, |i| i.fps.as_f64());
+                                    let target = if self.video.active {
+                                        crate::compare::map_sync_frame(
+                                            self.video.current_frame,
+                                            primary_fps,
+                                            slot.fps,
+                                            slot.total_frames,
+                                        )
+                                    } else {
+                                        0
+                                    };
+                                    if let Some(frame) = session.request_frame(target) {
+                                        slot.current_frame = Some(frame);
+                                        slot.texture_dirty = true;
+                                    }
+                                    slot.stream = Some(session);
+                                    slot.error = None;
+                                }
+                                Err(cause) => {
+                                    slot.error = Some(cause);
+                                }
+                            }
+                        }
+                    }
+                    self.refresh_compare_timeline_length();
+                }
+                UiMessage::CompareSlotVideoFrameReady {
+                    slot_id,
+                    generation,
+                } => {
+                    let primary_active = self.video.active;
+                    let primary_frame = self.video.current_frame;
+                    let primary_fps = self.video.info.as_ref().map_or(0.0, |i| i.fps.as_f64());
+                    if let Some(slot) = self.compare.slot_mut(slot_id, generation) {
+                        if let Some(session) = slot.stream.as_ref() {
+                            let target = if primary_active {
+                                crate::compare::map_sync_frame(
+                                    primary_frame,
+                                    primary_fps,
+                                    slot.fps,
+                                    slot.total_frames,
+                                )
+                            } else {
+                                0
+                            };
+                            if let Some(frame) = session
+                                .request_frame(target)
+                                .or_else(|| session.latest_stream_frame())
+                            {
+                                let changed = slot
+                                    .current_frame
+                                    .as_ref()
+                                    .is_none_or(|cur| !Arc::ptr_eq(cur, &frame));
+                                if changed {
+                                    slot.current_frame = Some(frame);
+                                    slot.texture_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2462,13 +2729,31 @@ impl StudioViewer {
                 && !modifiers.ctrl
                 && !modifiers.alt
                 && !modifiers.shift
-                && self.state.is_fullscreen
                 && !self.state.show_settings_modal
                 && !self.update_modal_open
                 && !self.sequence_export_modal_open
             {
-                self.toggle_fullscreen(ctx);
-                continue;
+                if self.state.show_annotation_bar {
+                    self.commit_active_inline_text();
+                    self.annotate.active_tool = ActiveAnnotationTool::None;
+                    self.annotation_drawing = false;
+                    self.annotate.pending_stroke.clear();
+                    self.state.show_annotation_bar = false;
+                    continue;
+                }
+                if self.state.show_details_drawer || self.state.show_layer_panel {
+                    self.state.show_details_drawer = false;
+                    self.state.show_layer_panel = false;
+                    continue;
+                }
+                if self.compare.active {
+                    self.close_compare_mode();
+                    continue;
+                }
+                if self.state.is_fullscreen {
+                    self.toggle_fullscreen(ctx);
+                    continue;
+                }
             }
             // Secondary convenience aliases (Ctrl/Cmd+Y redo, ,/. frame step).
             let custom_handled = match (key, modifiers) {
@@ -2499,12 +2784,14 @@ impl StudioViewer {
             else {
                 continue;
             };
+            ctx.input_mut(|i| i.consume_key(modifiers, key));
             self.state.note_activity(Instant::now());
             self.dispatch_command(ctx, command);
         }
     }
 
-    /// Opens every file dropped onto the window.
+    /// Opens files dropped onto the window, or replaces the targeted compare
+    /// pane in place (without adding panes) while Compare Mode is active.
     fn handle_dropped_files(&mut self, ctx: &Context) {
         let mut dropped: Vec<PathBuf> = Vec::new();
         ctx.input(|input| {
@@ -2514,16 +2801,44 @@ impl StudioViewer {
                 }
             }
         });
-        for path in dropped {
-            self.open_image(ctx, path);
+        if dropped.is_empty() {
+            return;
+        }
+        if self.compare.active && self.state.current_path.is_some() {
+            let pointer_pos = live_drop_pointer_pos(ctx);
+            let target_pane = self.compare.drop_target_pane(pointer_pos);
+            let max_panes = self.compare.target_panes;
+            for (offset, path) in dropped.into_iter().enumerate() {
+                let pane = target_pane + offset;
+                if pane >= max_panes {
+                    break;
+                }
+                if pane == 0 {
+                    self.open_image(ctx, path);
+                } else {
+                    self.set_compare_slot(ctx, pane - 1, path);
+                }
+            }
+        } else {
+            for path in dropped {
+                self.open_image(ctx, path);
+            }
         }
     }
 
     fn dispatch_command(&mut self, ctx: &Context, command: CommandId) {
         match command.as_str() {
+            "mpc-be.compare_toggle" => {
+                self.toggle_compare_mode(ctx);
+            }
             "mpc-be.play_pause" => {
                 if self.video.active && !self.video.loading {
                     self.toggle_video_play_pause();
+                } else if self.compare.active
+                    && self.compare.target_panes == 2
+                    && self.compare.mode_2up == CompareLayoutMode::Flip
+                {
+                    self.compare.flip_show_b = !self.compare.flip_show_b;
                 } else {
                     self.set_status(
                         "Play/pause is only available while a video is loaded.".to_owned(),
@@ -2616,6 +2931,11 @@ impl StudioViewer {
                 let open_details = !self.state.show_details_drawer;
                 self.state.show_details_drawer = open_details;
                 self.state.show_layer_panel = false;
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
             }
             "mpc-be.fullscreen" => self.toggle_fullscreen(ctx),
             "mpc-be.layers_panel" => {
@@ -2640,24 +2960,24 @@ impl StudioViewer {
             "mpc-be.next_file" => self.navigate(ctx, 1),
             "mpc-be.prev_file" => self.navigate(ctx, -1),
             "mpc-be.pen_tool" => {
-                self.annotate.active_tool =
-                    if self.annotate.active_tool == ActiveAnnotationTool::Pen {
-                        ActiveAnnotationTool::None
-                    } else {
-                        ActiveAnnotationTool::Pen
-                    };
+                let enable = self.annotate.active_tool != ActiveAnnotationTool::Pen;
+                self.annotate.active_tool = if enable {
+                    ActiveAnnotationTool::Pen
+                } else {
+                    ActiveAnnotationTool::None
+                };
                 self.annotation_drawing = false;
                 self.clear_text_edit_state();
                 self.annotate.pending_stroke.clear();
-                self.state.show_annotation_bar = true;
+                self.state.show_annotation_bar = enable;
             }
             "mpc-be.eraser_tool" => {
-                self.annotate.active_tool =
-                    if self.annotate.active_tool == ActiveAnnotationTool::Eraser {
-                        ActiveAnnotationTool::None
-                    } else {
-                        ActiveAnnotationTool::Eraser
-                    };
+                let enable = self.annotate.active_tool != ActiveAnnotationTool::Eraser;
+                self.annotate.active_tool = if enable {
+                    ActiveAnnotationTool::Eraser
+                } else {
+                    ActiveAnnotationTool::None
+                };
                 self.annotation_drawing = false;
                 self.pen_filtered_pos = None;
                 self.pen_live_tip = None;
@@ -2666,19 +2986,19 @@ impl StudioViewer {
                 self.eraser_undo_recorded = false;
                 self.clear_text_edit_state();
                 self.annotate.pending_stroke.clear();
-                self.state.show_annotation_bar = true;
+                self.state.show_annotation_bar = enable;
             }
             "mpc-be.text_tool" => {
-                self.annotate.active_tool =
-                    if self.annotate.active_tool == ActiveAnnotationTool::Text {
-                        ActiveAnnotationTool::None
-                    } else {
-                        ActiveAnnotationTool::Text
-                    };
+                let enable = self.annotate.active_tool != ActiveAnnotationTool::Text;
+                self.annotate.active_tool = if enable {
+                    ActiveAnnotationTool::Text
+                } else {
+                    ActiveAnnotationTool::None
+                };
                 self.annotation_drawing = false;
                 self.clear_text_edit_state();
                 self.annotate.pending_stroke.clear();
-                self.state.show_annotation_bar = true;
+                self.state.show_annotation_bar = enable;
             }
             "mpc-be.brush_smaller" => {
                 let cur = self.annotate.style.stroke_width;
@@ -4692,6 +5012,7 @@ impl StudioViewer {
         let managed_dir = managed_ffmpeg_dir(&self.config_path);
         match detect_video_backends(&managed_dir) {
             Ok(detected) => {
+                let ffi_active = detected.ffi.is_some();
                 let (tx, rx) = mpsc::channel::<VideoWorkerCommand>();
                 spawn_video_worker(
                     detected.ffi,
@@ -4703,6 +5024,7 @@ impl StudioViewer {
                     rx,
                 );
                 self.video_worker_tx = Some(tx);
+                self.video_ffi_active = ffi_active;
                 self.video_backend_error = None;
             }
             Err(error) => {
@@ -4805,18 +5127,89 @@ impl StudioViewer {
             || self.state.show_settings_modal
             || self.state.show_annotation_bar
             || (self.state.show_layer_panel && psd_active)
+            || self.video.scrubber_dragging
         {
             self.fullscreen_chrome_visible = true;
             return;
         }
-        let Some(pointer) = ctx.pointer_hover_pos() else {
+        // Keep chrome open while actively pressing/dragging on a chrome widget
+        // (e.g. compare opacity slider or a slightly dragged button click).
+        if self.fullscreen_chrome_visible
+            && self.pointer_over_chrome
+            && !self.compare.dragging_wipe
+            && ctx.input(|i| i.pointer.any_down())
+        {
+            return;
+        }
+        let pointer = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+        let Some(pointer) = pointer else {
             self.fullscreen_chrome_visible = false;
             return;
         };
         let screen = ctx.screen_rect();
-        let top_trigger = screen.min.y + 64.0;
-        let bottom_trigger = screen.max.y - 88.0;
+        let (top_trigger, bottom_trigger) = if self.fullscreen_chrome_visible {
+            let min_keep = screen.min.y + if self.compare.active { 120.0 } else { 84.0 };
+            let top_keep = (self.last_fs_top_edge + 28.0).max(min_keep);
+            (top_keep, screen.max.y - 112.0)
+        } else {
+            (screen.min.y + 64.0, screen.max.y - 88.0)
+        };
         self.fullscreen_chrome_visible = pointer.y <= top_trigger || pointer.y >= bottom_trigger;
+    }
+
+    /// Hides the mouse cursor over the media canvas after 2 seconds of
+    /// pointer inactivity (both windowed and fullscreen) and restores it
+    /// immediately on pointer movement, click, or scroll.
+    fn update_cursor_auto_hide(&mut self, ctx: &Context) {
+        const CURSOR_AUTO_HIDE_DELAY: Duration = Duration::from_secs(2);
+
+        let (focused, pointer_pos, pointer_active, scrolled) = ctx.input(|i| {
+            let pos = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
+            let active = i.pointer.any_down() || i.pointer.delta().length_sq() > 0.25;
+            let scrolled =
+                i.smooth_scroll_delta.length_sq() > 0.0 || i.raw_scroll_delta.length_sq() > 0.0;
+            (i.viewport().focused.unwrap_or(true), pos, active, scrolled)
+        });
+
+        let Some(pos) = pointer_pos else {
+            self.last_cursor_pos = None;
+            return;
+        };
+
+        let now = Instant::now();
+        let moved = self
+            .last_cursor_pos
+            .is_none_or(|prev| (prev - pos).length_sq() > 0.25);
+        if moved || pointer_active || scrolled {
+            self.last_cursor_pos = Some(pos);
+            self.last_cursor_move = now;
+        }
+
+        let modal_or_ui_active = !focused
+            || self.pointer_over_chrome
+            || self.state.show_settings_modal
+            || self.shortcuts_modal_open
+            || self.ffmpeg_prompt_open
+            || self.update_modal_open
+            || self.sequence_export_modal_open
+            || self.file_dialog_open
+            || self.inline_text_rect.is_some()
+            || ctx.wants_keyboard_input()
+            || ctx
+                .layer_id_at(pos)
+                .is_some_and(|id| id.order != egui::Order::Background);
+
+        if modal_or_ui_active {
+            self.last_cursor_move = now;
+            return;
+        }
+
+        let elapsed = now.saturating_duration_since(self.last_cursor_move);
+        if elapsed >= CURSOR_AUTO_HIDE_DELAY {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        } else {
+            ctx.request_repaint_after(CURSOR_AUTO_HIDE_DELAY - elapsed);
+        }
     }
 
     fn open_file_dialog(&mut self, ctx: &Context) {
@@ -5357,6 +5750,10 @@ impl StudioViewer {
             }
             self.state.note_activity(now);
         }
+        if outcome.compare {
+            self.toggle_compare_mode(ctx);
+            self.state.note_activity(now);
+        }
         if outcome.layers {
             let open_layers = !self.state.show_layer_panel;
             self.state.show_layer_panel = open_layers;
@@ -5464,6 +5861,19 @@ impl StudioViewer {
                 {
                     outcome.toggle_annotations_visible = true;
                 }
+            }
+            theme::island_divider(ui, tokens);
+            if theme::icon_button(
+                ui,
+                theme::StudioIcon::Compare,
+                self.compare.active,
+                None,
+                tokens,
+            )
+            .on_hover_text(s.compare)
+            .clicked()
+            {
+                outcome.compare = true;
             }
             theme::island_divider(ui, tokens);
             if psd_active
@@ -6179,20 +6589,59 @@ impl StudioViewer {
                                 .color(tokens.text_primary),
                         );
                         ui.add_space(4.0);
-                        if self.video_worker_tx.is_some() {
-                            ui.label(s.status_ready);
+                        if self.video_ffi_active {
+                            let ffi_label = if matches!(self.state.config.language, UiLanguage::Ja) {
+                                format!("{} (直接 FFI / LGPL)", s.status_ready)
+                            } else {
+                                format!("{} (Direct FFI / LGPL)", s.status_ready)
+                            };
+                            ui.label(ffi_label);
                         } else {
-                            ui.label(s.status_not_installed);
-                            let download = ui.add_enabled(
-                                !installing,
-                                egui::Button::new(if installing {
-                                    s.downloading
-                                } else {
-                                    s.download_ffmpeg
-                                }),
-                            );
-                            if download.clicked() {
-                                ffmpeg_download_clicked = true;
+                            let show_download = if self.video_worker_tx.is_some() {
+                                #[cfg(windows)]
+                                {
+                                    let cli_label =
+                                        if matches!(self.state.config.language, UiLanguage::Ja) {
+                                            format!(
+                                                "{} (外部 ffmpeg.exe フォールバック中 — LGPL DLL を導入すると子プロセス無しで高速化)",
+                                                s.status_ready
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} (CLI ffmpeg fallback — download LGPL DLLs for direct FFI)",
+                                                s.status_ready
+                                            )
+                                        };
+                                    ui.label(cli_label);
+                                    true
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    let cli_label =
+                                        if matches!(self.state.config.language, UiLanguage::Ja) {
+                                            format!("{} (外部 ffmpeg)", s.status_ready)
+                                        } else {
+                                            format!("{} (CLI ffmpeg)", s.status_ready)
+                                        };
+                                    ui.label(cli_label);
+                                    false
+                                }
+                            } else {
+                                ui.label(s.status_not_installed);
+                                true
+                            };
+                            if show_download {
+                                let download = ui.add_enabled(
+                                    !installing,
+                                    egui::Button::new(if installing {
+                                        s.downloading
+                                    } else {
+                                        s.download_ffmpeg
+                                    }),
+                                );
+                                if download.clicked() {
+                                    ffmpeg_download_clicked = true;
+                                }
                             }
                         }
                         ui.add_space(8.0);
@@ -7031,6 +7480,10 @@ impl StudioViewer {
         // dropped right after GPU upload so high-res still images never bloat RAM.
         const MAX_CACHED_MIP_BYTES: usize = 4 * 1024 * 1024;
         let ppp = ctx.pixels_per_point();
+        if self.compare.active {
+            self.paint_compare_canvas(ui, ctx, bg_viewport, media_viewport, ppp);
+            return;
+        }
 
         // Fast-path: WGPU NV12 GPU shader rendering (zero UI-thread ColorImage
         // copy, 1.5 B/px upload, single-pass BT.601/709/2020 + Auto zoom blend).
@@ -7789,6 +8242,7 @@ impl Drop for StudioViewer {
         // before joining other workers so shutdown never lingers.
         self.thumb_worker = None;
         self.thumb_cache.clear();
+        self.close_compare_mode();
         self.stream = None;
         self.current_stream_frame = None;
         self.release_wgpu_video_textures();
@@ -7806,6 +8260,1064 @@ impl Drop for StudioViewer {
                 eprintln!("stanish-view: PSD compositor worker panicked during shutdown");
             }
         }
+    }
+}
+
+impl StudioViewer {
+    /// Toggles Multi-Media Compare Mode (2–4 panes). Empty panes are
+    /// auto-populated with the next sibling file(s) in the current folder.
+    fn toggle_compare_mode(&mut self, ctx: &Context) {
+        if self.compare.active {
+            self.close_compare_mode();
+            return;
+        }
+        if self.state.current_path.is_none() {
+            return;
+        }
+        self.compare.active = true;
+        self.fill_empty_compare_slots(ctx);
+    }
+
+    /// Exits Compare Mode and immediately drops all secondary decoders and
+    /// GPU NV12 slots (`1..=3`) so VRAM and RAM are reclaimed right away.
+    fn close_compare_mode(&mut self) {
+        let released = self.compare.close_and_take_slot_ids();
+        if let Some(render_state) = self.wgpu_render_state.as_ref() {
+            for slot_id in released {
+                crate::video_wgpu::release_nv12_slot(render_state, slot_id);
+            }
+        }
+        self.refresh_compare_timeline_length();
+    }
+
+    /// Updates `self.video.compare_total_frames` so playback, seeking, and
+    /// looping span the full duration of the longest video in Compare Mode.
+    fn refresh_compare_timeline_length(&mut self) {
+        let longest = if self.compare.active && self.video.active {
+            let primary_fps = self.video.info.as_ref().map_or(0.0, |i| i.fps.as_f64());
+            self.compare.longest_secondary_frame_span(primary_fps)
+        } else {
+            None
+        };
+        self.video.set_compare_total_frames(longest);
+    }
+
+    /// Changes the Compare Mode pane count (`2`, `3`, or `4`), immediately
+    /// releasing any excess GPU slots and auto-filling newly exposed panes
+    /// from the folder when available.
+    fn set_compare_pane_count(&mut self, ctx: &Context, panes: usize) {
+        let released = self.compare.set_target_panes(panes);
+        if let Some(render_state) = self.wgpu_render_state.as_ref() {
+            for slot_id in released {
+                crate::video_wgpu::release_nv12_slot(render_state, slot_id);
+            }
+        }
+        self.refresh_compare_timeline_length();
+        self.fill_empty_compare_slots(ctx);
+    }
+
+    /// Populates any empty secondary panes within `target_panes` using the
+    /// next sibling files in the current folder.
+    fn fill_empty_compare_slots(&mut self, ctx: &Context) {
+        let sec_count = self.compare.secondary_count();
+        for sec_idx in 0..sec_count {
+            if self.compare.secondary_slots[sec_idx].is_some() {
+                continue;
+            }
+            let Some(next) = self.next_uncompared_folder_path() else {
+                break;
+            };
+            self.set_compare_slot(ctx, sec_idx, next);
+        }
+    }
+
+    /// Finds the next file in the current folder not yet shown in Compare Mode.
+    fn next_uncompared_folder_path(&self) -> Option<PathBuf> {
+        let paths = self.state.folder.paths();
+        if paths.len() <= 1 {
+            return None;
+        }
+        let start = self.state.folder.current_index().unwrap_or(0);
+        for offset in 1..paths.len() {
+            let candidate = &paths[(start + offset) % paths.len()];
+            if self.state.current_path.as_deref() == Some(candidate.as_path()) {
+                continue;
+            }
+            if self.compare.contains_path(candidate) {
+                continue;
+            }
+            return Some(candidate.clone());
+        }
+        None
+    }
+
+    /// Sets or replaces secondary compare slot `sec_index` (`0` = B, `1` = C,
+    /// `2` = D) in place, decoding images or opening video streams off the UI
+    /// thread.
+    fn set_compare_slot(&mut self, ctx: &Context, sec_index: usize, path: PathBuf) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let Some((slot_id, generation)) = self.compare.set_slot(sec_index, path.clone()) else {
+            return;
+        };
+        if let Some(render_state) = self.wgpu_render_state.as_ref() {
+            crate::video_wgpu::release_nv12_slot(render_state, slot_id);
+        }
+        self.refresh_compare_timeline_length();
+        if is_video_path(&path) {
+            self.ensure_video_backend(ctx);
+            if let Some(tx) = self.video_worker_tx.clone() {
+                if tx
+                    .send(VideoWorkerCommand::OpenCompareStream {
+                        slot_id,
+                        generation,
+                        path,
+                    })
+                    .is_err()
+                {
+                    if let Some(slot) = self.compare.slot_mut(slot_id, generation) {
+                        slot.loading = false;
+                        slot.error = Some("Video worker unavailable".to_owned());
+                    }
+                }
+            } else if let Some(slot) = self.compare.slot_mut(slot_id, generation) {
+                slot.loading = false;
+                slot.error = Some("FFmpeg is required for video".to_owned());
+            }
+        } else {
+            let ui_tx = self.ui_tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = decode_still_for_overlay(&path).map(Arc::new);
+                notify(
+                    &ui_tx,
+                    &ctx,
+                    UiMessage::CompareSlotImageLoaded {
+                        slot_id,
+                        generation,
+                        path,
+                        result,
+                    },
+                );
+            });
+        }
+    }
+
+    /// Synchronizes every active secondary video slot to the primary video's
+    /// frame index / timestamp (audio remains on slot A only).
+    fn sync_compare_video_slots(&mut self, primary_frame: u64) {
+        if !self.compare.active {
+            return;
+        }
+        let primary_fps = self.video.info.as_ref().map_or(0.0, |i| i.fps.as_f64());
+        for slot in self.compare.secondary_slots.iter_mut().flatten() {
+            let Some(session) = slot.stream.as_ref() else {
+                continue;
+            };
+            let target = crate::compare::map_sync_frame(
+                primary_frame,
+                primary_fps,
+                slot.fps,
+                slot.total_frames,
+            );
+            if let Some(frame) = session
+                .request_frame(target)
+                .or_else(|| session.latest_stream_frame())
+            {
+                let changed = slot
+                    .current_frame
+                    .as_ref()
+                    .is_none_or(|cur| !Arc::ptr_eq(cur, &frame));
+                if changed {
+                    slot.current_frame = Some(frame);
+                    slot.texture_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Exits scrub-preview mode and commits an exact seek on every active
+    /// secondary compare video stream.
+    fn finish_scrub_compare_video_slots(&mut self, primary_frame: u64) {
+        if !self.compare.active {
+            return;
+        }
+        let primary_fps = self.video.info.as_ref().map_or(0.0, |i| i.fps.as_f64());
+        for slot in self.compare.secondary_slots.iter_mut().flatten() {
+            let Some(session) = slot.stream.as_ref() else {
+                continue;
+            };
+            let target = crate::compare::map_sync_frame(
+                primary_frame,
+                primary_fps,
+                slot.fps,
+                slot.total_frames,
+            );
+            if let Some(frame) = session
+                .finish_scrub_seek(target)
+                .or_else(|| session.latest_stream_frame())
+            {
+                let changed = slot
+                    .current_frame
+                    .as_ref()
+                    .is_none_or(|cur| !Arc::ptr_eq(cur, &frame));
+                if changed {
+                    slot.current_frame = Some(frame);
+                    slot.texture_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Floating Compare Mode control bar (top-center below the main islands).
+    fn show_compare_bar(
+        &mut self,
+        ctx: &Context,
+        tokens: &theme::StudioTokens,
+        s: &crate::i18n::UiStrings,
+        right_reserve: f32,
+        top_y: f32,
+    ) -> (f32, bool) {
+        let mut next_panes: Option<usize> = None;
+        let mut close_clicked = false;
+        let mut hovered = false;
+        let mut bottom_y = top_y;
+
+        let screen = ctx.screen_rect();
+        let center_x = screen.min.x + (screen.width() - right_reserve) * 0.5;
+        let area_resp = egui::Area::new(egui::Id::new("compare-control-bar"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(Pos2::new(center_x, top_y + 6.0))
+            .show(ctx, |ui| {
+                theme::island_group(ui, tokens, |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (panes, label) in [
+                        (2_usize, s.compare_2up),
+                        (3_usize, s.compare_3up),
+                        (4_usize, s.compare_4up),
+                    ] {
+                        let active = self.compare.target_panes == panes;
+                        if ui
+                            .selectable_label(active, egui::RichText::new(label).size(11.5))
+                            .clicked()
+                            && !active
+                        {
+                            next_panes = Some(panes);
+                        }
+                    }
+                    theme::island_divider(ui, tokens);
+
+                    if self.compare.target_panes == 2 {
+                        for (mode, label) in [
+                            (CompareLayoutMode::SideBySide, s.compare_side_by_side),
+                            (CompareLayoutMode::SplitWipe, s.compare_wipe),
+                            (CompareLayoutMode::Flip, s.compare_flip),
+                            (CompareLayoutMode::Overlay, s.compare_overlay),
+                        ] {
+                            let active = self.compare.mode_2up == mode;
+                            let text = if mode == CompareLayoutMode::Flip && active {
+                                let side = if self.compare.flip_show_b { "B" } else { "A" };
+                                format!("{label} ({side})")
+                            } else {
+                                label.to_owned()
+                            };
+                            let resp =
+                                ui.selectable_label(active, egui::RichText::new(text).size(11.5));
+                            if resp.clicked() {
+                                self.compare.mode_2up = mode;
+                                if mode == CompareLayoutMode::Flip && active {
+                                    self.compare.flip_show_b = !self.compare.flip_show_b;
+                                }
+                            }
+                        }
+                        if self.compare.mode_2up == CompareLayoutMode::Overlay {
+                            ui.label(
+                                egui::RichText::new(s.compare_opacity)
+                                    .size(11.0)
+                                    .color(tokens.text_muted),
+                            );
+                            let mut pct = (self.compare.overlay_opacity * 100.0).round() as i32;
+                            let slider = egui::Slider::new(&mut pct, 0..=100)
+                                .suffix("%")
+                                .show_value(true);
+                            let slider_resp = ui.add_sized([104.0, 18.0], slider);
+                            if slider_resp.changed() {
+                                self.compare.overlay_opacity = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                            }
+                            if slider_resp.dragged() || slider_resp.has_focus() {
+                                hovered = true;
+                            }
+                        }
+                        theme::island_divider(ui, tokens);
+                    }
+
+                    if ui
+                        .small_button(egui::RichText::new(format!("× {}", s.close)).size(11.5))
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
+            });
+        let bar_rect = area_resp.response.rect;
+        let pointer_in_bar = ctx
+            .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+            .is_some_and(|p| bar_rect.expand(12.0).contains(p));
+        if area_resp.response.hovered() || area_resp.response.contains_pointer() || pointer_in_bar {
+            hovered = true;
+        }
+        bottom_y = bottom_y.max(bar_rect.max.y);
+
+        if let Some(panes) = next_panes {
+            self.set_compare_pane_count(ctx, panes);
+        }
+        if close_clicked {
+            self.close_compare_mode();
+        }
+        (bottom_y, hovered)
+    }
+
+    /// Renders 2–4 media items in Compare Mode with synchronized zoom/pan.
+    fn paint_compare_canvas(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        bg_viewport: Rect,
+        media_viewport: Rect,
+        ppp: f32,
+    ) {
+        self.canvas
+            .paint_canvas_background(ui, &self.state, bg_viewport, self.video.active);
+        let target_panes = self.compare.target_panes;
+        let mode_2up = self.compare.mode_2up;
+        let rects =
+            crate::compare::compute_compare_slot_rects(media_viewport, target_panes, mode_2up);
+        self.compare.last_slot_rects = rects.clone();
+        let s = crate::i18n::strings(self.state.config.language);
+        let primary_name = file_name_text(self.state.current_path.as_deref());
+
+        if target_panes == 2 && mode_2up == CompareLayoutMode::SplitWipe {
+            let ratio = self.compare.split_ratio.clamp(0.0, 1.0);
+            let split_x = media_viewport.min.x + media_viewport.width() * ratio;
+            let left_clip =
+                Rect::from_min_max(media_viewport.min, Pos2::new(split_x, media_viewport.max.y));
+            let right_clip =
+                Rect::from_min_max(Pos2::new(split_x, media_viewport.min.y), media_viewport.max);
+            if left_clip.width() > 0.5 {
+                self.paint_primary_in_slot(ui, ctx, media_viewport, left_clip, ppp);
+                self.paint_slot_badge(ui, left_clip, "A", &primary_name, 0.0);
+            }
+            if right_clip.width() > 0.5 {
+                if let Some(b_label) = self.compare.secondary_slots[0]
+                    .as_ref()
+                    .map(|sl| sl.label.clone())
+                {
+                    self.paint_secondary_slot(
+                        ui,
+                        ctx,
+                        0,
+                        media_viewport,
+                        right_clip,
+                        ppp,
+                        egui::Color32::WHITE,
+                    );
+                    self.paint_slot_badge(ui, right_clip, "B", &b_label, 0.0);
+                } else {
+                    self.paint_empty_compare_pane(ui, right_clip, "B", s.compare_drop_hint);
+                }
+            }
+
+            // Interactive vertical split-wipe handle.
+            // Keep the grip circle and grab hit-rect inside `media_viewport` even at 0% / 100%
+            // so the user can always grab it back from the window/fullscreen edge.
+            let grip_x = split_x.clamp(
+                media_viewport.min.x + 12.0,
+                (media_viewport.max.x - 12.0).max(media_viewport.min.x + 12.0),
+            );
+            let handle_min_x = (split_x - 12.0)
+                .min(grip_x - 12.0)
+                .max(media_viewport.min.x);
+            let handle_max_x = (split_x + 12.0)
+                .max(grip_x + 12.0)
+                .min(media_viewport.max.x);
+            let handle_rect = Rect::from_min_max(
+                Pos2::new(handle_min_x, media_viewport.min.y),
+                Pos2::new(handle_max_x, media_viewport.max.y),
+            );
+            let wipe_resp = ui.interact(
+                handle_rect,
+                egui::Id::new("compare-wipe-divider"),
+                egui::Sense::click_and_drag(),
+            );
+            self.compare.dragging_wipe = wipe_resp.dragged();
+            if wipe_resp.dragged() {
+                if let Some(pos) = ctx.pointer_interact_pos() {
+                    let edge_snap = 2.0_f32;
+                    let new_ratio = if pos.x <= media_viewport.min.x + edge_snap {
+                        0.0
+                    } else if pos.x >= media_viewport.max.x - edge_snap {
+                        1.0
+                    } else {
+                        ((pos.x - media_viewport.min.x) / media_viewport.width().max(1.0))
+                            .clamp(0.0, 1.0)
+                    };
+                    self.compare.split_ratio = new_ratio;
+                }
+            }
+            let divider_color = if wipe_resp.hovered() || wipe_resp.dragged() {
+                egui::Color32::from_rgb(0xFF, 0xD1, 0x66)
+            } else {
+                egui::Color32::from_white_alpha(220)
+            };
+            let line_min = media_viewport.min.x + 1.0;
+            let line_max = (media_viewport.max.x - 1.0).max(line_min);
+            let line_x = split_x.clamp(line_min, line_max);
+            ui.painter().line_segment(
+                [
+                    Pos2::new(line_x, media_viewport.min.y),
+                    Pos2::new(line_x, media_viewport.max.y),
+                ],
+                egui::Stroke::new(2.0_f32, divider_color),
+            );
+            let grip_center = Pos2::new(grip_x, media_viewport.center().y);
+            ui.painter()
+                .circle_filled(grip_center, 11.0, egui::Color32::from_black_alpha(190));
+            ui.painter().circle_stroke(
+                grip_center,
+                11.0,
+                egui::Stroke::new(1.5_f32, divider_color),
+            );
+            ui.painter().text(
+                grip_center,
+                egui::Align2::CENTER_CENTER,
+                "◀▶",
+                egui::FontId::proportional(9.0),
+                divider_color,
+            );
+            if wipe_resp.hovered() || wipe_resp.dragged() {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+        } else if target_panes == 2 && mode_2up == CompareLayoutMode::Flip {
+            self.compare.dragging_wipe = false;
+            if self.compare.flip_show_b {
+                if let Some(b_label) = self.compare.secondary_slots[0]
+                    .as_ref()
+                    .map(|sl| sl.label.clone())
+                {
+                    self.paint_secondary_slot(
+                        ui,
+                        ctx,
+                        0,
+                        media_viewport,
+                        media_viewport,
+                        ppp,
+                        egui::Color32::WHITE,
+                    );
+                    self.paint_slot_badge(ui, media_viewport, "B", &b_label, 0.0);
+                } else {
+                    self.paint_empty_compare_pane(ui, media_viewport, "B", s.compare_drop_hint);
+                }
+            } else {
+                self.paint_primary_in_slot(ui, ctx, media_viewport, media_viewport, ppp);
+                self.paint_slot_badge(ui, media_viewport, "A", &primary_name, 0.0);
+            }
+        } else if target_panes == 2 && mode_2up == CompareLayoutMode::Overlay {
+            self.compare.dragging_wipe = false;
+            let opacity_b = self.compare.overlay_opacity.clamp(0.0, 1.0);
+            let has_b = self.compare.secondary_slots[0].is_some();
+            let opacity_a = if has_b { 1.0 - opacity_b } else { 1.0 };
+            self.paint_primary_in_slot(ui, ctx, media_viewport, media_viewport, ppp);
+            self.paint_slot_badge_with_opacity(
+                ui,
+                media_viewport,
+                "A",
+                &primary_name,
+                0.0,
+                opacity_a,
+            );
+            if let Some(b_label) = self.compare.secondary_slots[0]
+                .as_ref()
+                .map(|sl| sl.label.clone())
+            {
+                let alpha = (opacity_b * 255.0).round() as u8;
+                if alpha > 0 {
+                    self.paint_secondary_slot(
+                        ui,
+                        ctx,
+                        0,
+                        media_viewport,
+                        media_viewport,
+                        ppp,
+                        egui::Color32::from_white_alpha(alpha),
+                    );
+                }
+                self.paint_slot_badge_with_opacity(
+                    ui,
+                    media_viewport,
+                    "B",
+                    &b_label,
+                    28.0,
+                    opacity_b,
+                );
+            } else {
+                let pill_rect = Rect::from_center_size(
+                    media_viewport.center(),
+                    egui::vec2(
+                        260.0_f32.min(media_viewport.width() - 24.0).max(100.0),
+                        32.0,
+                    ),
+                );
+                ui.painter().rect_filled(
+                    pill_rect,
+                    egui::CornerRadius::same(6),
+                    egui::Color32::from_black_alpha(185),
+                );
+                ui.painter().text(
+                    pill_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    s.compare_drop_hint,
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_white_alpha(220),
+                );
+            }
+        } else {
+            // 2-pane Side-by-Side, 3-pane Inverted Triangle (▽), or 4-pane 2×2 Grid.
+            self.compare.dragging_wipe = false;
+            let primary_rect = rects[0];
+            self.paint_primary_in_slot(ui, ctx, primary_rect, primary_rect, ppp);
+            ui.painter().rect_stroke(
+                primary_rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(36)),
+                egui::StrokeKind::Inside,
+            );
+            self.paint_slot_badge(ui, primary_rect, "A", &primary_name, 0.0);
+
+            let sec_count = self.compare.secondary_count();
+            for i in 0..sec_count {
+                let Some(&slot_rect) = rects.get(i + 1) else {
+                    break;
+                };
+                let letter = crate::compare::slot_letter(i + 1);
+                if let Some(label) = self.compare.secondary_slots[i]
+                    .as_ref()
+                    .map(|sl| sl.label.clone())
+                {
+                    self.paint_secondary_slot(
+                        ui,
+                        ctx,
+                        i,
+                        slot_rect,
+                        slot_rect,
+                        ppp,
+                        egui::Color32::WHITE,
+                    );
+                    ui.painter().rect_stroke(
+                        slot_rect,
+                        egui::CornerRadius::ZERO,
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(36)),
+                        egui::StrokeKind::Inside,
+                    );
+                    self.paint_slot_badge(ui, slot_rect, letter, &label, 0.0);
+                } else {
+                    self.paint_empty_compare_pane(ui, slot_rect, letter, s.compare_drop_hint);
+                }
+            }
+        }
+
+        // Highlight the exact target pane while dragging files over the window.
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let pointer_pos = live_drop_pointer_pos(ctx);
+            let target_pane = self.compare.drop_target_pane(pointer_pos);
+            ctx.request_repaint_after(Duration::from_millis(33));
+            if let Some(&target_rect) = rects.get(target_pane) {
+                let highlight = egui::Color32::from_rgb(0xFF, 0xD1, 0x66);
+                ui.painter().rect_filled(
+                    target_rect,
+                    egui::CornerRadius::ZERO,
+                    egui::Color32::from_rgba_unmultiplied(0xFF, 0xD1, 0x66, 28),
+                );
+                ui.painter().rect_stroke(
+                    target_rect.shrink(1.5),
+                    egui::CornerRadius::same(4),
+                    egui::Stroke::new(2.0_f32, highlight),
+                    egui::StrokeKind::Inside,
+                );
+                let letter = crate::compare::slot_letter(target_pane);
+                let banner = format!("[{letter}] {}", s.compare_drop_replace);
+                let banner_rect = Rect::from_center_size(
+                    target_rect.center(),
+                    egui::vec2(220.0_f32.min(target_rect.width() - 16.0).max(80.0), 30.0),
+                );
+                ui.painter().rect_filled(
+                    banner_rect,
+                    egui::CornerRadius::same(6),
+                    egui::Color32::from_black_alpha(205),
+                );
+                ui.painter().text(
+                    banner_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    banner,
+                    egui::FontId::proportional(12.0),
+                    highlight,
+                );
+            }
+        }
+    }
+
+    fn paint_empty_compare_pane(&self, ui: &mut Ui, rect: Rect, letter: &str, hint: &str) {
+        ui.painter().rect_stroke(
+            rect.shrink(2.0),
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_white_alpha(48)),
+            egui::StrokeKind::Inside,
+        );
+        self.paint_slot_badge(ui, rect, letter, "—", 0.0);
+        ui.painter().with_clip_rect(rect).text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            hint,
+            egui::FontId::proportional(12.5),
+            egui::Color32::from_white_alpha(180),
+        );
+    }
+
+    /// Paints slot A (primary media) inside `slot_viewport` clipped to `clip_rect`.
+    fn paint_primary_in_slot(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        slot_viewport: Rect,
+        clip_rect: Rect,
+        ppp: f32,
+    ) {
+        if let Some(frame) = self.current_stream_frame.as_ref() {
+            if frame.width > 0 && frame.height > 0 {
+                let effective_scale = canvas::effective_display_scale(
+                    slot_viewport,
+                    (frame.width, frame.height),
+                    self.state.zoom,
+                    self.state.fit_to_window,
+                    ppp,
+                );
+                let pixel_blend = match self.state.config.scale_filter {
+                    ScaleFilterMode::Smooth => 0.0,
+                    ScaleFilterMode::Nearest => 1.0,
+                    ScaleFilterMode::AutoNearestAbove200 => {
+                        canvas::auto_pixel_blend(effective_scale)
+                    }
+                };
+                let raw_rect = canvas::image_rect(
+                    slot_viewport,
+                    frame.width,
+                    frame.height,
+                    self.state.zoom,
+                    self.state.pan,
+                    self.state.fit_to_window,
+                );
+                let rect = canvas::snap_rect_to_physical_pixels(
+                    raw_rect,
+                    ppp,
+                    (frame.width, frame.height),
+                );
+                if frame.format == VideoFrameFormat::Nv12 && self.wgpu_render_state.is_some() {
+                    let color = self
+                        .stream
+                        .as_ref()
+                        .map(|s| *s.color_info())
+                        .unwrap_or_else(|| {
+                            VideoColorInfo::resolve_for_dimensions(frame.width, frame.height)
+                        });
+                    crate::video_wgpu::paint_nv12_frame_in_slot(
+                        ui.painter(),
+                        0,
+                        Arc::clone(frame),
+                        color,
+                        rect,
+                        clip_rect,
+                        pixel_blend,
+                        effective_scale,
+                    );
+                    return;
+                }
+                let pix_fmt = self.stream.as_ref().map(|s| s.info().pixel_format.as_str());
+                let fallback_color = self
+                    .stream
+                    .as_ref()
+                    .map(|s| *s.color_info())
+                    .unwrap_or_else(|| {
+                        VideoColorInfo::resolve_for_dimensions(frame.width, frame.height)
+                    });
+                let needs_update = self.texture_dirty
+                    || self
+                        .image_texture
+                        .as_ref()
+                        .is_none_or(|h| h.size() != [frame.width as usize, frame.height as usize]);
+                if needs_update {
+                    let color_img = if frame.format == VideoFrameFormat::Nv12 {
+                        decoded_frame_to_pixel_buffer(frame, &fallback_color)
+                            .map(|b| {
+                                egui::ColorImage::from_rgba_premultiplied(
+                                    [frame.width as usize, frame.height as usize],
+                                    &b.rgba8,
+                                )
+                            })
+                            .unwrap_or_else(|_| video_frame_color_image(frame, pix_fmt))
+                    } else {
+                        video_frame_color_image(frame, pix_fmt)
+                    };
+                    let handle = ctx.load_texture(
+                        "compare-primary-video",
+                        egui::ImageData::Color(Arc::new(color_img)),
+                        canvas::texture_options(self.state.config.scale_filter, self.state.zoom),
+                    );
+                    self.image_texture = Some(handle);
+                    self.texture_dirty = false;
+                }
+                if let Some(tex) = self.image_texture.as_ref() {
+                    ui.painter().with_clip_rect(clip_rect).image(
+                        tex.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                return;
+            }
+        }
+
+        // Primary still / PSD image.
+        if let Some(image) = self.state.current_image.as_ref() {
+            let width = image.buffer.width;
+            let height = image.buffer.height;
+            if width == 0 || height == 0 {
+                return;
+            }
+            let effective_scale = canvas::effective_display_scale(
+                slot_viewport,
+                (width, height),
+                self.state.zoom,
+                self.state.fit_to_window,
+                ppp,
+            );
+            let pixel_blend = match self.state.config.scale_filter {
+                ScaleFilterMode::Smooth => 0.0,
+                ScaleFilterMode::Nearest => 1.0,
+                ScaleFilterMode::AutoNearestAbove200 => canvas::auto_pixel_blend(effective_scale),
+            };
+            let raw_rect = canvas::image_rect(
+                slot_viewport,
+                width,
+                height,
+                self.state.zoom,
+                self.state.pan,
+                self.state.fit_to_window,
+            );
+            let rect = canvas::snap_rect_to_physical_pixels(raw_rect, ppp, (width, height));
+            if let Some(render_state) = self.wgpu_render_state.clone() {
+                if let Some(info) =
+                    crate::still_wgpu::uploaded_still_info(&render_state, width, height)
+                {
+                    let shader_scale = info.shader_effective_scale(effective_scale);
+                    crate::still_wgpu::paint_still_image(
+                        ui.painter(),
+                        rect,
+                        clip_rect,
+                        pixel_blend,
+                        shader_scale,
+                    );
+                    return;
+                }
+            }
+            if image.has_cpu_pixels() {
+                let needs_update = self.texture_dirty
+                    || self
+                        .image_texture
+                        .as_ref()
+                        .is_none_or(|h| h.size() != [width as usize, height as usize]);
+                if needs_update {
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &image.buffer.rgba8,
+                    );
+                    let handle = ctx.load_texture(
+                        "compare-primary-still",
+                        egui::ImageData::Color(Arc::new(color)),
+                        canvas::texture_options(self.state.config.scale_filter, self.state.zoom),
+                    );
+                    self.image_texture = Some(handle);
+                    self.texture_dirty = false;
+                }
+            }
+            if let Some(tex) = self.image_texture.as_ref() {
+                ui.painter().with_clip_rect(clip_rect).image(
+                    tex.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+    }
+
+    /// Paints secondary compare slot `index` (B/C/D) inside `slot_viewport`
+    /// clipped to `clip_rect`, sharing the synchronized zoom and pan.
+    /// When `tint` is semi-transparent (Overlay mode), uses the RGBA texture
+    /// path so alpha blending works uniformly for both videos and stills.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_secondary_slot(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &Context,
+        index: usize,
+        slot_viewport: Rect,
+        clip_rect: Rect,
+        ppp: f32,
+        tint: egui::Color32,
+    ) {
+        let has_wgpu = self.wgpu_render_state.is_some();
+        let zoom = self.state.zoom;
+        let pan = self.state.pan;
+        let fit = self.state.fit_to_window;
+        let scale_filter = self.state.config.scale_filter;
+        let Some(slot) = self
+            .compare
+            .secondary_slots
+            .get_mut(index)
+            .and_then(Option::as_mut)
+        else {
+            return;
+        };
+        if let Some(err) = slot.error.as_deref() {
+            ui.painter().with_clip_rect(clip_rect).text(
+                slot_viewport.center(),
+                egui::Align2::CENTER_CENTER,
+                err,
+                egui::FontId::proportional(12.0),
+                egui::Color32::from_rgb(0xFF, 0x7A, 0x7A),
+            );
+            return;
+        }
+        if slot.loading {
+            ui.painter().with_clip_rect(clip_rect).text(
+                slot_viewport.center(),
+                egui::Align2::CENTER_CENTER,
+                "Loading...",
+                egui::FontId::proportional(12.5),
+                egui::Color32::from_white_alpha(180),
+            );
+            return;
+        }
+
+        if let Some(frame) = slot.current_frame.as_ref() {
+            if frame.width > 0 && frame.height > 0 {
+                let effective_scale = canvas::effective_display_scale(
+                    slot_viewport,
+                    (frame.width, frame.height),
+                    zoom,
+                    fit,
+                    ppp,
+                );
+                let pixel_blend = match scale_filter {
+                    ScaleFilterMode::Smooth => 0.0,
+                    ScaleFilterMode::Nearest => 1.0,
+                    ScaleFilterMode::AutoNearestAbove200 => {
+                        canvas::auto_pixel_blend(effective_scale)
+                    }
+                };
+                let raw_rect =
+                    canvas::image_rect(slot_viewport, frame.width, frame.height, zoom, pan, fit);
+                let rect = canvas::snap_rect_to_physical_pixels(
+                    raw_rect,
+                    ppp,
+                    (frame.width, frame.height),
+                );
+                if frame.format == VideoFrameFormat::Nv12
+                    && has_wgpu
+                    && tint == egui::Color32::WHITE
+                {
+                    let color = slot
+                        .stream
+                        .as_ref()
+                        .map(|s| *s.color_info())
+                        .unwrap_or_else(|| {
+                            VideoColorInfo::resolve_for_dimensions(frame.width, frame.height)
+                        });
+                    crate::video_wgpu::paint_nv12_frame_in_slot(
+                        ui.painter(),
+                        slot.slot_id,
+                        Arc::clone(frame),
+                        color,
+                        rect,
+                        clip_rect,
+                        pixel_blend,
+                        effective_scale,
+                    );
+                    return;
+                }
+                let pix_fmt = slot.stream.as_ref().map(|s| s.info().pixel_format.as_str());
+                let fallback_color = slot
+                    .stream
+                    .as_ref()
+                    .map(|s| *s.color_info())
+                    .unwrap_or_else(|| {
+                        VideoColorInfo::resolve_for_dimensions(frame.width, frame.height)
+                    });
+                if slot.texture_dirty || slot.texture.is_none() {
+                    let color_img = if frame.format == VideoFrameFormat::Nv12 {
+                        decoded_frame_to_pixel_buffer(frame, &fallback_color)
+                            .map(|b| {
+                                egui::ColorImage::from_rgba_premultiplied(
+                                    [frame.width as usize, frame.height as usize],
+                                    &b.rgba8,
+                                )
+                            })
+                            .unwrap_or_else(|_| video_frame_color_image(frame, pix_fmt))
+                    } else {
+                        video_frame_color_image(frame, pix_fmt)
+                    };
+                    let tex_name = format!("compare-slot-{}", slot.slot_id);
+                    let options = canvas::texture_options(scale_filter, zoom);
+                    let handle = match slot.texture.take() {
+                        Some(mut h)
+                            if h.size() == [frame.width as usize, frame.height as usize] =>
+                        {
+                            h.set(egui::ImageData::Color(Arc::new(color_img)), options);
+                            h
+                        }
+                        _ => ctx.load_texture(
+                            tex_name,
+                            egui::ImageData::Color(Arc::new(color_img)),
+                            options,
+                        ),
+                    };
+                    slot.texture = Some(handle);
+                    slot.texture_dirty = false;
+                }
+                if let Some(tex) = slot.texture.as_ref() {
+                    ui.painter().with_clip_rect(clip_rect).image(
+                        tex.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        tint,
+                    );
+                }
+                return;
+            }
+        }
+
+        if let Some(image) = slot.image.as_ref() {
+            let width = image.buffer.width;
+            let height = image.buffer.height;
+            if width == 0 || height == 0 {
+                return;
+            }
+            if (slot.texture_dirty || slot.texture.is_none()) && image.has_cpu_pixels() {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [width as usize, height as usize],
+                    &image.buffer.rgba8,
+                );
+                let tex_name = format!("compare-slot-still-{}", slot.slot_id);
+                let handle = ctx.load_texture(
+                    tex_name,
+                    egui::ImageData::Color(Arc::new(color)),
+                    canvas::texture_options(scale_filter, zoom),
+                );
+                slot.texture = Some(handle);
+                slot.texture_dirty = false;
+            }
+            if let Some(tex) = slot.texture.as_ref() {
+                let raw_rect = canvas::image_rect(slot_viewport, width, height, zoom, pan, fit);
+                let rect = canvas::snap_rect_to_physical_pixels(raw_rect, ppp, (width, height));
+                ui.painter().with_clip_rect(clip_rect).image(
+                    tex.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    tint,
+                );
+            }
+        }
+    }
+
+    /// Draws a sleek corner badge (`A`/`B`/`C`/`D` + filename) inside a compare tile.
+    fn paint_slot_badge(
+        &self,
+        ui: &mut Ui,
+        tile_rect: Rect,
+        letter: &str,
+        filename: &str,
+        y_offset: f32,
+    ) {
+        self.paint_slot_badge_with_opacity(ui, tile_rect, letter, filename, y_offset, 1.0);
+    }
+
+    /// Draws a corner badge scaled by `opacity` (`0.0` hides the badge completely,
+    /// `0.0 < opacity <= 1.0` modulates visibility so active media stands out).
+    fn paint_slot_badge_with_opacity(
+        &self,
+        ui: &mut Ui,
+        tile_rect: Rect,
+        letter: &str,
+        filename: &str,
+        y_offset: f32,
+        opacity: f32,
+    ) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.005 || tile_rect.width() < 60.0 || tile_rect.height() < 32.0 {
+            return;
+        }
+        let vis = 0.22 + 0.78 * opacity;
+        let bg_alpha = (180.0 * vis).round().clamp(0.0, 255.0) as u8;
+        let letter_alpha = (255.0 * vis).round().clamp(0.0, 255.0) as u8;
+        let text_alpha = (230.0 * vis).round().clamp(0.0, 255.0) as u8;
+        let badge_pos = Pos2::new(tile_rect.min.x + 8.0, tile_rect.min.y + 8.0 + y_offset);
+        let max_text_w = (tile_rect.width() - 48.0).clamp(40.0, 220.0);
+        let child_rect = Rect::from_min_size(badge_pos, egui::vec2(max_text_w + 32.0, 24.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(child_rect), |ui| {
+            egui::Frame::NONE
+                .fill(egui::Color32::from_black_alpha(bg_alpha))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(6, 3))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(egui::RichText::new(letter).strong().size(11.0).color(
+                            egui::Color32::from_rgba_unmultiplied(0xFF, 0xD1, 0x66, letter_alpha),
+                        ));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(filename)
+                                    .size(11.0)
+                                    .color(egui::Color32::from_white_alpha(text_alpha)),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+        });
+    }
+}
+
+/// Decodes a still image (standard formats, PSD, or CLIP) off the UI thread
+/// for Compare Mode slots or Onion Skin overlays.
+fn decode_still_for_overlay(path: &Path) -> std::result::Result<DecodedImage, String> {
+    if is_layered_image_path(path) {
+        let is_clip = is_clip_path(path);
+        let source_format = if is_clip { "clip" } else { "psd" };
+        let (buffer, file_size) = if is_clip {
+            read_clip_preview_file(path).map_err(|e| e.to_string())?
+        } else {
+            read_psd_composite_with_size(path).map_err(|e| e.to_string())?
+        };
+        Ok(layered_decoded_image_with_file_size(
+            buffer,
+            file_size,
+            source_format,
+        ))
+    } else {
+        decode_file(path).map_err(|e| e.to_string())
     }
 }
 
@@ -7849,6 +9361,11 @@ impl eframe::App for StudioViewer {
             self.thumb_cache.clear();
             if let Some(stream) = self.stream.as_ref() {
                 stream.trim_idle_buffers();
+            }
+            for slot in self.compare.secondary_slots.iter().flatten() {
+                if let Some(stream) = slot.stream.as_ref() {
+                    stream.trim_idle_buffers();
+                }
             }
             if let Some(render_state) = self.wgpu_render_state.as_ref() {
                 let tuning = self.effective_hardware_profile.tuning();
@@ -8010,6 +9527,17 @@ impl eframe::App for StudioViewer {
                     self.handle_annotation_action(ctx, action);
                 }
             }
+            if self.compare.active {
+                let (cmp_bottom_y, cmp_hovered) =
+                    self.show_compare_bar(ctx, &tokens, s, right_reserve, fs_top_edge);
+                if cmp_hovered {
+                    self.pointer_over_chrome = true;
+                }
+                fs_top_edge = cmp_bottom_y;
+            }
+            if fs_top_edge > 0.0 {
+                self.last_fs_top_edge = fs_top_edge;
+            }
             if self.video.active {
                 let annotation_ticks: Vec<u64> = self
                     .annotate
@@ -8095,6 +9623,7 @@ impl eframe::App for StudioViewer {
             .is_some_and(|(rect, pos)| rect.contains(pos));
         let pointer_blocked = self.pointer_over_chrome
             || pointer_over_inline_text
+            || self.compare.dragging_wipe
             || self.state.video_scrubbing
             || self.state.show_settings_modal
             || self.update_modal_open
@@ -8225,9 +9754,31 @@ impl eframe::App for StudioViewer {
                 ChromeAction::Fullscreen => self.toggle_fullscreen(ctx),
             }
         }
+        self.update_cursor_auto_hide(ctx);
         self.schedule_chrome_repaint(ctx);
         self.schedule_video_repaint(ctx);
     }
+}
+
+/// Returns the live pointer position in egui logical viewport coordinates
+/// during an OS file drag-and-drop.
+///
+/// On Windows, OLE `IDropTarget` does not deliver `WM_MOUSEMOVE` events while
+/// dragging files from Explorer, leaving `pointer_hover_pos()` stale or `None`.
+/// Querying `GetCursorPos` and subtracting `viewport().inner_rect.min` yields
+/// the exact drop tile (A / B / C / D) even in 3-pane and 4-pane layouts.
+fn live_drop_pointer_pos(ctx: &Context) -> Option<Pos2> {
+    if let Some((px, py)) = external_bridge::platform::cursor_screen_pos() {
+        if let Some(inner) = ctx.input(|i| i.viewport().inner_rect) {
+            let ppp = ctx.pixels_per_point().max(0.5);
+            return Some(Pos2::new(
+                px as f32 / ppp - inner.min.x,
+                py as f32 / ppp - inner.min.y,
+            ));
+        }
+    }
+    ctx.pointer_hover_pos()
+        .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
 }
 
 /// Computes the clamped mip level and target `(width, height)` for 2x box

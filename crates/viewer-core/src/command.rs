@@ -410,6 +410,12 @@ pub fn default_mpc_be_commands() -> Vec<CommandMeta> {
             "clipboard",
             "Ctrl+Shift+C",
         ),
+        CommandMeta::new(
+            CommandId::new("mpc-be.compare_toggle"),
+            "Toggle multi-media compare mode",
+            "view",
+            "C",
+        ),
     ]
 }
 
@@ -421,7 +427,12 @@ mod tests {
     fn default_registry_contains_mpc_be_baseline() {
         let registry = CommandRegistry::default();
         assert_eq!(registry.commands().len(), default_mpc_be_commands().len());
-        assert_eq!(registry.commands().len(), 33);
+        assert_eq!(registry.commands().len(), 34);
+
+        assert_eq!(
+            registry.find_by_binding("C").map(|m| m.id.clone()),
+            Some(CommandId::new("mpc-be.compare_toggle"))
+        );
 
         assert_eq!(
             registry.find_by_binding("Space").map(|m| m.id.clone()),

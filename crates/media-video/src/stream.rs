@@ -1585,6 +1585,18 @@ impl StreamingVideoSession {
         self.child_cond.notify_all();
         result
     }
+
+    /// Non-mutating lookup of an already-cached frame (`frames` or
+    /// `loop_head`). Used by Onion Skin (`t-1` / `t+1`) so adjacent frames
+    /// overlay with zero extra seeks or decoder restarts.
+    pub fn peek_cached_frame(&self, frame_index: u64) -> Option<Arc<DecodedVideoFrame>> {
+        let guard = lock_shared(&self.shared);
+        guard
+            .frames
+            .get(&frame_index)
+            .or_else(|| guard.loop_head.get(&frame_index))
+            .map(Arc::clone)
+    }
 }
 
 impl Drop for StreamingVideoSession {

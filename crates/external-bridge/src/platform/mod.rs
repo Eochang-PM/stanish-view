@@ -100,3 +100,33 @@ pub fn system_memory_mb() -> Option<u64> {
         None
     }
 }
+
+/// Returns the live physical screen cursor coordinates `(x, y)` on Windows
+/// (useful during OLE file drag-and-drop when `WM_MOUSEMOVE` is not delivered),
+/// or `None` on other platforms where the windowing toolkit updates pointer
+/// coordinates directly.
+pub fn cursor_screen_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct WinPoint {
+            x: i32,
+            y: i32,
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetCursorPos(lp_point: *mut WinPoint) -> i32;
+        }
+        let mut pt = WinPoint { x: 0, y: 0 };
+        // SAFETY: `pt` is a valid, aligned out-parameter for Win32 `GetCursorPos`.
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}

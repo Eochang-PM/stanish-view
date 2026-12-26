@@ -548,6 +548,7 @@ pub enum StudioIcon {
     Pen,
     Eye,
     EyeOff,
+    Compare,
     Layers,
     Details,
     Settings,
@@ -742,6 +743,15 @@ fn paint_studio_icon(
                     Stroke::new(1.5_f32, fg),
                 );
             }
+        }
+        StudioIcon::Compare => {
+            // Split dual-pane comparison frame.
+            let rect = egui::Rect::from_center_size(c, Vec2::new(12.5, 9.6));
+            painter.rect_stroke(rect, CornerRadius::same(1), s, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [egui::pos2(c.x, rect.min.y), egui::pos2(c.x, rect.max.y)],
+                s,
+            );
         }
         StudioIcon::Layers => {
             // Top diamond.

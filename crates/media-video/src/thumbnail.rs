@@ -561,7 +561,12 @@ fn worker_loop(shared: &WorkerShared, config: &WorkerConfig) {
             if slot.shutdown {
                 return;
             }
-            slot.pending.take()
+            if let Some(job) = slot.pending.take() {
+                shared.ffi_cancel.store(false, Ordering::Relaxed);
+                Some(job)
+            } else {
+                None
+            }
         };
         let Some(job) = job else {
             continue;
@@ -575,7 +580,6 @@ fn worker_loop(shared: &WorkerShared, config: &WorkerConfig) {
                     slot.active_frame = Some(job.frame_index);
                     slot.cancelled = false;
                 }
-                shared.ffi_cancel.store(false, Ordering::Relaxed);
                 if ffi_decoder.is_none() {
                     match FfmpegFfiDecoder::open(
                         Arc::clone(ffi),

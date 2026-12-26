@@ -120,6 +120,10 @@ pub struct VideoSessionState {
     /// Wall-clock time of the previous playback tick; only meaningful
     /// while playing.
     pub last_tick: Option<Instant>,
+    /// Optional extended timeline length (in primary-FPS frame units) used
+    /// during Compare Mode when a secondary video is longer than the primary
+    /// video, so playback and looping run to the end of the longest video.
+    pub compare_total_frames: Option<u64>,
 }
 
 impl VideoSessionState {
@@ -148,6 +152,7 @@ impl VideoSessionState {
             volume: 1.0,
             scrubber_dragging: false,
             last_tick: None,
+            compare_total_frames: None,
         }
     }
 
@@ -169,6 +174,7 @@ impl VideoSessionState {
         self.clock.pause();
         self.last_tick = None;
         self.scrubber_dragging = false;
+        self.compare_total_frames = None;
     }
 
     /// Resets to the clean non-video state when switching to a still image.
@@ -188,6 +194,7 @@ impl VideoSessionState {
         self.clock.pause();
         self.last_tick = None;
         self.scrubber_dragging = false;
+        self.compare_total_frames = None;
     }
 
     /// Applies a successful probe result: the clock restarts at the first
@@ -212,7 +219,8 @@ impl VideoSessionState {
         self.clock.seek_to_pts(first_pts);
     }
 
-    pub fn total_frames(&self) -> u64 {
+    /// Frame count of the primary video itself (ignoring Compare Mode extension).
+    pub fn primary_total_frames(&self) -> u64 {
         if self.pts_table.is_empty() {
             self.info
                 .as_ref()
@@ -223,8 +231,32 @@ impl VideoSessionState {
         }
     }
 
+    /// Highest valid frame index of the primary video itself.
+    pub fn primary_max_frame_index(&self) -> u64 {
+        self.primary_total_frames().saturating_sub(1)
+    }
+
+    /// Active timeline frame count: in Compare Mode, extends to the longest
+    /// video's equivalent frame span so playback and looping never wrap early.
+    pub fn total_frames(&self) -> u64 {
+        self.primary_total_frames()
+            .max(self.compare_total_frames.unwrap_or(0))
+    }
+
     pub fn max_frame_index(&self) -> u64 {
         self.total_frames().saturating_sub(1)
+    }
+
+    /// Updates the Compare Mode timeline override (`None` to restore primary
+    /// length), clamping `current_frame` if the timeline shrank.
+    pub fn set_compare_total_frames(&mut self, longest_secondary: Option<u64>) {
+        self.compare_total_frames = longest_secondary.filter(|&n| n > 0);
+        let max_idx = self.max_frame_index();
+        if self.current_frame > max_idx {
+            self.current_frame = max_idx;
+            let pts = self.pts_for_frame(max_idx);
+            self.clock.seek_to_pts(pts);
+        }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -249,9 +281,11 @@ impl VideoSessionState {
         }
     }
 
-    /// Release a hold only when its exact target arrives.
+    /// Release a hold when its target (clamped to primary stream bounds) arrives.
     pub fn release_hold_if_reached(&mut self, frame: u64, now: Instant) -> bool {
-        if !matches!(self.intent, TransportIntent::HoldingForFrame { target } if target == frame) {
+        let primary_max = self.primary_max_frame_index();
+        if !matches!(self.intent, TransportIntent::HoldingForFrame { target } if target.min(primary_max) == frame)
+        {
             return false;
         }
         self.clock.play();
@@ -416,6 +450,15 @@ impl VideoSessionState {
             }
         }
         let duration_ns = self.info_fps().frame_duration_ns();
+        if self.compare_total_frames.is_some() {
+            if let Some(&last_pts) = self.pts_table.last() {
+                let last_idx = (self.pts_table.len() as u64).saturating_sub(1);
+                let extra = frame_index.saturating_sub(last_idx);
+                let extra_ns = u64::try_from(u128::from(extra).saturating_mul(duration_ns))
+                    .unwrap_or(u64::MAX);
+                return last_pts.saturating_add(extra_ns);
+            }
+        }
         u64::try_from((frame_index as u128).saturating_mul(duration_ns)).unwrap_or(u64::MAX)
     }
 
@@ -437,8 +480,9 @@ impl VideoSessionState {
     /// to its requested target so a late playback frame cannot undo a
     /// backward seek.
     pub fn accept_video_frame(&mut self, frame_index: u64) -> bool {
+        let primary_max = self.primary_max_frame_index();
         if let Some(explicit) = self.explicit_seek_frame {
-            if frame_index != explicit {
+            if frame_index != explicit.min(primary_max) {
                 return false;
             }
         } else if self
@@ -448,7 +492,10 @@ impl VideoSessionState {
             return false;
         }
         self.displayed_frame = Some(frame_index);
-        if self.explicit_seek_frame == Some(frame_index) {
+        if self
+            .explicit_seek_frame
+            .is_some_and(|explicit| explicit.min(primary_max) == frame_index)
+        {
             self.explicit_seek_frame = None;
         }
         true
@@ -579,19 +626,27 @@ impl VideoSessionState {
             .min(Duration::from_millis(100));
         self.last_tick = Some(now);
         self.clock.advance(elapsed.as_nanos() as u64);
-        let target = if self.pts_table.is_empty() {
-            // A backend may omit the PTS table while still reporting a frame
-            // count. Keep playback moving with integer rational-FPS math in
-            // that case instead of leaving a permanent playback stall.
+        let target = if !self.pts_table.is_empty()
+            && self.clock.current_pts_ns() <= self.pts_table[self.pts_table.len() - 1]
+        {
+            select_frame_for_pts(&self.pts_table, self.clock.current_pts_ns())?
+        } else {
             let frame_ns = self.info_fps().frame_duration_ns();
             if frame_ns == 0 || self.total_frames() == 0 {
                 return None;
             }
-            let frame_index = (u128::from(self.clock.current_pts_ns()) / frame_ns)
-                .min(u128::from(self.max_frame_index()));
+            let frame_index = if let Some(&last_pts) = self.pts_table.last() {
+                let base = (self.pts_table.len() as u64).saturating_sub(1);
+                let extra =
+                    u128::from(self.clock.current_pts_ns().saturating_sub(last_pts)) / frame_ns;
+                u128::from(base)
+                    .saturating_add(extra)
+                    .min(u128::from(self.max_frame_index()))
+            } else {
+                (u128::from(self.clock.current_pts_ns()) / frame_ns)
+                    .min(u128::from(self.max_frame_index()))
+            };
             u64::try_from(frame_index).unwrap_or(u64::MAX)
-        } else {
-            select_frame_for_pts(&self.pts_table, self.clock.current_pts_ns())?
         };
         let last_index = self.max_frame_index();
         if target >= last_index {

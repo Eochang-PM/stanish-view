@@ -166,6 +166,18 @@ pub struct UiStrings {
     pub open_media_dialog: &'static str,
     pub media_files_filter: &'static str,
     pub welcome_hint: &'static str,
+    // Compare mode.
+    pub compare: &'static str,
+    pub compare_side_by_side: &'static str,
+    pub compare_wipe: &'static str,
+    pub compare_flip: &'static str,
+    pub compare_overlay: &'static str,
+    pub compare_2up: &'static str,
+    pub compare_3up: &'static str,
+    pub compare_4up: &'static str,
+    pub compare_drop_hint: &'static str,
+    pub compare_drop_replace: &'static str,
+    pub compare_opacity: &'static str,
 }
 
 /// Japanese label table (default).
@@ -230,7 +242,7 @@ pub const JA: UiStrings = UiStrings {
     save_annotation: "保存 (.ann.json)",
     export_png: "PNG書き出し",
     export_psd: "PSD書き出し",
-    export_menu: "書き出し ▾",
+    export_menu: "書き出し",
     export_current_frame: "現在のフレームを書き出し (PNG)",
     export_annotated_frames: "書き込みフレームを一括書き出し",
     export_sequence: "連番PNG書き出し...",
@@ -316,6 +328,17 @@ pub const JA: UiStrings = UiStrings {
     open_media_dialog: "メディアを開く",
     media_files_filter: "メディアファイル",
     welcome_hint: "画像をドラッグ＆ドロップするか、「開く」を使用してください。",
+    compare: "比較モード (C)",
+    compare_side_by_side: "並列",
+    compare_wipe: "ワイプ",
+    compare_flip: "切替",
+    compare_overlay: "透過",
+    compare_2up: "2画面",
+    compare_3up: "3画面",
+    compare_4up: "4画面",
+    compare_drop_hint: "ファイルをここにドロップ",
+    compare_drop_replace: "ここにドロップして差し替え",
+    compare_opacity: "透明度",
 };
 
 /// English label table, mirroring the previous hardcoded labels.
@@ -380,7 +403,7 @@ pub const EN: UiStrings = UiStrings {
     save_annotation: "Save (.ann.json)",
     export_png: "Export PNG",
     export_psd: "Export PSD",
-    export_menu: "Export ▾",
+    export_menu: "Export",
     export_current_frame: "Export Current Frame (PNG)",
     export_annotated_frames: "Export All Annotated Frames",
     export_sequence: "Export Image Sequence...",
@@ -467,6 +490,17 @@ pub const EN: UiStrings = UiStrings {
     open_media_dialog: "Open media",
     media_files_filter: "Media files",
     welcome_hint: "Drag & drop an image, or use Open…",
+    compare: "Compare (C)",
+    compare_side_by_side: "Side-by-Side",
+    compare_wipe: "Wipe",
+    compare_flip: "Flip",
+    compare_overlay: "Overlay",
+    compare_2up: "2-Up",
+    compare_3up: "3-Up",
+    compare_4up: "4-Up",
+    compare_drop_hint: "Drop a file here",
+    compare_drop_replace: "Drop here to replace",
+    compare_opacity: "Opacity",
 };
 
 /// Resolves the label table for `lang`; a const pointer lookup.
@@ -501,7 +535,7 @@ mod tests {
     /// Every field of a label table, in declaration order. Keeping this
     /// exhaustive means a new field added to `UiStrings` without a test
     /// entry fails compilation here instead of slipping through untested.
-    fn all_values(s: &UiStrings) -> [&'static str; 144] {
+    fn all_values(s: &UiStrings) -> [&'static str; 155] {
         [
             s.open,
             s.annotate,
@@ -647,6 +681,17 @@ mod tests {
             s.open_media_dialog,
             s.media_files_filter,
             s.welcome_hint,
+            s.compare,
+            s.compare_side_by_side,
+            s.compare_wipe,
+            s.compare_flip,
+            s.compare_overlay,
+            s.compare_2up,
+            s.compare_3up,
+            s.compare_4up,
+            s.compare_drop_hint,
+            s.compare_drop_replace,
+            s.compare_opacity,
         ]
     }
 
