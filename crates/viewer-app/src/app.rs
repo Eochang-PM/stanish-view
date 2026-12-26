@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Context, Pos2, Rect, TextureHandle, Ui};
 use external_bridge::launcher::ExternalAppLauncher;
 use external_bridge::platform::{
-    association_bridge, classify_storage_locality, clipboard_bridge, StorageLocality,
+    association_bridge, classify_storage_locality, clipboard_bridge, BitstreamCodec,
+    BitstreamOutputStream, Hdr10StaticMetadata, HdrColorMatrix, HdrColorRange, HdrFrameFormat,
+    HdrOverlayContent, HdrOverlayTooltip, HdrPgsBitmap, HdrPresentParams, HdrTransfer,
+    StorageLocality, WindowsHdrPresenter,
 };
 use external_bridge::watcher::FileChangeWatcher;
 use media_annotate::FlatPngExporter;
@@ -29,14 +32,15 @@ use media_psd::{
     read_psd_document_layers_only_bytes, LayeredPsdExporter, PreparedPsd, PsdDocument, PsdLayer,
 };
 use media_video::{
-    decoded_frame_to_pixel_buffer, install_ffmpeg_lgpl, managed_ffmpeg_dir,
-    supports_nv12_stream_output, thumbnail_bucket, DebounceDecision, FfmpegFfiApi,
-    FfmpegFfiBackend, FfmpegProcessBackend, HoverDebounce, StreamingVideoSession,
-    StudioVideoEngine, ThumbnailCache, ThumbnailImage, ThumbnailWorker, VideoColorInfo,
-    VideoDecodeBackend,
+    decoded_frame_to_pixel_buffer, install_ffmpeg_lgpl, managed_ffmpeg_dir, probe_media_tracks,
+    spawn_spdif_passthrough_ffmpeg, supports_nv12_stream_output, supports_p010_stream_output,
+    thumbnail_bucket, DebounceDecision, FfmpegFfiApi, FfmpegFfiBackend, FfmpegFfiSpdifSession,
+    FfmpegProcessBackend, FfmpegToolchain, HoverDebounce, LiveSubtitleSession, MediaTrackList,
+    StreamingVideoSession, StudioVideoEngine, SubtitleSource, ThumbnailCache, ThumbnailImage,
+    ThumbnailWorker, VideoAudioPlayer, VideoColorInfo, VideoDecodeBackend,
 };
 use viewer_core::annotation::AnnotationKind;
-use viewer_core::color::ColorMetadata;
+use viewer_core::color::{ColorMatrix, ColorMetadata, ColorRange, TransferFunc};
 use viewer_core::command::CommandId;
 use viewer_core::config::{
     default_pictures_dir, load_config, resolve_config_path, resolve_screenshot_dir, save_config,
@@ -119,6 +123,11 @@ enum UiMessage {
     /// pull from the bounded window.
     VideoStreamFrameReady {
         ui_session: SessionId,
+    },
+    /// Opt-in advanced player: background ffprobe + sidecar subtitle scan completed.
+    MediaTracksProbed {
+        ui_session: SessionId,
+        tracks: MediaTrackList,
     },
     /// Batch I (P1): one hover thumbnail extracted by the parked
     /// thumbnail worker (stamped with its video `SessionId`).
@@ -448,6 +457,7 @@ struct Startup {
     psd_worker_handle: Option<std::thread::JoinHandle<()>>,
     video_backend_error: Option<String>,
     wgpu_render_state: Option<eframe::egui_wgpu::RenderState>,
+    parent_hwnd: Option<isize>,
 }
 
 /// Editable copy of the persisted settings shown in the settings window.
@@ -462,6 +472,7 @@ struct SettingsDraft {
     video_seek_seconds: u32,
     auto_check_updates: bool,
     show_full_filename: bool,
+    advanced_video_player: bool,
     screenshot_dir: String,
     external_apps: Vec<ExternalAppPreset>,
     shortcuts: std::collections::BTreeMap<String, String>,
@@ -482,6 +493,7 @@ impl SettingsDraft {
             video_seek_seconds: config.video_seek_seconds.clamp(1, 120),
             auto_check_updates: config.auto_check_updates,
             show_full_filename: config.show_full_filename,
+            advanced_video_player: config.advanced_video_player,
             screenshot_dir: config.screenshot_dir.clone().unwrap_or_default(),
             external_apps: config.external_apps.clone(),
             shortcuts: config.shortcuts.clone(),
@@ -628,6 +640,7 @@ pub fn run() -> eframe::Result<()> {
         psd_worker_handle: None,
         video_backend_error: None,
         wgpu_render_state: None,
+        parent_hwnd: None,
     };
     let renderer = select_renderer(std::env::var("SMV_RENDERER").ok().as_deref());
     let mut viewport = egui::ViewportBuilder::default()
@@ -662,6 +675,15 @@ pub fn run() -> eframe::Result<()> {
             // thread creation until actually needed so image-only launches
             // start faster with minimal threads and RAM.
             let mut startup = startup;
+            #[cfg(windows)]
+            {
+                use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+                if let Ok(handle) = cc.window_handle() {
+                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                        startup.parent_hwnd = Some(win32.hwnd.get());
+                    }
+                }
+            }
             if let Some(render_state) = cc.wgpu_render_state.clone() {
                 crate::video_wgpu::init_nv12_renderer(&render_state);
                 crate::still_wgpu::init_still_renderer(&render_state);
@@ -1052,11 +1074,13 @@ fn detect_video_backends(managed_dir: &Path) -> std::result::Result<DetectedVide
 /// (`FfmpegFfiApi`) and automatically falls back to `FfmpegProcessBackend` on
 /// any failure. `StudioVideoEngine` (and its prefetch thread) is created lazily
 /// only if a legacy `Step` command is ever dispatched.
+#[allow(clippy::too_many_arguments)]
 fn spawn_video_worker(
     ffi_api: Option<Arc<FfmpegFfiApi>>,
     process_backend: Option<Arc<FfmpegProcessBackend>>,
     hardware_profile: HardwareProfilePref,
     prefer_nv12: bool,
+    prefer_p010: bool,
     ui_tx: Sender<UiMessage>,
     ctx: Context,
     cmd_rx: Receiver<VideoWorkerCommand>,
@@ -1137,7 +1161,9 @@ fn spawn_video_worker(
                             };
 
                             // 1) Try direct in-process FFmpeg LGPL FFI first.
-                            let requested_format = if prefer_nv12 {
+                            let requested_format = if prefer_p010 {
+                                VideoFrameFormat::P010
+                            } else if prefer_nv12 {
                                 VideoFrameFormat::Nv12
                             } else {
                                 VideoFrameFormat::Rgba8
@@ -1167,7 +1193,11 @@ fn spawn_video_worker(
                                     if let Some(backend) = process_backend.as_ref() {
                                         match backend.probe_stream_fast_with_color(&path) {
                                             Ok((info, color)) => {
-                                                let process_format = if prefer_nv12
+                                                let process_format = if prefer_p010
+                                                    && supports_p010_stream_output(&info)
+                                                {
+                                                    VideoFrameFormat::P010
+                                                } else if prefer_nv12
                                                     && supports_nv12_stream_output(&info)
                                                 {
                                                     VideoFrameFormat::Nv12
@@ -1227,7 +1257,9 @@ fn spawn_video_worker(
                                     }
                                 })
                             };
-                            let requested_format = if prefer_nv12 {
+                            let requested_format = if prefer_p010 {
+                                VideoFrameFormat::P010
+                            } else if prefer_nv12 {
                                 VideoFrameFormat::Nv12
                             } else {
                                 VideoFrameFormat::Rgba8
@@ -1254,7 +1286,11 @@ fn spawn_video_worker(
                                     if let Some(backend) = process_backend.as_ref() {
                                         match backend.probe_stream_fast_with_color(&path) {
                                             Ok((info, color)) => {
-                                                let process_format = if prefer_nv12
+                                                let process_format = if prefer_p010
+                                                    && supports_p010_stream_output(&info)
+                                                {
+                                                    VideoFrameFormat::P010
+                                                } else if prefer_nv12
                                                     && supports_nv12_stream_output(&info)
                                                 {
                                                     VideoFrameFormat::Nv12
@@ -1392,6 +1428,558 @@ struct TextResizeState {
 }
 
 /// The native viewer application.
+struct PgsCueCache {
+    cue_start_ns: u64,
+    canvas_width: u16,
+    canvas_height: u16,
+    textures: Vec<(TextureHandle, u16, u16, u16, u16)>,
+    raw_bitmaps: Vec<(u16, u16, u16, u16, Vec<u8>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpdifFeederCmd {
+    PlayFrom(u64),
+    Pause,
+    Shutdown,
+}
+
+struct SpdifFeederState {
+    generation: u64,
+    acked_generation: u64,
+    cmd: SpdifFeederCmd,
+    dead: bool,
+}
+
+struct SpdifFeederControl {
+    state: Mutex<SpdifFeederState>,
+    cmd_cv: Condvar,
+    ack_cv: Condvar,
+    interrupt: std::sync::atomic::AtomicBool,
+}
+
+impl SpdifFeederControl {
+    fn new(initial_pts_ns: u64) -> Self {
+        Self {
+            state: Mutex::new(SpdifFeederState {
+                generation: 1,
+                acked_generation: 0,
+                cmd: SpdifFeederCmd::PlayFrom(initial_pts_ns),
+                dead: false,
+            }),
+            cmd_cv: Condvar::new(),
+            ack_cv: Condvar::new(),
+            interrupt: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn pause_and_wait(&self) {
+        use std::sync::atomic::Ordering;
+        self.interrupt.store(true, Ordering::Release);
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.dead {
+            return;
+        }
+        state.generation = state.generation.saturating_add(1);
+        let target = state.generation;
+        state.cmd = SpdifFeederCmd::Pause;
+        self.cmd_cv.notify_all();
+        while !state.dead && state.acked_generation < target {
+            state = match self.ack_cv.wait(state) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+        }
+    }
+
+    fn resume_from(&self, pts_ns: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        if state.dead {
+            return false;
+        }
+        self.interrupt.store(false, Ordering::Release);
+        state.generation = state.generation.saturating_add(1);
+        state.cmd = SpdifFeederCmd::PlayFrom(pts_ns);
+        self.cmd_cv.notify_all();
+        true
+    }
+
+    fn request_shutdown(&self) {
+        use std::sync::atomic::Ordering;
+        self.interrupt.store(true, Ordering::Release);
+        if let Ok(mut state) = self.state.lock() {
+            state.generation = state.generation.saturating_add(1);
+            state.cmd = SpdifFeederCmd::Shutdown;
+            self.cmd_cv.notify_all();
+        }
+    }
+}
+
+struct PersistentSpdifFeeder {
+    video_path: PathBuf,
+    stream_index: usize,
+    control: Arc<SpdifFeederControl>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PersistentSpdifFeeder {
+    fn matches(&self, video_path: &Path, stream_index: usize) -> bool {
+        self.stream_index == stream_index && self.video_path == video_path
+    }
+
+    fn shutdown(&mut self) {
+        self.control.request_shutdown();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Manages a Windows WASAPI Exclusive IEC 61937 bitstream stream fed primarily
+/// by a persistent in-process FFmpeg LGPL FFI session (`FfmpegFfiSpdifSession`)
+/// with automatic fallback to `ffmpeg -c:a copy -f spdif pipe:1`.
+///
+/// Keeps both the WASAPI Exclusive HDMI link and the input `AVFormatContext`
+/// open across seeks and scrubbing so neither HDMI re-handshake nor file
+/// re-open/probing occurs on seek.
+struct BitstreamAudioPlayer {
+    stream: BitstreamOutputStream,
+    requested_codec: BitstreamCodec,
+    source_sample_rate: u32,
+    ffi_feeder: Option<PersistentSpdifFeeder>,
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    feeder_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BitstreamAudioPlayer {
+    #[allow(clippy::too_many_arguments)]
+    fn try_start(
+        ffi_api: Option<Arc<FfmpegFfiApi>>,
+        toolchain: Option<FfmpegToolchain>,
+        video_path: &Path,
+        stream_index: usize,
+        codec: BitstreamCodec,
+        source_sample_rate: u32,
+        source_channels: u16,
+        pts_ns: u64,
+        muted: bool,
+    ) -> Option<Self> {
+        let stream =
+            match BitstreamOutputStream::try_open(codec, source_sample_rate, source_channels) {
+                Ok(s) => s,
+                Err(_) if codec == BitstreamCodec::DtsHd => BitstreamOutputStream::try_open(
+                    BitstreamCodec::Dts,
+                    source_sample_rate,
+                    source_channels,
+                )
+                .ok()?,
+                Err(_) => return None,
+            };
+        let mut player = Self {
+            stream,
+            requested_codec: codec,
+            source_sample_rate,
+            ffi_feeder: None,
+            stop_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            child: Arc::new(Mutex::new(None)),
+            feeder_handle: None,
+        };
+        if !player.reseek(ffi_api, toolchain, video_path, stream_index, pts_ns, muted) {
+            return None;
+        }
+        Some(player)
+    }
+
+    fn matches(&self, codec: BitstreamCodec, source_sample_rate: u32) -> bool {
+        self.requested_codec == codec && self.source_sample_rate == source_sample_rate
+    }
+
+    fn stop_fallback_feeder(&mut self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+            }
+        }
+        if let Some(handle) = self.feeder_handle.take() {
+            let _ = handle.join();
+        }
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.wait();
+            }
+        }
+    }
+
+    /// Pauses the active spdif feeder and flushes queued bytes while keeping
+    /// both the WASAPI Exclusive HDMI output and the in-process FFI demuxer
+    /// session open (outputs clean digital silence).
+    fn pause_feeder(&mut self) {
+        if let Some(feeder) = self.ffi_feeder.as_ref() {
+            feeder.control.pause_and_wait();
+        }
+        self.stop_fallback_feeder();
+        self.stream.queue().clear();
+    }
+
+    /// Seeks the spdif feeder to `pts_ns`, reusing both the open WASAPI
+    /// Exclusive stream and (for the same file/track) the open in-process
+    /// `FfmpegFfiSpdifSession` so seeks perform only a single `av_seek_frame`.
+    fn reseek(
+        &mut self,
+        ffi_api: Option<Arc<FfmpegFfiApi>>,
+        toolchain: Option<FfmpegToolchain>,
+        video_path: &Path,
+        stream_index: usize,
+        pts_ns: u64,
+        muted: bool,
+    ) -> bool {
+        self.stream.set_muted(muted);
+
+        // Instant fast path: reuse persistent in-process FFI demuxer thread.
+        if let Some(feeder) = self.ffi_feeder.as_ref() {
+            if feeder.matches(video_path, stream_index) {
+                feeder.control.pause_and_wait();
+                self.stream.queue().clear();
+                if feeder.control.resume_from(pts_ns) {
+                    return true;
+                }
+            }
+        }
+
+        // File/track changed or previous persistent feeder died: shut it down cleanly.
+        if let Some(mut old_feeder) = self.ffi_feeder.take() {
+            old_feeder.shutdown();
+        }
+        self.stop_fallback_feeder();
+        self.stream.queue().clear();
+
+        let can_try_ffi = ffi_api
+            .as_ref()
+            .is_some_and(|api| api.supports_spdif_muxing());
+        if !can_try_ffi && toolchain.is_none() {
+            return false;
+        }
+
+        let active_codec = self.stream.codec();
+        let is_dtshd = active_codec.needs_dtshd_rate();
+        let path_owned = video_path.to_path_buf();
+        let queue = self.stream.queue();
+
+        // Persistent in-process FFI feeder thread.
+        if can_try_ffi {
+            if let Some(api) = ffi_api {
+                let control = Arc::new(SpdifFeederControl::new(pts_ns));
+                let ctrl_thread = Arc::clone(&control);
+                let child_ref = Arc::clone(&self.child);
+                let path_for_thread = path_owned.clone();
+                let Ok(handle) = std::thread::Builder::new()
+                    .name("stanish-spdif-feeder".into())
+                    .spawn(move || {
+                        use std::io::Read;
+                        use std::sync::atomic::Ordering;
+
+                        let push_all = |data: &[u8]| -> bool {
+                            let mut offset = 0usize;
+                            while offset < data.len()
+                                && !ctrl_thread.interrupt.load(Ordering::Acquire)
+                            {
+                                let pushed = queue.push(&data[offset..]);
+                                offset += pushed;
+                                if offset < data.len() {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                            }
+                            !ctrl_thread.interrupt.load(Ordering::Acquire)
+                        };
+
+                        match FfmpegFfiSpdifSession::open(api, &path_for_thread, stream_index) {
+                            Ok(mut session) => loop {
+                                let (run_gen, target_pts) = {
+                                    let Ok(mut state) = ctrl_thread.state.lock() else {
+                                        return;
+                                    };
+                                    loop {
+                                        match state.cmd {
+                                            SpdifFeederCmd::Shutdown => {
+                                                state.acked_generation = state.generation;
+                                                state.dead = true;
+                                                ctrl_thread.ack_cv.notify_all();
+                                                return;
+                                            }
+                                            SpdifFeederCmd::Pause => {
+                                                if state.acked_generation != state.generation {
+                                                    state.acked_generation = state.generation;
+                                                    ctrl_thread.ack_cv.notify_all();
+                                                }
+                                            }
+                                            SpdifFeederCmd::PlayFrom(pts) => {
+                                                if state.acked_generation != state.generation {
+                                                    break (state.generation, pts);
+                                                }
+                                            }
+                                        }
+                                        state = match ctrl_thread.cmd_cv.wait(state) {
+                                            Ok(s) => s,
+                                            Err(_) => return,
+                                        };
+                                    }
+                                };
+
+                                let mut wrote_any = false;
+                                let res = session.stream_from(
+                                    target_pts,
+                                    is_dtshd,
+                                    &ctrl_thread.interrupt,
+                                    |chunk| {
+                                        if !chunk.is_empty() {
+                                            wrote_any = true;
+                                        }
+                                        push_all(chunk)
+                                    },
+                                );
+
+                                let Ok(mut state) = ctrl_thread.state.lock() else {
+                                    return;
+                                };
+                                if res.is_err() && !ctrl_thread.interrupt.load(Ordering::Acquire) {
+                                    state.dead = true;
+                                    state.acked_generation = state.generation;
+                                    ctrl_thread.ack_cv.notify_all();
+                                    drop(state);
+                                    if !wrote_any {
+                                        if let Some(ref tc) = toolchain {
+                                            if let Ok(mut child) = spawn_spdif_passthrough_ffmpeg(
+                                                tc,
+                                                &path_for_thread,
+                                                stream_index,
+                                                target_pts,
+                                                is_dtshd,
+                                            ) {
+                                                if let Some(mut stdout) = child.stdout.take() {
+                                                    let ok_store =
+                                                        if let Ok(mut guard) = child_ref.lock() {
+                                                            if ctrl_thread
+                                                                .interrupt
+                                                                .load(Ordering::Acquire)
+                                                            {
+                                                                let _ = child.kill();
+                                                                let _ = child.wait();
+                                                                false
+                                                            } else {
+                                                                *guard = Some(child);
+                                                                true
+                                                            }
+                                                        } else {
+                                                            false
+                                                        };
+                                                    if ok_store {
+                                                        let mut buf = [0u8; 8192];
+                                                        while !ctrl_thread
+                                                            .interrupt
+                                                            .load(Ordering::Acquire)
+                                                        {
+                                                            let n = match stdout.read(&mut buf) {
+                                                                Ok(0) | Err(_) => break,
+                                                                Ok(n) => n,
+                                                            };
+                                                            if !push_all(&buf[..n]) {
+                                                                break;
+                                                            }
+                                                        }
+                                                        if let Ok(mut guard) = child_ref.lock() {
+                                                            if let Some(mut c) = guard.take() {
+                                                                let _ = c.kill();
+                                                                let _ = c.wait();
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    let _ = child.kill();
+                                                    let _ = child.wait();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
+                                if state.generation == run_gen {
+                                    state.acked_generation = run_gen;
+                                    ctrl_thread.ack_cv.notify_all();
+                                }
+                            },
+                            Err(_) => {
+                                // FFI open failed: mark persistent feeder dead and
+                                // fall back to `ffmpeg.exe` for this playback request.
+                                if let Ok(mut state) = ctrl_thread.state.lock() {
+                                    state.dead = true;
+                                    state.acked_generation = state.generation;
+                                    ctrl_thread.ack_cv.notify_all();
+                                }
+                                let Some(toolchain) = toolchain else {
+                                    return;
+                                };
+                                if ctrl_thread.interrupt.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let Ok(mut child) = spawn_spdif_passthrough_ffmpeg(
+                                    &toolchain,
+                                    &path_for_thread,
+                                    stream_index,
+                                    pts_ns,
+                                    is_dtshd,
+                                ) else {
+                                    return;
+                                };
+                                let Some(mut stdout) = child.stdout.take() else {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    return;
+                                };
+                                if let Ok(mut guard) = child_ref.lock() {
+                                    if ctrl_thread.interrupt.load(Ordering::Acquire) {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                        return;
+                                    }
+                                    *guard = Some(child);
+                                }
+                                let mut buf = [0u8; 8192];
+                                while !ctrl_thread.interrupt.load(Ordering::Acquire) {
+                                    let n = match stdout.read(&mut buf) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => n,
+                                    };
+                                    if !push_all(&buf[..n]) {
+                                        break;
+                                    }
+                                }
+                                if let Ok(mut guard) = child_ref.lock() {
+                                    if let Some(mut c) = guard.take() {
+                                        let _ = c.kill();
+                                        let _ = c.wait();
+                                    }
+                                }
+                            }
+                        }
+                    })
+                else {
+                    return false;
+                };
+                self.ffi_feeder = Some(PersistentSpdifFeeder {
+                    video_path: path_owned,
+                    stream_index,
+                    control,
+                    handle: Some(handle),
+                });
+                return true;
+            }
+        }
+
+        // Pure fallback when FFI is unavailable: `ffmpeg -c:a copy -f spdif pipe:1`.
+        let Some(toolchain) = toolchain else {
+            return false;
+        };
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop_flag);
+        let child_ref = Arc::clone(&self.child);
+        self.stop_flag = stop_flag;
+
+        let Ok(feeder_handle) = std::thread::Builder::new()
+            .name("stanish-spdif-feeder".into())
+            .spawn(move || {
+                use std::io::Read;
+                use std::sync::atomic::Ordering;
+
+                let push_all = |data: &[u8]| -> bool {
+                    let mut offset = 0usize;
+                    while offset < data.len() && !stop_thread.load(Ordering::Acquire) {
+                        let pushed = queue.push(&data[offset..]);
+                        offset += pushed;
+                        if offset < data.len() {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    !stop_thread.load(Ordering::Acquire)
+                };
+
+                let Ok(mut child) = spawn_spdif_passthrough_ffmpeg(
+                    &toolchain,
+                    &path_owned,
+                    stream_index,
+                    pts_ns,
+                    is_dtshd,
+                ) else {
+                    return;
+                };
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                };
+                if let Ok(mut guard) = child_ref.lock() {
+                    if stop_thread.load(Ordering::Acquire) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    *guard = Some(child);
+                }
+
+                let mut buf = [0u8; 8192];
+                while !stop_thread.load(Ordering::Acquire) {
+                    let n = match stdout.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    if !push_all(&buf[..n]) {
+                        break;
+                    }
+                }
+                if let Ok(mut guard) = child_ref.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+            })
+        else {
+            return false;
+        };
+        self.feeder_handle = Some(feeder_handle);
+        true
+    }
+
+    fn active_label(&self) -> &'static str {
+        self.stream.codec().display_name()
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.stream.set_muted(muted);
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut feeder) = self.ffi_feeder.take() {
+            feeder.shutdown();
+        }
+        self.stop_fallback_feeder();
+        self.stream.queue().clear();
+        self.stream.stop();
+    }
+}
+
+impl Drop for BitstreamAudioPlayer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 struct StudioViewer {
     state: ViewerState,
     canvas: Canvas,
@@ -1414,6 +2002,14 @@ struct StudioViewer {
     image_texture_mip_level: usize,
     psd_color_image: Option<Arc<egui::ColorImage>>,
     wgpu_render_state: Option<eframe::egui_wgpu::RenderState>,
+    hdr_presenter: Option<WindowsHdrPresenter>,
+    /// True when the most recent video frame was presented via native Windows HDR10.
+    last_native_hdr_presented: bool,
+    /// True when native HDR10 was paused solely because fullscreen chrome or a popup is open.
+    last_hdr_paused_by_chrome_only: bool,
+    /// Bottom-bar hover tooltip `(text, anchor_x_logical)` routed to the top
+    /// DirectComposition overlay visual while native HDR10 is active.
+    hdr_overlay_tooltip: Option<(String, f32)>,
     /// Active background session currently reloading native full-resolution
     /// pixels for an oversized Tier-1 still image when the user zooms in.
     full_res_upgrade_in_flight: Option<SessionId>,
@@ -1450,6 +2046,7 @@ struct StudioViewer {
     video_worker_tx: Option<Sender<VideoWorkerCommand>>,
     video_backend_probed: bool,
     video_ffi_active: bool,
+    ffi_api: Option<Arc<FfmpegFfiApi>>,
     psd_worker: Option<Arc<PsdCompositorQueue>>,
     psd_worker_handle: Option<std::thread::JoinHandle<()>>,
     video_backend_error: Option<String>,
@@ -1460,6 +2057,13 @@ struct StudioViewer {
     texture_dirty: bool,
     stream: Option<Arc<StreamingVideoSession>>,
     current_stream_frame: Option<Arc<DecodedVideoFrame>>,
+    media_tracks: MediaTrackList,
+    selected_audio_track: Option<usize>,
+    selected_subtitle_track: Option<usize>,
+    live_subtitles: Option<LiveSubtitleSession>,
+    pgs_cue_cache: Option<PgsCueCache>,
+    audio_player: Option<VideoAudioPlayer>,
+    bitstream_player: Option<BitstreamAudioPlayer>,
     /// Fullscreen-only: chrome was revealed by an edge hover trigger or an
     /// explicit panel toggle. Reset on entering fullscreen so panels hide
     /// by default; non-fullscreen rendering ignores this flag.
@@ -1540,6 +2144,10 @@ impl StudioViewer {
             image_texture_mip_level: 0,
             psd_color_image: None,
             wgpu_render_state: startup.wgpu_render_state,
+            hdr_presenter: startup.parent_hwnd.and_then(WindowsHdrPresenter::new),
+            last_native_hdr_presented: false,
+            last_hdr_paused_by_chrome_only: false,
+            hdr_overlay_tooltip: None,
             full_res_upgrade_in_flight: None,
             current_storage_locality: StorageLocality::LocalFast,
             deferred_neighbor_prefetch: false,
@@ -1574,6 +2182,7 @@ impl StudioViewer {
             video_worker_tx: startup.video_worker_tx,
             video_backend_probed: false,
             video_ffi_active: false,
+            ffi_api: None,
             psd_worker: startup.psd_worker,
             psd_worker_handle: startup.psd_worker_handle,
             video_backend_error: startup.video_backend_error,
@@ -1584,6 +2193,13 @@ impl StudioViewer {
             texture_dirty: false,
             stream: None,
             current_stream_frame: None,
+            media_tracks: MediaTrackList::default(),
+            selected_audio_track: None,
+            selected_subtitle_track: None,
+            live_subtitles: None,
+            pgs_cue_cache: None,
+            audio_player: None,
+            bitstream_player: None,
             fullscreen_chrome_visible: false,
             last_fs_top_edge: 0.0,
             last_cursor_pos: None,
@@ -1642,7 +2258,12 @@ impl StudioViewer {
     /// `update`, so a play toggle handled later in the same frame is
     /// respected.
     fn tick_video_playback(&mut self, now: Instant) {
+        let prev_frame = self.video.current_frame;
         if let Some(target) = self.video.advance_playback(now) {
+            if target < prev_frame {
+                // Loop wrapped back to start: restart audio from frame 0.
+                self.sync_video_audio_from_current_frame();
+            }
             let target_is_not_behind_display = self
                 .video
                 .displayed_frame
@@ -1656,6 +2277,14 @@ impl StudioViewer {
                     self.request_video_frame(target);
                 }
             }
+        } else if !self.video.is_playing_intent()
+            && self
+                .audio_player
+                .as_ref()
+                .is_some_and(VideoAudioPlayer::is_playing)
+        {
+            // Playback reached end with loop disabled: stop audio cleanly.
+            self.stop_video_audio();
         }
     }
 
@@ -1773,6 +2402,7 @@ impl StudioViewer {
         // Batch F (P0-1): a frame step is an explicit pause. Cancel any
         // seek-hold auto-resume, otherwise `display_stream_frame` would
         // restart playback when the stepped frame arrives (hotkey path).
+        self.stop_video_audio();
         if let Some(target) = self.video.step_delta(delta) {
             self.request_video_frame(target);
         }
@@ -1788,6 +2418,7 @@ impl StudioViewer {
                 self.release_still_and_transient_caches_on_play();
                 self.request_video_frame(self.video.current_frame);
             }
+            self.sync_video_audio_from_current_frame();
         }
     }
 
@@ -1800,6 +2431,234 @@ impl StudioViewer {
             .seek_delta_preserve_playback(self.video.seek_seconds_frames(seconds), Instant::now())
         {
             self.request_video_frame(target);
+            self.sync_video_audio_from_current_frame();
+        }
+    }
+
+    fn resolve_ffmpeg_toolchain(&self) -> Option<FfmpegToolchain> {
+        let managed = managed_ffmpeg_dir(&self.config_path);
+        let explicit = managed.is_dir().then_some(managed.as_path());
+        FfmpegToolchain::resolve(explicit)
+            .or_else(|_| FfmpegToolchain::resolve(None))
+            .ok()
+    }
+
+    fn current_ffi_api(&self) -> Option<Arc<FfmpegFfiApi>> {
+        self.ffi_api
+            .clone()
+            .or_else(|| self.stream.as_ref().and_then(|s| s.ffi_api().cloned()))
+    }
+
+    fn current_video_pts_ns(&self) -> u64 {
+        if let Some(frame) = self.current_stream_frame.as_ref() {
+            if frame.frame_index == self.video.current_frame
+                && (frame.pts_ns > 0 || frame.frame_index == 0)
+            {
+                return frame.pts_ns;
+            }
+        }
+        self.video.pts_for_frame(self.video.current_frame)
+    }
+
+    fn stop_video_audio(&mut self) {
+        if let Some(player) = self.audio_player.as_mut() {
+            player.stop();
+        }
+        if let Some(mut bt) = self.bitstream_player.take() {
+            bt.stop();
+        }
+    }
+
+    fn clear_advanced_media_state(&mut self) {
+        self.stop_video_audio();
+        self.media_tracks = MediaTrackList::default();
+        self.selected_audio_track = None;
+        self.selected_subtitle_track = None;
+        if let Some(mut sub) = self.live_subtitles.take() {
+            sub.stop();
+        }
+        self.pgs_cue_cache = None;
+    }
+
+    fn sync_video_audio_from_current_frame(&mut self) {
+        if !self.state.config.advanced_video_player || !self.video.active || self.video.loading {
+            self.stop_video_audio();
+            return;
+        }
+        // While video is in a brief seek-hold (`is_playing_intent() && !clock.is_playing()`),
+        // silence the feeder without tearing down the WASAPI Exclusive HDMI link so the AV
+        // receiver keeps its bitstream lock and resumes instantaneously on frame arrival.
+        if !self.video.clock.is_playing() {
+            if self.video.is_playing_intent() {
+                if let Some(player) = self.audio_player.as_mut() {
+                    player.stop();
+                }
+                if let Some(bt) = self.bitstream_player.as_mut() {
+                    bt.pause_feeder();
+                }
+            } else {
+                self.stop_video_audio();
+            }
+            return;
+        }
+        let Some(track_idx) = self.selected_audio_track else {
+            self.stop_video_audio();
+            return;
+        };
+        let Some(track) = self.media_tracks.audio_tracks.get(track_idx).cloned() else {
+            self.stop_video_audio();
+            return;
+        };
+        let stream_index = track.stream_index;
+        let Some(video_path) = self.state.current_path.clone() else {
+            self.stop_video_audio();
+            return;
+        };
+        let ffi_api = self.current_ffi_api();
+        let toolchain = self.resolve_ffmpeg_toolchain();
+        if ffi_api.is_none() && toolchain.is_none() {
+            self.stop_video_audio();
+            return;
+        }
+        let pts_ns = self.current_video_pts_ns();
+        let speed = self.video.clock.speed();
+        let volume = self.video.volume;
+        let muted = self.video.muted;
+        let stereo_downmix = self.state.config.audio_stereo_downmix;
+
+        // Try Windows WASAPI Exclusive IEC 61937 bitstream passthrough when
+        // enabled, at 1.0x speed, and the track codec supports bitstream output.
+        if self.state.config.audio_bitstream_passthrough && (speed - 1.0).abs() < 1e-3 {
+            if let Some(codec) =
+                BitstreamCodec::from_codec_and_profile(&track.codec, track.profile.as_deref())
+            {
+                // Fast path: reuse the already-open WASAPI Exclusive stream on seeks
+                // within the same format (avoids 500–1200 ms HDMI AVR re-handshake).
+                if let Some(bt) = self.bitstream_player.as_mut() {
+                    if bt.matches(codec, track.sample_rate)
+                        && bt.reseek(
+                            ffi_api.clone(),
+                            toolchain.clone(),
+                            &video_path,
+                            stream_index,
+                            pts_ns,
+                            muted,
+                        )
+                    {
+                        return;
+                    }
+                }
+                // Release any existing PCM or mismatched Exclusive stream first so WASAPI
+                // Exclusive acquisition is never blocked by our own handle.
+                if let Some(mut old_pcm) = self.audio_player.take() {
+                    old_pcm.stop();
+                }
+                if let Some(mut old_bt) = self.bitstream_player.take() {
+                    old_bt.stop();
+                }
+                if let Some(bt) = BitstreamAudioPlayer::try_start(
+                    ffi_api.clone(),
+                    toolchain.clone(),
+                    &video_path,
+                    stream_index,
+                    codec,
+                    track.sample_rate,
+                    track.channels,
+                    pts_ns,
+                    muted,
+                ) {
+                    self.bitstream_player = Some(bt);
+                    return;
+                }
+            }
+        }
+
+        // Fall back to multi-channel PCM (release any active Exclusive stream first).
+        if let Some(mut old_bt) = self.bitstream_player.take() {
+            old_bt.stop();
+        }
+        if self.audio_player.is_none() {
+            match VideoAudioPlayer::try_new() {
+                Ok(player) => self.audio_player = Some(player),
+                Err(_) => return,
+            }
+        }
+        if let Some(player) = self.audio_player.as_mut() {
+            player.set_volume(volume);
+            player.set_muted(muted);
+            player.start_from(
+                ffi_api,
+                toolchain.as_ref(),
+                &video_path,
+                stream_index,
+                pts_ns,
+                speed,
+                stereo_downmix,
+            );
+        }
+    }
+
+    fn spawn_media_track_probe(&self, ctx: &Context, ui_session: SessionId, path: PathBuf) {
+        let Some(toolchain) = self.resolve_ffmpeg_toolchain() else {
+            return;
+        };
+        let ui_tx = self.ui_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            if let Ok(tracks) = probe_media_tracks(&toolchain, &path) {
+                notify(
+                    &ui_tx,
+                    &ctx,
+                    UiMessage::MediaTracksProbed { ui_session, tracks },
+                );
+            }
+        });
+    }
+
+    fn start_live_subtitle_from_current_frame(&mut self) {
+        if let Some(mut old) = self.live_subtitles.take() {
+            old.stop();
+        }
+        self.pgs_cue_cache = None;
+        if !self.state.config.advanced_video_player || !self.video.active || self.video.loading {
+            return;
+        }
+        let Some(track_index) = self.selected_subtitle_track else {
+            return;
+        };
+        let Some(track) = self.media_tracks.subtitle_tracks.get(track_index).cloned() else {
+            return;
+        };
+        if !track.is_supported() {
+            return;
+        }
+        let is_pgs = track.is_pgs_bitmap();
+        match track.source {
+            SubtitleSource::External(path) => {
+                match LiveSubtitleSession::open_external(&path, is_pgs) {
+                    Ok(session) => self.live_subtitles = Some(session),
+                    Err(err) => self.set_status(format!("Subtitle load failed: {err}")),
+                }
+            }
+            SubtitleSource::Embedded { stream_index } => {
+                let Some(video_path) = self.state.current_path.clone() else {
+                    return;
+                };
+                let ffi_api = self.current_ffi_api();
+                let toolchain = self.resolve_ffmpeg_toolchain();
+                if ffi_api.is_none() && toolchain.is_none() {
+                    return;
+                }
+                let pts_ns = self.current_video_pts_ns();
+                self.live_subtitles = Some(LiveSubtitleSession::open_embedded(
+                    ffi_api,
+                    toolchain.as_ref(),
+                    &video_path,
+                    stream_index,
+                    is_pgs,
+                    pts_ns,
+                ));
+            }
         }
     }
 
@@ -1840,8 +2699,12 @@ impl StudioViewer {
             self.current_stream_frame = Some(Arc::clone(frame));
             self.texture_dirty = true;
         }
-        self.video
-            .release_hold_if_reached(frame.frame_index, Instant::now());
+        if self
+            .video
+            .release_hold_if_reached(frame.frame_index, Instant::now())
+        {
+            self.sync_video_audio_from_current_frame();
+        }
     }
 
     /// Atomically exits scrub-preview mode and commits an exact playback seek
@@ -1870,7 +2733,7 @@ impl StudioViewer {
         self.finish_scrub_compare_video_slots(target);
     }
 
-    fn handle_video_action(&mut self, action: VideoPanelAction) {
+    fn handle_video_action(&mut self, ctx: &Context, action: VideoPanelAction) {
         // Any user action cancels a pending auto-resume of the clock that
         // was paused while a stream seek was in flight, unless explicitly
         // carried across a scrub or consecutive click-seek below.
@@ -1883,14 +2746,29 @@ impl StudioViewer {
             VideoPanelAction::TogglePlayPause => {
                 self.toggle_video_play_pause();
             }
-            VideoPanelAction::StepBack => self.step_video_delta(-1),
-            VideoPanelAction::StepForward => self.step_video_delta(1),
+            VideoPanelAction::StepBack => {
+                self.stop_video_audio();
+                self.step_video_delta(-1);
+            }
+            VideoPanelAction::StepForward => {
+                self.stop_video_audio();
+                self.step_video_delta(1);
+            }
             VideoPanelAction::SeekFrame(frame) => {
                 if let Some(target) = self.video.seek_to_frame(frame) {
                     self.request_video_frame(target);
+                    self.sync_video_audio_from_current_frame();
                 }
             }
             VideoPanelAction::ScrubStarted => {
+                // Silence feeder during scrub drag while keeping WASAPI Exclusive
+                // HDMI lock alive if playing so sound returns immediately on drop.
+                if let Some(player) = self.audio_player.as_mut() {
+                    player.stop();
+                }
+                if let Some(bt) = self.bitstream_player.as_mut() {
+                    bt.pause_feeder();
+                }
                 self.video.begin_scrub();
                 self.state.video_scrubbing = true;
                 if let Some(session) = self.stream.as_ref() {
@@ -1926,8 +2804,12 @@ impl StudioViewer {
                         }
                     }
                 }
+                self.sync_video_audio_from_current_frame();
             }
-            VideoPanelAction::SetSpeed(speed) => self.video.set_speed(speed),
+            VideoPanelAction::SetSpeed(speed) => {
+                self.video.set_speed(speed);
+                self.sync_video_audio_from_current_frame();
+            }
             VideoPanelAction::CycleTimecodeMode => {
                 self.video.cycle_timecode_mode();
             }
@@ -1944,8 +2826,41 @@ impl StudioViewer {
             }
             VideoPanelAction::ToggleMute => {
                 self.video.toggle_mute();
+                if let Some(player) = self.audio_player.as_mut() {
+                    player.set_muted(self.video.muted);
+                }
+                if let Some(bt) = self.bitstream_player.as_ref() {
+                    bt.set_muted(self.video.muted);
+                }
             }
-            VideoPanelAction::SetVolume(volume) => self.video.set_volume(volume),
+            VideoPanelAction::SetVolume(volume) => {
+                self.video.set_volume(volume);
+                if let Some(player) = self.audio_player.as_mut() {
+                    player.set_volume(self.video.volume);
+                }
+            }
+            VideoPanelAction::SelectSubtitleTrack(track_opt) => {
+                self.selected_subtitle_track = track_opt;
+                self.start_live_subtitle_from_current_frame();
+            }
+            VideoPanelAction::SelectAudioTrack(track_opt) => {
+                self.selected_audio_track = track_opt;
+                self.sync_video_audio_from_current_frame();
+            }
+            VideoPanelAction::SetAudioStereoDownmix(downmix) => {
+                if self.state.config.audio_stereo_downmix != downmix {
+                    self.state.config.audio_stereo_downmix = downmix;
+                    self.persist_shortcuts_only(ctx);
+                    self.sync_video_audio_from_current_frame();
+                }
+            }
+            VideoPanelAction::SetAudioBitstreamPassthrough(enabled) => {
+                if self.state.config.audio_bitstream_passthrough != enabled {
+                    self.state.config.audio_bitstream_passthrough = enabled;
+                    self.persist_shortcuts_only(ctx);
+                    self.sync_video_audio_from_current_frame();
+                }
+            }
             VideoPanelAction::SetScaleFilter(mode) => self.state.config.scale_filter = mode,
             VideoPanelAction::ZoomOut => self.state.set_zoom(self.state.zoom / 1.25),
             VideoPanelAction::ZoomIn => self.state.set_zoom(self.state.zoom * 1.25),
@@ -2186,6 +3101,7 @@ impl StudioViewer {
                             }
                             let info = session.info().clone();
                             self.video.apply_opened(info, Vec::new());
+                            self.clear_advanced_media_state();
                             self.refresh_compare_timeline_length();
                             session.set_loop_enabled(self.video.loop_enabled);
                             self.stream = Some(session);
@@ -2197,14 +3113,37 @@ impl StudioViewer {
                             // and folder next/prev navigation).
                             self.video.play(Instant::now());
                             self.request_video_frame(self.video.current_frame);
+                            if self.state.config.advanced_video_player {
+                                self.spawn_media_track_probe(ctx, ui_session, path.clone());
+                            }
                         }
                         Err(cause) => {
                             self.stream = None;
                             self.current_stream_frame = None;
                             self.video.clear();
+                            self.clear_advanced_media_state();
                             self.set_status(format!("Video load failed: {cause}"));
                         }
                     }
+                }
+                UiMessage::MediaTracksProbed { ui_session, tracks } => {
+                    if ui_session != self.state.current_session
+                        || !self.video.active
+                        || !self.state.config.advanced_video_player
+                    {
+                        continue;
+                    }
+                    let default_audio = tracks.default_audio_index();
+                    let default_sub = tracks.default_subtitle_index();
+                    self.media_tracks = tracks;
+                    self.selected_audio_track = default_audio;
+                    self.selected_subtitle_track = default_sub;
+                    self.live_subtitles = None;
+                    self.pgs_cue_cache = None;
+                    if default_sub.is_some() {
+                        self.start_live_subtitle_from_current_frame();
+                    }
+                    self.sync_video_audio_from_current_frame();
                 }
                 UiMessage::ScrubThumbnailReady(image) => {
                     // SessionId generation guard (AGENTS.md invariant 7):
@@ -2356,12 +3295,18 @@ impl StudioViewer {
                         Ok(dir) => match detect_video_backends(&dir) {
                             Ok(detected) => {
                                 let ffi_active = detected.ffi.is_some();
+                                let ffi_for_ui = detected.ffi.clone();
                                 let (tx, rx) = mpsc::channel::<VideoWorkerCommand>();
+                                let prefer_p010 = self
+                                    .wgpu_render_state
+                                    .as_ref()
+                                    .is_some_and(crate::video_wgpu::supports_p010_textures);
                                 spawn_video_worker(
                                     detected.ffi,
                                     detected.process,
                                     self.effective_hardware_profile,
                                     self.wgpu_render_state.is_some(),
+                                    prefer_p010,
                                     self.ui_tx.clone(),
                                     ctx.clone(),
                                     rx,
@@ -2369,6 +3314,7 @@ impl StudioViewer {
                                 self.video_worker_tx = Some(tx);
                                 self.video_backend_probed = true;
                                 self.video_ffi_active = ffi_active;
+                                self.ffi_api = ffi_for_ui;
                                 self.video_backend_error = None;
                                 self.ffmpeg_prompt_open = false;
                                 self.set_status("FFmpeg installed and ready.");
@@ -2499,8 +3445,22 @@ impl StudioViewer {
                 }
                 UiMessage::ConfigSaved(result) => match result {
                     Ok(config) => {
+                        let prev_adv = self.state.config.advanced_video_player;
                         self.state.config = config;
                         self.state.rebuild_commands_from_config();
+                        if !prev_adv && self.state.config.advanced_video_player {
+                            if self.video.active && !self.video.loading {
+                                if let Some(path) = self.state.current_path.clone() {
+                                    self.spawn_media_track_probe(
+                                        ctx,
+                                        self.state.current_session,
+                                        path,
+                                    );
+                                }
+                            }
+                        } else if prev_adv && !self.state.config.advanced_video_player {
+                            self.clear_advanced_media_state();
+                        }
                         self.set_status("Configuration saved.".to_owned());
                     }
                     Err(cause) => {
@@ -2878,6 +3838,7 @@ impl StudioViewer {
             "mpc-be.speed_up" => {
                 if self.video.active {
                     self.video.step_speed_up();
+                    self.sync_video_audio_from_current_frame();
                     self.set_status(format!("Speed: {}x", self.video.clock.speed()));
                 } else {
                     self.set_status("Speed control is only available for video.".to_owned());
@@ -2886,6 +3847,7 @@ impl StudioViewer {
             "mpc-be.speed_down" => {
                 if self.video.active {
                     self.video.step_speed_down();
+                    self.sync_video_audio_from_current_frame();
                     self.set_status(format!("Speed: {}x", self.video.clock.speed()));
                 } else {
                     self.set_status("Speed control is only available for video.".to_owned());
@@ -2894,6 +3856,7 @@ impl StudioViewer {
             "mpc-be.speed_reset" => {
                 if self.video.active {
                     self.video.reset_speed();
+                    self.sync_video_audio_from_current_frame();
                     self.set_status(format!("Speed: {}x", self.video.clock.speed()));
                 } else {
                     self.set_status("Speed control is only available for video.".to_owned());
@@ -2902,6 +3865,9 @@ impl StudioViewer {
             "mpc-be.volume_up" => {
                 if self.video.active {
                     self.video.adjust_volume(0.1);
+                    if let Some(player) = self.audio_player.as_mut() {
+                        player.set_volume(self.video.volume);
+                    }
                 } else {
                     self.set_status("Volume control is only available for video.".to_owned());
                 }
@@ -2909,6 +3875,9 @@ impl StudioViewer {
             "mpc-be.volume_down" => {
                 if self.video.active {
                     self.video.adjust_volume(-0.1);
+                    if let Some(player) = self.audio_player.as_mut() {
+                        player.set_volume(self.video.volume);
+                    }
                 } else {
                     self.set_status("Volume control is only available for video.".to_owned());
                 }
@@ -2916,6 +3885,12 @@ impl StudioViewer {
             "mpc-be.mute" => {
                 if self.video.active {
                     self.video.toggle_mute();
+                    if let Some(player) = self.audio_player.as_mut() {
+                        player.set_muted(self.video.muted);
+                    }
+                    if let Some(bt) = self.bitstream_player.as_ref() {
+                        bt.set_muted(self.video.muted);
+                    }
                 } else {
                     self.set_status("Mute is only available for video.".to_owned());
                 }
@@ -4739,6 +5714,7 @@ impl StudioViewer {
             self.psd.clear();
             self.state.show_layer_panel = false;
             self.video.clear();
+            self.clear_advanced_media_state();
             self.video_engine_session = None;
             self.stream = None;
             self.current_stream_frame = None;
@@ -5013,18 +5989,25 @@ impl StudioViewer {
         match detect_video_backends(&managed_dir) {
             Ok(detected) => {
                 let ffi_active = detected.ffi.is_some();
+                let ffi_for_ui = detected.ffi.clone();
                 let (tx, rx) = mpsc::channel::<VideoWorkerCommand>();
+                let prefer_p010 = self
+                    .wgpu_render_state
+                    .as_ref()
+                    .is_some_and(crate::video_wgpu::supports_p010_textures);
                 spawn_video_worker(
                     detected.ffi,
                     detected.process,
                     self.effective_hardware_profile,
                     self.wgpu_render_state.is_some(),
+                    prefer_p010,
                     self.ui_tx.clone(),
                     ctx.clone(),
                     rx,
                 );
                 self.video_worker_tx = Some(tx);
                 self.video_ffi_active = ffi_active;
+                self.ffi_api = ffi_for_ui;
                 self.video_backend_error = None;
             }
             Err(error) => {
@@ -5107,6 +6090,174 @@ impl StudioViewer {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.state.is_fullscreen));
     }
 
+    /// Builds the bottom-bar video HDR/SDR status pill `(label, tooltip, accent)`.
+    fn build_video_status_badge(&mut self) -> Option<(String, String, bool)> {
+        let color = self.stream.as_ref().map(|s| *s.color_info())?;
+        let hdr10_plus_peak = self
+            .current_stream_frame
+            .as_ref()
+            .and_then(|f| f.hdr10_plus_peak_nits());
+        let is_hdr_source = matches!(color.transfer, TransferFunc::Pq | TransferFunc::Hlg);
+        if !is_hdr_source {
+            let matrix = match color.matrix {
+                ColorMatrix::Bt601 => "BT.601",
+                ColorMatrix::Bt709 => "BT.709",
+                ColorMatrix::Bt2020 => "BT.2020",
+            };
+            let depth = if color.bit_depth > 8 {
+                format!("{}-bit", color.bit_depth)
+            } else {
+                "8-bit".to_owned()
+            };
+            return Some((
+                "SDR".to_owned(),
+                format!("SDR 表示 ({matrix} · {depth})"),
+                false,
+            ));
+        }
+
+        let display_info = self
+            .hdr_presenter
+            .as_mut()
+            .map(|h| h.query_display_hdr())
+            .unwrap_or_default();
+        let native_active = self.last_native_hdr_presented
+            || (self.last_hdr_paused_by_chrome_only && display_info.hdr_active);
+
+        if native_active {
+            let label = if hdr10_plus_peak.is_some() {
+                "HDR10+"
+            } else if color.transfer == TransferFunc::Hlg {
+                "HLG"
+            } else {
+                "HDR10"
+            };
+            let mut details = Vec::new();
+            if display_info.max_luminance_nits > 0.0 {
+                details.push(format!(
+                    "モニター {:.0} nit",
+                    display_info.max_luminance_nits
+                ));
+            }
+            if let Some(dyn_peak) = hdr10_plus_peak {
+                details.push(format!("シーン {dyn_peak:.0} nit"));
+            } else if let Some(static_peak) = color.hdr.and_then(|h| h.effective_peak_nits()) {
+                details.push(format!("ソース {static_peak:.0} nit"));
+            }
+            let tip = if details.is_empty() {
+                format!("ネイティブ {label} 出力")
+            } else {
+                format!("ネイティブ {label} 出力 ({})", details.join(" / "))
+            };
+            Some((label.to_owned(), tip, true))
+        } else {
+            let tip = if !display_info.hdr_active {
+                #[cfg(windows)]
+                {
+                    "SDR 変換表示 (Windows HDR オフ)"
+                }
+                #[cfg(not(windows))]
+                {
+                    "SDR 変換表示"
+                }
+            } else {
+                "SDR 変換表示 (オーバーレイ表示中)"
+            };
+            Some(("HDR→SDR".to_owned(), tip.to_owned(), false))
+        }
+    }
+
+    /// Builds the bottom-bar audio format status pill `(label, tooltip, accent)`.
+    fn build_audio_status_badge(&self) -> Option<(String, String, bool)> {
+        let active_track = self
+            .selected_audio_track
+            .and_then(|idx| self.media_tracks.audio_tracks.get(idx));
+        let compact_name = |full: &str| -> String {
+            let upper = full.to_ascii_uppercase();
+            if upper.contains("TRUEHD") && upper.contains("ATMOS") {
+                "ATMOS".to_owned()
+            } else if upper.contains("TRUEHD") {
+                "TrueHD".to_owned()
+            } else if upper.contains("ATMOS") {
+                "DD+ Atmos".to_owned()
+            } else if upper.contains("E-AC-3")
+                || upper.contains("EAC3")
+                || upper.contains("DIGITAL PLUS")
+            {
+                "EAC3".to_owned()
+            } else if upper.contains("AC-3")
+                || upper.contains("AC3")
+                || upper.contains("DOLBY DIGITAL")
+            {
+                "AC3".to_owned()
+            } else if upper.contains("DTS:X") {
+                "DTS:X".to_owned()
+            } else if upper.contains("DTS-HD") {
+                "DTS-HD".to_owned()
+            } else if upper.contains("DTS") {
+                "DTS".to_owned()
+            } else if upper.contains("AAC") {
+                "AAC".to_owned()
+            } else if upper.contains("FLAC") {
+                "FLAC".to_owned()
+            } else if upper.contains("OPUS") {
+                "OPUS".to_owned()
+            } else if upper.contains("PCM") {
+                "PCM".to_owned()
+            } else if upper.contains("MP3") {
+                "MP3".to_owned()
+            } else if upper.contains("VORBIS") {
+                "OGG".to_owned()
+            } else {
+                full.chars().take(8).collect()
+            }
+        };
+
+        if let Some(bt_player) = self.bitstream_player.as_ref() {
+            let bt_label = bt_player.active_label();
+            let (short, tip) = if let Some(track) = active_track {
+                let full = track.format_badge();
+                let ch = track.channel_label();
+                let short = if bt_label == "DTS" && (full.starts_with("DTS-HD") || full == "DTS:X")
+                {
+                    "DTS".to_owned()
+                } else {
+                    compact_name(&full)
+                };
+                let detail = if ch.is_empty() {
+                    full
+                } else {
+                    format!("{full} ({ch})")
+                };
+                (short, format!("ビットストリーム出力: {detail}"))
+            } else {
+                (
+                    compact_name(bt_label),
+                    format!("ビットストリーム出力: {bt_label}"),
+                )
+            };
+            return Some((short, tip, true));
+        }
+
+        let track = active_track?;
+        let full = track.format_badge();
+        let short = compact_name(&full);
+        let ch = track.channel_label();
+        let mut tip = if ch.is_empty() {
+            format!("PCM 出力: {full}")
+        } else {
+            format!("PCM 出力: {full} ({ch})")
+        };
+        if let Some(spec) = self
+            .audio_player
+            .as_ref()
+            .map(VideoAudioPlayer::device_spec)
+        {
+            tip.push_str(&format!(" · {}ch / {} Hz", spec.channels, spec.sample_rate));
+        }
+        Some((short, tip, false))
+    }
+
     /// Fullscreen chrome is revealed only by an edge hover or by an
     /// explicitly opened panel. Keeping this state separate from the normal
     /// idle timer prevents an arbitrary pointer movement in the middle of
@@ -5128,6 +6279,7 @@ impl StudioViewer {
             || self.state.show_annotation_bar
             || (self.state.show_layer_panel && psd_active)
             || self.video.scrubber_dragging
+            || egui::Popup::is_any_open(ctx)
         {
             self.fullscreen_chrome_visible = true;
             return;
@@ -5339,6 +6491,7 @@ impl StudioViewer {
         config.video_seek_seconds = self.settings_draft.video_seek_seconds.clamp(1, 120);
         config.auto_check_updates = self.settings_draft.auto_check_updates;
         config.show_full_filename = self.settings_draft.show_full_filename;
+        config.advanced_video_player = self.settings_draft.advanced_video_player;
         let screenshot_trimmed = self.settings_draft.screenshot_dir.trim();
         config.screenshot_dir = if screenshot_trimmed.is_empty() {
             None
@@ -6644,6 +7797,19 @@ impl StudioViewer {
                                 }
                             }
                         }
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.settings_draft.advanced_video_player,
+                            s.advanced_video_player,
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(s.advanced_video_player_hint)
+                                    .size(11.0)
+                                    .color(tokens.text_muted),
+                            )
+                            .wrap(),
+                        );
                         ui.add_space(8.0);
                         ui.strong(
                             egui::RichText::new(s.settings_updates).color(tokens.text_primary),
@@ -7481,14 +8647,92 @@ impl StudioViewer {
         const MAX_CACHED_MIP_BYTES: usize = 4 * 1024 * 1024;
         let ppp = ctx.pixels_per_point();
         if self.compare.active {
+            if let Some(hdr) = self.hdr_presenter.as_mut() {
+                hdr.hide();
+            }
             self.paint_compare_canvas(ui, ctx, bg_viewport, media_viewport, ppp);
             return;
         }
 
-        // Fast-path: WGPU NV12 GPU shader rendering (zero UI-thread ColorImage
-        // copy, 1.5 B/px upload, single-pass BT.601/709/2020 + Auto zoom blend).
+        let mut presented_native_hdr = false;
+        let has_visible_annotations =
+            self.annotate.show_annotations && !self.annotate.doc.items.is_empty();
+        let hdr_hard_occluded = self.state.show_settings_modal
+            || self.state.show_annotation_bar
+            || has_visible_annotations
+            || self.ffmpeg_prompt_open
+            || self.file_dialog_open;
+        let hdr_soft_occluded = self.fullscreen_chrome_visible || egui::Popup::is_any_open(ctx);
+        let hdr_occluded = hdr_hard_occluded || hdr_soft_occluded;
+
+        // Refresh live subtitle state once per frame so DirectComposition can
+        // composite both text & PGS subtitles directly over native HDR10.
+        let mut active_sub_lines: Vec<String> = Vec::new();
+        let mut active_pgs_key: Option<u64> = None;
+        if self.state.config.advanced_video_player && self.video.active {
+            let pts_ns = self.current_video_pts_ns();
+            if self
+                .live_subtitles
+                .as_ref()
+                .is_some_and(|sub| sub.needs_reseek_for(pts_ns))
+            {
+                self.start_live_subtitle_from_current_frame();
+            }
+            if let Some(live_sub) = self.live_subtitles.as_ref() {
+                active_sub_lines = live_sub.active_text_cues_at(pts_ns);
+                if active_sub_lines.is_empty() {
+                    if let Some(cue_key) = live_sub.active_bitmap_cue_key_at(pts_ns) {
+                        active_pgs_key = Some(cue_key);
+                        let needs_upload = self
+                            .pgs_cue_cache
+                            .as_ref()
+                            .is_none_or(|cached| cached.cue_start_ns != cue_key);
+                        if needs_upload {
+                            let decoded = live_sub.decode_active_bitmap_cue_at(pts_ns);
+                            let mut canvas_width = 0u16;
+                            let mut canvas_height = 0u16;
+                            let mut textures = Vec::with_capacity(decoded.len());
+                            let mut raw_bitmaps = Vec::with_capacity(decoded.len());
+                            for (i, item) in decoded.into_iter().enumerate() {
+                                canvas_width = item.canvas_width;
+                                canvas_height = item.canvas_height;
+                                let img = egui::ColorImage::from_rgba_unmultiplied(
+                                    [usize::from(item.width), usize::from(item.height)],
+                                    &item.rgba,
+                                );
+                                let tex = ctx.load_texture(
+                                    format!("pgs-sub-{cue_key}-{i}"),
+                                    img,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                textures.push((tex, item.x, item.y, item.width, item.height));
+                                raw_bitmaps.push((
+                                    item.x,
+                                    item.y,
+                                    item.width,
+                                    item.height,
+                                    item.rgba,
+                                ));
+                            }
+                            self.pgs_cue_cache = Some(PgsCueCache {
+                                cue_start_ns: cue_key,
+                                canvas_width,
+                                canvas_height,
+                                textures,
+                                raw_bitmaps,
+                            });
+                        }
+                    } else if self.pgs_cue_cache.is_some() {
+                        self.pgs_cue_cache = None;
+                    }
+                }
+            }
+        }
+
+        // Fast-path: Native Windows HDR10 (PQ BT.2020) passthrough when Windows HDR
+        // is active, otherwise WGPU NV12/P010 GPU shader rendering.
         let painted_nv12 = if let Some(frame) = self.current_stream_frame.as_ref() {
-            if frame.format == VideoFrameFormat::Nv12
+            if frame.is_yuv_planar()
                 && self.wgpu_render_state.is_some()
                 && frame.width > 0
                 && frame.height > 0
@@ -7534,16 +8778,131 @@ impl StudioViewer {
                     ppp,
                     (frame.width, frame.height),
                 );
-                crate::video_wgpu::paint_nv12_frame(
-                    ui.painter(),
-                    Arc::clone(frame),
-                    color,
-                    rect,
-                    bg_viewport,
-                    pixel_blend,
-                    effective_scale,
-                );
-                // No egui RGBA textures are needed while rendering via NV12 shader.
+                let hdr_transfer = match color.transfer {
+                    TransferFunc::Pq => Some(HdrTransfer::Pq),
+                    TransferFunc::Hlg => Some(HdrTransfer::Hlg),
+                    _ => None,
+                };
+                if !hdr_occluded {
+                    if let (Some(transfer), Some(hdr_presenter)) =
+                        (hdr_transfer, self.hdr_presenter.as_mut())
+                    {
+                        if let Some((vis_rect, uv_rect)) =
+                            crate::video_wgpu::clipped_uv_rect(rect, bg_viewport)
+                        {
+                            let planes = match frame.format {
+                                VideoFrameFormat::P010 => frame
+                                    .p010_planes()
+                                    .map(|(y, uv)| (HdrFrameFormat::P010, y, uv)),
+                                VideoFrameFormat::Nv12 => frame
+                                    .nv12_planes()
+                                    .map(|(y, uv)| (HdrFrameFormat::Nv12, y, uv)),
+                                VideoFrameFormat::Rgba8 => None,
+                            };
+                            if let Some((fmt, y_plane, uv_plane)) = planes {
+                                let rx = (vis_rect.min.x * ppp).round() as i32;
+                                let ry = (vis_rect.min.y * ppp).round() as i32;
+                                let rw = (vis_rect.width() * ppp).round().max(0.0) as u32;
+                                let rh = (vis_rect.height() * ppp).round().max(0.0) as u32;
+                                let metadata = color.hdr.map(|h| Hdr10StaticMetadata {
+                                    max_cll_nits: h.max_cll_nits.unwrap_or(0).min(u16::MAX as u32)
+                                        as u16,
+                                    max_fall_nits: h.max_fall_nits.unwrap_or(0).min(u16::MAX as u32)
+                                        as u16,
+                                    max_mastering_nits: h.max_mastering_nits.unwrap_or(0),
+                                    min_mastering_ten_thousandths: h
+                                        .min_mastering_ten_thousandths
+                                        .unwrap_or(50),
+                                    primaries_50000: h.primaries_50000,
+                                });
+                                let sub_refs: Vec<&str> =
+                                    active_sub_lines.iter().map(String::as_str).collect();
+                                let (pgs_canvas_size, pgs_bitmaps): (
+                                    (u16, u16),
+                                    Vec<HdrPgsBitmap<'_>>,
+                                ) = if active_pgs_key.is_some() {
+                                    if let Some(cached) = self.pgs_cue_cache.as_ref() {
+                                        (
+                                            (cached.canvas_width, cached.canvas_height),
+                                            cached
+                                                .raw_bitmaps
+                                                .iter()
+                                                .map(|(x, y, w, h, rgba)| HdrPgsBitmap {
+                                                    x: *x,
+                                                    y: *y,
+                                                    width: *w,
+                                                    height: *h,
+                                                    rgba: rgba.as_slice(),
+                                                })
+                                                .collect(),
+                                        )
+                                    } else {
+                                        ((0, 0), Vec::new())
+                                    }
+                                } else {
+                                    ((0, 0), Vec::new())
+                                };
+                                let overlay_tooltip =
+                                    self.hdr_overlay_tooltip.as_ref().map(|(text, anchor_x)| {
+                                        HdrOverlayTooltip {
+                                            text: text.as_str(),
+                                            anchor_x_px: *anchor_x * ppp,
+                                        }
+                                    });
+                                let params = HdrPresentParams {
+                                    rect_px: (rx, ry, rw, rh),
+                                    uv_rect,
+                                    frame_key: (
+                                        Arc::as_ptr(frame) as usize,
+                                        frame.session_id.get(),
+                                        frame.frame_index,
+                                        frame.pts_ns,
+                                    ),
+                                    width: frame.width,
+                                    height: frame.height,
+                                    format: fmt,
+                                    y_plane,
+                                    uv_plane,
+                                    matrix: match color.matrix {
+                                        ColorMatrix::Bt601 => HdrColorMatrix::Bt601,
+                                        ColorMatrix::Bt709 => HdrColorMatrix::Bt709,
+                                        ColorMatrix::Bt2020 => HdrColorMatrix::Bt2020,
+                                    },
+                                    range: match color.range {
+                                        ColorRange::Tv => HdrColorRange::Tv,
+                                        ColorRange::Pc => HdrColorRange::Pc,
+                                    },
+                                    transfer,
+                                    metadata,
+                                    hdr10_plus_peak_nits: frame.hdr10_plus_peak_nits(),
+                                    pixel_blend,
+                                    dpi_scale: ppp,
+                                    overlay: HdrOverlayContent {
+                                        subtitle_lines: &sub_refs,
+                                        pgs_cue_key: active_pgs_key,
+                                        pgs_canvas_size,
+                                        pgs_bitmaps: &pgs_bitmaps,
+                                        tooltip: overlay_tooltip,
+                                        dark_mode: ui.visuals().dark_mode,
+                                    },
+                                };
+                                presented_native_hdr = hdr_presenter.present(params);
+                            }
+                        }
+                    }
+                }
+                if !presented_native_hdr {
+                    crate::video_wgpu::paint_nv12_frame(
+                        ui.painter(),
+                        Arc::clone(frame),
+                        color,
+                        rect,
+                        bg_viewport,
+                        pixel_blend,
+                        effective_scale,
+                    );
+                }
+                // No egui RGBA textures are needed while rendering via NV12/HDR shader.
                 self.image_texture = None;
                 self.nearest_blend_texture = None;
                 self.texture_dirty = false;
@@ -7554,6 +8913,18 @@ impl StudioViewer {
         } else {
             false
         };
+
+        self.last_native_hdr_presented = presented_native_hdr;
+        self.last_hdr_paused_by_chrome_only = !hdr_hard_occluded && hdr_soft_occluded;
+        if !presented_native_hdr {
+            if let Some(hdr) = self.hdr_presenter.as_mut() {
+                if self.current_stream_frame.is_none() {
+                    hdr.release_resources();
+                } else {
+                    hdr.hide();
+                }
+            }
+        }
 
         // Fast-path for still / PSD images on wgpu: 9-tap Catmull-Rom +
         // bounded <=16 MiB chunked staging upload + two-tier adaptive GPU
@@ -7736,7 +9107,7 @@ impl StudioViewer {
                         });
                     let mut shared_video_image: Option<Arc<egui::ColorImage>> = None;
                     let build_video_color_image = || -> Arc<egui::ColorImage> {
-                        if frame.format == VideoFrameFormat::Nv12 {
+                        if frame.is_yuv_planar() {
                             if let Ok(buf) = decoded_frame_to_pixel_buffer(frame, &fallback_color) {
                                 return Arc::new(egui::ColorImage::from_rgba_premultiplied(
                                     [width, height],
@@ -8025,6 +9396,23 @@ impl StudioViewer {
             );
         }
         if let Some(image_rect) = self.annotation_image_rect(media_viewport, ppp) {
+            if !presented_native_hdr && self.state.config.advanced_video_player && self.video.active
+            {
+                if !active_sub_lines.is_empty() {
+                    let refs: Vec<&str> = active_sub_lines.iter().map(String::as_str).collect();
+                    crate::panels::paint_subtitle_overlay(ui.painter(), image_rect, &refs);
+                } else if active_pgs_key.is_some() {
+                    if let Some(cached) = self.pgs_cue_cache.as_ref() {
+                        crate::panels::paint_bitmap_subtitle_overlay(
+                            ui.painter(),
+                            image_rect,
+                            cached.canvas_width,
+                            cached.canvas_height,
+                            &cached.textures,
+                        );
+                    }
+                }
+            }
             if self.annotate.show_annotations {
                 let selected_for_draw = if self.state.show_annotation_bar
                     && self.annotate.active_tool == ActiveAnnotationTool::Text
@@ -8922,7 +10310,7 @@ impl StudioViewer {
                     ppp,
                     (frame.width, frame.height),
                 );
-                if frame.format == VideoFrameFormat::Nv12 && self.wgpu_render_state.is_some() {
+                if frame.is_yuv_planar() && self.wgpu_render_state.is_some() {
                     let color = self
                         .stream
                         .as_ref()
@@ -8956,7 +10344,7 @@ impl StudioViewer {
                         .as_ref()
                         .is_none_or(|h| h.size() != [frame.width as usize, frame.height as usize]);
                 if needs_update {
-                    let color_img = if frame.format == VideoFrameFormat::Nv12 {
+                    let color_img = if frame.is_yuv_planar() {
                         decoded_frame_to_pixel_buffer(frame, &fallback_color)
                             .map(|b| {
                                 egui::ColorImage::from_rgba_premultiplied(
@@ -9134,10 +10522,7 @@ impl StudioViewer {
                     ppp,
                     (frame.width, frame.height),
                 );
-                if frame.format == VideoFrameFormat::Nv12
-                    && has_wgpu
-                    && tint == egui::Color32::WHITE
-                {
+                if frame.is_yuv_planar() && has_wgpu && tint == egui::Color32::WHITE {
                     let color = slot
                         .stream
                         .as_ref()
@@ -9166,7 +10551,7 @@ impl StudioViewer {
                         VideoColorInfo::resolve_for_dimensions(frame.width, frame.height)
                     });
                 if slot.texture_dirty || slot.texture.is_none() {
-                    let color_img = if frame.format == VideoFrameFormat::Nv12 {
+                    let color_img = if frame.is_yuv_planar() {
                         decoded_frame_to_pixel_buffer(frame, &fallback_color)
                             .map(|b| {
                                 egui::ColorImage::from_rgba_premultiplied(
@@ -9351,6 +10736,7 @@ impl eframe::App for StudioViewer {
         if minimized && !self.was_minimized {
             if self.video.is_playing() {
                 self.video.pause();
+                self.stop_video_audio();
                 self.paused_by_minimize = true;
             }
             // Trim background caches on minimize so other apps keep RAM.
@@ -9379,6 +10765,7 @@ impl eframe::App for StudioViewer {
             self.paused_by_minimize = false;
             if self.video.active && !self.video.is_playing() {
                 self.video.play(Instant::now());
+                self.sync_video_audio_from_current_frame();
             }
         }
         self.was_minimized = minimized;
@@ -9546,27 +10933,66 @@ impl eframe::App for StudioViewer {
                     .iter()
                     .map(|item| item.start)
                     .collect();
+                let video_badge_owned = self.build_video_status_badge();
+                let audio_badge_owned = self.build_audio_status_badge();
                 let data = crate::panels::BottomBarData {
                     video_active: true,
                     video_loading: self.video.loading,
                     annotation_ticks: &annotation_ticks,
+                    advanced_video_player: self.state.config.advanced_video_player,
+                    audio_tracks: &self.media_tracks.audio_tracks,
+                    selected_audio_track: self.selected_audio_track,
+                    audio_stereo_downmix: self.state.config.audio_stereo_downmix,
+                    audio_bitstream_passthrough: self.state.config.audio_bitstream_passthrough,
+                    audio_passthrough_status: self
+                        .bitstream_player
+                        .as_ref()
+                        .map(BitstreamAudioPlayer::active_label),
+                    audio_output_spec: self
+                        .audio_player
+                        .as_ref()
+                        .map(VideoAudioPlayer::device_spec),
+                    subtitle_tracks: &self.media_tracks.subtitle_tracks,
+                    selected_subtitle_track: self.selected_subtitle_track,
+                    video_status_badge: video_badge_owned.as_ref().map(|(l, t, a)| {
+                        crate::panels::StatusBadge {
+                            label: l.as_str(),
+                            tooltip: t.as_str(),
+                            accent: *a,
+                        }
+                    }),
+                    audio_status_badge: audio_badge_owned.as_ref().map(|(l, t, a)| {
+                        crate::panels::StatusBadge {
+                            label: l.as_str(),
+                            tooltip: t.as_str(),
+                            accent: *a,
+                        }
+                    }),
+                    native_hdr_active: self.last_native_hdr_presented,
                 };
-                let (actions, hovered, bottom_reserve, hover) = crate::panels::show_bottom_bar(
-                    ctx,
-                    &self.video,
-                    s,
-                    &tokens,
-                    &data,
-                    right_reserve,
-                );
+                let (actions, hovered, bottom_reserve, hover, bar_tooltip) =
+                    crate::panels::show_bottom_bar(
+                        ctx,
+                        &self.video,
+                        s,
+                        &tokens,
+                        &data,
+                        right_reserve,
+                    );
+                if self.hdr_overlay_tooltip != bar_tooltip {
+                    self.hdr_overlay_tooltip = bar_tooltip;
+                    ctx.request_repaint();
+                }
                 scrub_hover = hover;
                 if hovered {
                     self.pointer_over_chrome = true;
                 }
                 fs_bottom_edge = bottom_reserve;
                 for action in actions {
-                    self.handle_video_action(action);
+                    self.handle_video_action(ctx, action);
                 }
+            } else if self.hdr_overlay_tooltip.is_some() {
+                self.hdr_overlay_tooltip = None;
             }
         }
         self.update_scrub_thumbnail(ctx, &tokens, scrub_hover, right_reserve);
@@ -10349,6 +11775,7 @@ mod tests {
             psd_worker_handle: None,
             video_backend_error: None,
             wgpu_render_state: None,
+            parent_hwnd: None,
         });
 
         viewer.state.current_image = Some(loaded);

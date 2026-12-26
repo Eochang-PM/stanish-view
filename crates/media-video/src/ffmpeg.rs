@@ -22,7 +22,7 @@ use viewer_core::error::{MediaError, Result};
 use viewer_core::media::{DecodedVideoFrame, RationalFps, SessionId, VideoStreamInfo};
 
 use crate::backend::{is_video_magic, GopRange, VideoDecodeBackend};
-use crate::color::{VideoColorInfo, VideoRotation};
+use crate::color::{HdrMetadata, VideoColorInfo, VideoRotation};
 
 const NS_PER_SECOND: u64 = 1_000_000_000;
 /// Maximum number of frames in one decode range.
@@ -883,6 +883,88 @@ fn map_color_transfer(value: Option<&Value>) -> TransferFunc {
     }
 }
 
+fn parse_rational_str_f64(value: Option<&Value>) -> Option<f64> {
+    let text = field_as_string(value)?;
+    let trimmed = text.trim();
+    if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num: f64 = num_s.trim().parse().ok()?;
+        let den: f64 = den_s.trim().parse().ok()?;
+        if den > 0.0 && num.is_finite() {
+            return Some(num / den);
+        }
+        return None;
+    }
+    trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn extract_hdr_metadata_json(stream: &Value) -> Option<HdrMetadata> {
+    let entries = stream
+        .get("side_data_list")
+        .or_else(|| stream.get("side_data"))
+        .and_then(Value::as_array)?;
+    let mut meta = HdrMetadata::default();
+    for entry in entries {
+        let kind = entry
+            .get("side_data_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind == "Mastering display metadata" {
+            if let Some(max_nits) = parse_rational_str_f64(entry.get("max_luminance")) {
+                if max_nits > 0.0 {
+                    meta.max_mastering_nits = Some(max_nits.round().clamp(1.0, 10_000.0) as u32);
+                }
+            }
+            if let Some(min_nits) = parse_rational_str_f64(entry.get("min_luminance")) {
+                if min_nits >= 0.0 {
+                    meta.min_mastering_ten_thousandths =
+                        Some((min_nits * 10_000.0).round().clamp(0.0, 10_000_000.0) as u32);
+                }
+            }
+            let to_50k = |key: &str| -> Option<u16> {
+                let v = parse_rational_str_f64(entry.get(key))?;
+                if (0.0..=1.0).contains(&v) {
+                    Some((v * 50_000.0).round().clamp(0.0, 50_000.0) as u16)
+                } else {
+                    None
+                }
+            };
+            if let (
+                Some(rx),
+                Some(ry),
+                Some(gx),
+                Some(gy),
+                Some(bx),
+                Some(by),
+                Some(wx),
+                Some(wy),
+            ) = (
+                to_50k("red_x"),
+                to_50k("red_y"),
+                to_50k("green_x"),
+                to_50k("green_y"),
+                to_50k("blue_x"),
+                to_50k("blue_y"),
+                to_50k("white_point_x"),
+                to_50k("white_point_y"),
+            ) {
+                meta.primaries_50000 = Some(([rx, ry], [gx, gy], [bx, by], [wx, wy]));
+            }
+        } else if kind == "Content light level metadata" {
+            if let Some(max_cll) = entry.get("max_content").and_then(Value::as_u64) {
+                if max_cll > 0 {
+                    meta.max_cll_nits = Some(max_cll.min(10_000) as u32);
+                }
+            }
+            if let Some(max_fall) = entry.get("max_average").and_then(Value::as_u64) {
+                if max_fall > 0 {
+                    meta.max_fall_nits = Some(max_fall.min(10_000) as u32);
+                }
+            }
+        }
+    }
+    (!meta.is_empty()).then_some(meta)
+}
+
 fn parse_stream_metadata(stream: &Value) -> Result<(VideoStreamInfo, VideoColorInfo)> {
     parse_stream_metadata_with_fallback(stream, None)
 }
@@ -903,13 +985,21 @@ fn parse_stream_metadata_with_fallback(
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
     let info = VideoStreamInfo::new(width, height, fps, total_frames, duration_ns, pixel_format)?;
+    let bit_depth = if info.pixel_format.contains("10") || info.pixel_format.contains("p010") {
+        10
+    } else if info.pixel_format.contains("12") {
+        12
+    } else {
+        8
+    };
     let color = VideoColorInfo {
         matrix: map_color_space(stream.get("color_space"), width, height),
         range: map_color_range(stream.get("color_range"), &info.pixel_format),
         transfer: map_color_transfer(stream.get("color_transfer")),
         alpha: viewer_core::color::AlphaMode::Straight,
         rotation: VideoRotation::from_degrees(extract_rotation(stream)),
-        bit_depth: 8,
+        bit_depth,
+        hdr: extract_hdr_metadata_json(stream),
     };
     Ok((info, color))
 }

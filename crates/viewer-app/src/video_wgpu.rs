@@ -20,17 +20,18 @@ use eframe::egui_wgpu::{
 };
 use eframe::wgpu;
 use media_video::VideoColorInfo;
-use viewer_core::color::{ColorMatrix, ColorRange};
-use viewer_core::media::DecodedVideoFrame;
+use viewer_core::color::{ColorMatrix, ColorRange, TransferFunc};
+use viewer_core::media::{DecodedVideoFrame, VideoFrameFormat};
 
-const UNIFORM_BYTES: usize = 64;
+const UNIFORM_BYTES: usize = 80;
 
 const NV12_SHADER_WGSL: &str = r#"
 struct Nv12Uniforms {
     uv_rect: vec4<f32>,  // (u_min, v_min, u_max, v_max)
     params: vec4<f32>,   // (y_bias, y_scale, uv_scale, pixel_blend)
     coeffs: vec4<f32>,   // (cr_r, cb_g, cr_g, cb_b)
-    flags: vec4<f32>,    // (target_is_srgb, effective_scale, 0, 0)
+    flags: vec4<f32>,    // (target_is_srgb, effective_scale, uv_center, transfer_mode)
+    hdr: vec4<f32>,      // (target_is_hdr_scrgb, gamut_bt2020_to_709, sdr_white_nits, source_peak_nits)
 };
 
 @group(0) @binding(0) var<uniform> u: Nv12Uniforms;
@@ -69,10 +70,10 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
     return out;
 }
 
-fn yuv_to_srgb(y_raw: f32, cb_raw: f32, cr_raw: f32) -> vec3<f32> {
+fn yuv_to_signal_rgb(y_raw: f32, cb_raw: f32, cr_raw: f32) -> vec3<f32> {
     let yn = clamp((y_raw - u.params.x) * u.params.y, 0.0, 1.0);
-    let un = clamp((cb_raw - 128.0 / 255.0) * u.params.z, -0.5, 0.5);
-    let vn = clamp((cr_raw - 128.0 / 255.0) * u.params.z, -0.5, 0.5);
+    let un = clamp((cb_raw - u.flags.z) * u.params.z, -0.5, 0.5);
+    let vn = clamp((cr_raw - u.flags.z) * u.params.z, -0.5, 0.5);
     let r = yn + u.coeffs.x * vn;
     let g = yn + u.coeffs.y * un + u.coeffs.z * vn;
     let b = yn + u.coeffs.w * un;
@@ -84,6 +85,98 @@ fn linear_from_gamma_rgb(srgb: vec3<f32>) -> vec3<f32> {
     let lower = srgb / vec3<f32>(12.92);
     let higher = pow((srgb + vec3<f32>(0.055)) / vec3<f32>(1.055), vec3<f32>(2.4));
     return select(higher, lower, cutoff);
+}
+
+fn gamma_from_linear_rgb(lin: vec3<f32>) -> vec3<f32> {
+    let c = clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0));
+    let cutoff = c <= vec3<f32>(0.0031308);
+    let lower = c * vec3<f32>(12.92);
+    let higher = vec3<f32>(1.055) * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(higher, lower, cutoff);
+}
+
+fn pq_eotf_nits(e: vec3<f32>) -> vec3<f32> {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = (2523.0 / 4096.0) * 128.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = (2413.0 / 4096.0) * 32.0;
+    let c3 = (2392.0 / 4096.0) * 32.0;
+    let ep = pow(clamp(e, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / m2));
+    let num = max(ep - vec3<f32>(c1), vec3<f32>(0.0));
+    let den = max(vec3<f32>(c2) - vec3<f32>(c3) * ep, vec3<f32>(1e-6));
+    return pow(num / den, vec3<f32>(1.0 / m1)) * 10000.0;
+}
+
+fn pq_oetf_from_nits(nits: f32) -> f32 {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = (2523.0 / 4096.0) * 128.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = (2413.0 / 4096.0) * 32.0;
+    let c3 = (2392.0 / 4096.0) * 32.0;
+    let y = pow(clamp(nits / 10000.0, 0.0, 1.0), m1);
+    return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+fn hlg_inv_oetf_ch(x: f32) -> f32 {
+    let a = 0.17883277;
+    let b = 1.0 - 4.0 * a;
+    let c = 0.55991073;
+    let v = clamp(x, 0.0, 1.0);
+    if v <= 0.5 {
+        return (v * v) / 3.0;
+    }
+    return (exp((v - c) / a) + b) / 12.0;
+}
+
+fn hlg_eotf_nits(e: vec3<f32>) -> vec3<f32> {
+    let s = vec3<f32>(hlg_inv_oetf_ch(e.r), hlg_inv_oetf_ch(e.g), hlg_inv_oetf_ch(e.b));
+    let ys = max(0.2627 * s.r + 0.6780 * s.g + 0.0593 * s.b, 1e-6);
+    let gain = 1000.0 * pow(ys, 0.2);
+    return s * gain;
+}
+
+fn bt2020_to_bt709(rgb: vec3<f32>) -> vec3<f32> {
+    let r =  1.660491 * rgb.r - 0.587641 * rgb.g - 0.072850 * rgb.b;
+    let g = -0.124550 * rgb.r + 1.132900 * rgb.g - 0.008349 * rgb.b;
+    let b = -0.018151 * rgb.r - 0.100579 * rgb.g + 1.118730 * rgb.b;
+    return vec3<f32>(r, g, b);
+}
+
+// Luminance- and hue-preserving BT.2020 -> BT.709 gamut mapping.
+// Colors already inside BT.709 remain bit-exact 1:1 untouched; out-of-gamut
+// wide-gamut primaries pull smoothly toward their BT.709 luma without hue shift.
+fn gamut_map_bt2020_to_bt709(lin_2020: vec3<f32>) -> vec3<f32> {
+    var c = bt2020_to_bt709(lin_2020);
+    let y = clamp(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let min_c = min(c.r, min(c.g, c.b));
+    if min_c < 0.0 {
+        let t = clamp(y / max(y - min_c, 1e-6), 0.0, 1.0);
+        c = mix(vec3<f32>(y), c, t);
+    }
+    let max_c = max(c.r, max(c.g, c.b));
+    if max_c > 1.0 {
+        let t_hi = clamp((1.0 - y) / max(max_c - y, 1e-6), 0.0, 1.0);
+        c = mix(vec3<f32>(y), c, t_hi);
+    }
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn bt2390_eetf_nits(peak_nits: f32, max_mastering_nits: f32, target_max_nits: f32) -> f32 {
+    let lw = max(pq_oetf_from_nits(max_mastering_nits), 1e-5);
+    let max_lum = pq_oetf_from_nits(target_max_nits) / lw;
+    let e1 = clamp(pq_oetf_from_nits(peak_nits) / lw, 0.0, 1.0);
+    let ks = 1.5 * max_lum - 0.5;
+    var e2 = e1;
+    if e1 > ks {
+        let t = clamp((e1 - ks) / max(1.0 - ks, 1e-5), 0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+           + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+           + (-2.0 * t3 + 3.0 * t2) * max_lum;
+    }
+    let pq_out = clamp(e2 * lw, 0.0, 1.0);
+    return pq_eotf_nits(vec3<f32>(pq_out)).x;
 }
 
 // 9-tap hardware-bilinear-accelerated Catmull-Rom (B=0, C=0.5), mathematically
@@ -155,28 +248,75 @@ fn sample_luma_smooth(uv: vec2<f32>, effective_scale: f32) -> f32 {
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let blend = u.params.w;
     let eff_scale = max(u.flags.y, 0.001);
-    var srgb: vec3<f32>;
+    var signal: vec3<f32>;
     if blend <= 0.004 {
         let y_s = sample_luma_smooth(in.uv, eff_scale);
         let uv_s = textureSampleLevel(uv_tex, lin_sampler, in.uv, 0.0).rg;
-        srgb = yuv_to_srgb(y_s, uv_s.x, uv_s.y);
+        signal = yuv_to_signal_rgb(y_s, uv_s.x, uv_s.y);
     } else if blend >= 0.996 {
         let y_s = textureSampleLevel(y_tex, near_sampler, in.uv, 0.0).r;
         let uv_s = textureSampleLevel(uv_tex, near_sampler, in.uv, 0.0).rg;
-        srgb = yuv_to_srgb(y_s, uv_s.x, uv_s.y);
+        signal = yuv_to_signal_rgb(y_s, uv_s.x, uv_s.y);
     } else {
         let y_smooth = sample_luma_smooth(in.uv, eff_scale);
         let uv_lin = textureSampleLevel(uv_tex, lin_sampler, in.uv, 0.0).rg;
-        let rgb_smooth = yuv_to_srgb(y_smooth, uv_lin.x, uv_lin.y);
+        let rgb_smooth = yuv_to_signal_rgb(y_smooth, uv_lin.x, uv_lin.y);
         let y_near = textureSampleLevel(y_tex, near_sampler, in.uv, 0.0).r;
         let uv_near = textureSampleLevel(uv_tex, near_sampler, in.uv, 0.0).rg;
-        let rgb_near = yuv_to_srgb(y_near, uv_near.x, uv_near.y);
-        srgb = mix(rgb_smooth, rgb_near, blend);
+        let rgb_near = yuv_to_signal_rgb(y_near, uv_near.x, uv_near.y);
+        signal = mix(rgb_smooth, rgb_near, blend);
+    }
+
+    let transfer_mode = u.flags.w;
+    if transfer_mode < 0.5 {
+        // Fast SDR path (zero HDR overhead).
+        if u.hdr.x > 0.5 {
+            // Native scRGB target: SDR white maps to sdr_white_nits / 80.0.
+            return vec4<f32>(linear_from_gamma_rgb(signal) * (u.hdr.z / 80.0), 1.0);
+        }
+        if u.flags.x > 0.5 {
+            return vec4<f32>(linear_from_gamma_rgb(signal), 1.0);
+        }
+        return vec4<f32>(signal, 1.0);
+    }
+
+    // HDR / Linear color pipeline: EOTF -> linear display nits.
+    var lin_nits: vec3<f32>;
+    if transfer_mode < 1.5 {
+        lin_nits = pq_eotf_nits(signal);
+    } else if transfer_mode < 2.5 {
+        lin_nits = hlg_eotf_nits(signal);
+    } else {
+        lin_nits = signal * u.hdr.z;
+    }
+
+    // Native HDR scRGB output (`Rgba16Float`, linear BT.709 primaries where 1.0 = 80 nits).
+    if u.hdr.x > 0.5 {
+        if u.hdr.y > 0.5 {
+            lin_nits = bt2020_to_bt709(lin_nits);
+        }
+        return vec4<f32>(lin_nits / 80.0, 1.0);
+    }
+
+    // SDR display path: ITU-R BT.2390 EETF perceptual tone mapping -> BT.709.
+    let sdr_white = max(u.hdr.z, 80.0);
+    let src_peak = max(u.hdr.w, sdr_white);
+    let peak = max(lin_nits.r, max(lin_nits.g, lin_nits.b));
+    var mapped_nits = lin_nits;
+    if peak > 1e-4 {
+        let out_peak = bt2390_eetf_nits(peak, src_peak, sdr_white);
+        mapped_nits = lin_nits * (out_peak / peak);
+    }
+    var lin_sdr = mapped_nits / sdr_white;
+    if u.hdr.y > 0.5 {
+        lin_sdr = gamut_map_bt2020_to_bt709(lin_sdr);
+    } else {
+        lin_sdr = clamp(lin_sdr, vec3<f32>(0.0), vec3<f32>(1.0));
     }
     if u.flags.x > 0.5 {
-        return vec4<f32>(linear_from_gamma_rgb(srgb), 1.0);
+        return vec4<f32>(lin_sdr, 1.0);
     }
-    return vec4<f32>(srgb, 1.0);
+    return vec4<f32>(gamma_from_linear_rgb(lin_sdr), 1.0);
 }
 "#;
 
@@ -184,7 +324,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 /// - `wgpu::MemoryHints::MemoryUsage` to prevent oversized DX12/Vulkan heap blocks;
 /// - `desired_maximum_frame_latency = Some(1)` for lower swapchain RAM and latency;
 /// - `PowerPreference::LowPower` by default (respecting `WGPU_POWER_PREF` env override)
-///   so hybrid-GPU laptops stay quiet and cool (AGENTS.md invariant 5).
+///   so hybrid-GPU laptops stay quiet and cool (AGENTS.md invariant 5);
+/// - requests optional `TEXTURE_FORMAT_16BIT_NORM` when supported by the GPU so
+///   10-bit P010 HDR videos upload directly to `R16Unorm` / `Rg16Unorm` textures.
 pub fn build_low_ram_wgpu_options() -> WgpuConfiguration {
     let setup = WgpuSetupCreateNew {
         power_preference: wgpu::PowerPreference::from_env()
@@ -198,9 +340,10 @@ pub fn build_low_ram_wgpu_options() -> WgpuConfiguration {
             };
             let adapter_max_dim = adapter.limits().max_texture_dimension_2d;
             let max_texture_dimension_2d = adapter_max_dim.clamp(2048, 16384);
+            let optional_features = adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
             wgpu::DeviceDescriptor {
                 label: Some("stanish-view wgpu device"),
-                required_features: wgpu::Features::default(),
+                required_features: optional_features,
                 required_limits: wgpu::Limits {
                     max_texture_dimension_2d,
                     ..base_limits
@@ -218,6 +361,15 @@ pub fn build_low_ram_wgpu_options() -> WgpuConfiguration {
     }
 }
 
+/// Returns `true` when the active `wgpu` device supports 16-bit normalized
+/// textures (`R16Unorm` / `Rg16Unorm`) for native 10-bit P010 video upload.
+pub fn supports_p010_textures(render_state: &RenderState) -> bool {
+    render_state
+        .device
+        .features()
+        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+}
+
 /// Per-video GPU texture and uniform slot so multiple independent videos
 /// (e.g. side-by-side AB comparison) can render within the same frame without
 /// overwriting each other's textures or uniform buffer.
@@ -227,6 +379,7 @@ struct Nv12Slot {
     uv_texture: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
     texture_dims: (u32, u32),
+    texture_format: VideoFrameFormat,
     uploaded_key: Option<(usize, u64, u64, u64)>,
 }
 
@@ -244,10 +397,12 @@ impl Nv12Slot {
             uv_texture: None,
             bind_group: None,
             texture_dims: (0, 0),
+            texture_format: VideoFrameFormat::Nv12,
             uploaded_key: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_textures(
         &mut self,
         device: &wgpu::Device,
@@ -256,14 +411,25 @@ impl Nv12Slot {
         nearest_sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
+        format: VideoFrameFormat,
     ) {
         if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return;
         }
-        if self.texture_dims == (width, height) && self.bind_group.is_some() {
+        if self.texture_dims == (width, height)
+            && self.texture_format == format
+            && self.bind_group.is_some()
+        {
             return;
         }
         self.release_textures();
+        let (y_format, uv_format) = match format {
+            VideoFrameFormat::P010 => (
+                wgpu::TextureFormat::R16Unorm,
+                wgpu::TextureFormat::Rg16Unorm,
+            ),
+            _ => (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm),
+        };
         let y_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("stanish-nv12-y"),
             size: wgpu::Extent3d {
@@ -274,7 +440,7 @@ impl Nv12Slot {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: y_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -288,7 +454,7 @@ impl Nv12Slot {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg8Unorm,
+            format: uv_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -324,6 +490,7 @@ impl Nv12Slot {
         self.uv_texture = Some(uv_tex);
         self.bind_group = Some(bind_group);
         self.texture_dims = (width, height);
+        self.texture_format = format;
         self.uploaded_key = None;
     }
 
@@ -347,6 +514,7 @@ pub struct Nv12VideoResources {
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
     target_is_srgb: bool,
+    target_is_hdr_scrgb: bool,
     slots: HashMap<u64, Nv12Slot>,
 }
 
@@ -465,6 +633,7 @@ impl Nv12VideoResources {
             linear_sampler,
             nearest_sampler,
             target_is_srgb: target_format.is_srgb(),
+            target_is_hdr_scrgb: matches!(target_format, wgpu::TextureFormat::Rgba16Float),
             slots: HashMap::new(),
         }
     }
@@ -539,29 +708,67 @@ pub fn clipped_uv_rect(image_rect: Rect, bg_viewport: Rect) -> Option<(Rect, [f3
     Some((visible, [u0, v0, u1, v1]))
 }
 
-/// Packs uniform floats into a 64-byte array without `unsafe` or `bytemuck`.
+/// Packs uniform floats into an 80-byte array without `unsafe` or `bytemuck`.
+#[allow(clippy::too_many_arguments)]
 pub fn pack_nv12_uniforms(
     uv_rect: [f32; 4],
+    format: VideoFrameFormat,
     color: VideoColorInfo,
     pixel_blend: f32,
     effective_scale: f32,
     target_is_srgb: bool,
+    target_is_hdr_scrgb: bool,
+    hdr10_plus_peak_nits: Option<f32>,
 ) -> [u8; UNIFORM_BYTES] {
-    let (y_bias, y_scale, uv_scale) = match color.range {
-        ColorRange::Tv => (16.0_f32 / 255.0, 255.0_f32 / 219.0, 255.0_f32 / 224.0),
-        ColorRange::Pc => (0.0_f32, 1.0_f32, 1.0_f32),
+    let (y_bias, y_scale, uv_scale, uv_center) = match (format, color.range) {
+        (VideoFrameFormat::P010, ColorRange::Tv) => (
+            4096.0_f32 / 65535.0,
+            65535.0_f32 / 56064.0,
+            65535.0_f32 / 57344.0,
+            32768.0_f32 / 65535.0,
+        ),
+        (VideoFrameFormat::P010, ColorRange::Pc) => (
+            0.0_f32,
+            65535.0_f32 / 65472.0,
+            65535.0_f32 / 65472.0,
+            32768.0_f32 / 65535.0,
+        ),
+        (_, ColorRange::Tv) => (
+            16.0_f32 / 255.0,
+            255.0_f32 / 219.0,
+            255.0_f32 / 224.0,
+            128.0_f32 / 255.0,
+        ),
+        (_, ColorRange::Pc) => (0.0_f32, 1.0_f32, 1.0_f32, 128.0_f32 / 255.0),
     };
     let (cr_r, cb_g, cr_g, cb_b) = match color.matrix {
         ColorMatrix::Bt601 => (1.402_f32, -0.344_136_f32, -0.714_136_f32, 1.772_f32),
         ColorMatrix::Bt709 => (1.5748_f32, -0.187_324_f32, -0.468_124_f32, 1.8556_f32),
         ColorMatrix::Bt2020 => (1.4746_f32, -0.164_553_f32, -0.571_353_f32, 1.8814_f32),
     };
+    let transfer_mode = match color.transfer {
+        TransferFunc::Srgb => 0.0_f32,
+        TransferFunc::Pq => 1.0_f32,
+        TransferFunc::Hlg => 2.0_f32,
+        TransferFunc::Linear => 3.0_f32,
+    };
+    let gamut_bt2020_to_709 = if color.matrix == ColorMatrix::Bt2020 {
+        1.0_f32
+    } else {
+        0.0_f32
+    };
+    let sdr_white_nits = 203.0_f32;
+    let source_peak_nits = hdr10_plus_peak_nits
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| color.hdr.and_then(|h| h.effective_peak_nits()))
+        .unwrap_or(1000.0)
+        .max(sdr_white_nits);
     let safe_scale = if effective_scale.is_finite() {
         effective_scale.max(0.001)
     } else {
         1.0
     };
-    let floats: [f32; 16] = [
+    let floats: [f32; 20] = [
         uv_rect[0],
         uv_rect[1],
         uv_rect[2],
@@ -576,8 +783,12 @@ pub fn pack_nv12_uniforms(
         cb_b,
         if target_is_srgb { 1.0 } else { 0.0 },
         safe_scale,
-        0.0,
-        0.0,
+        uv_center,
+        transfer_mode,
+        if target_is_hdr_scrgb { 1.0 } else { 0.0 },
+        gamut_bt2020_to_709,
+        sdr_white_nits,
+        source_peak_nits,
     ];
     let mut bytes = [0u8; UNIFORM_BYTES];
     for (idx, value) in floats.iter().enumerate() {
@@ -607,8 +818,26 @@ impl CallbackTrait for Nv12PaintCallback {
         let Some(resources) = callback_resources.get_mut::<Nv12VideoResources>() else {
             return Vec::new();
         };
-        let Some((y_plane, uv_plane)) = self.frame.nv12_planes() else {
-            return Vec::new();
+        let (y_plane, uv_plane, bytes_per_row) = match self.frame.format {
+            VideoFrameFormat::Nv12 => {
+                let Some((y, uv)) = self.frame.nv12_planes() else {
+                    return Vec::new();
+                };
+                (y, uv, self.frame.width)
+            }
+            VideoFrameFormat::P010 => {
+                if !device
+                    .features()
+                    .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+                {
+                    return Vec::new();
+                }
+                let Some((y, uv)) = self.frame.p010_planes() else {
+                    return Vec::new();
+                };
+                (y, uv, self.frame.width.saturating_mul(2))
+            }
+            VideoFrameFormat::Rgba8 => return Vec::new(),
         };
         let width = self.frame.width;
         let height = self.frame.height;
@@ -616,6 +845,7 @@ impl CallbackTrait for Nv12PaintCallback {
         let linear_sampler = &resources.linear_sampler;
         let nearest_sampler = &resources.nearest_sampler;
         let target_is_srgb = resources.target_is_srgb;
+        let target_is_hdr_scrgb = resources.target_is_hdr_scrgb;
         let slot = resources
             .slots
             .entry(self.slot_id)
@@ -627,6 +857,7 @@ impl CallbackTrait for Nv12PaintCallback {
             nearest_sampler,
             width,
             height,
+            self.frame.format,
         );
 
         let key = (
@@ -648,7 +879,7 @@ impl CallbackTrait for Nv12PaintCallback {
                     y_plane,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(width),
+                        bytes_per_row: Some(bytes_per_row),
                         rows_per_image: Some(height),
                     },
                     wgpu::Extent3d {
@@ -667,7 +898,7 @@ impl CallbackTrait for Nv12PaintCallback {
                     uv_plane,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(width),
+                        bytes_per_row: Some(bytes_per_row),
                         rows_per_image: Some(height / 2),
                     },
                     wgpu::Extent3d {
@@ -681,10 +912,13 @@ impl CallbackTrait for Nv12PaintCallback {
         }
         let uniform_bytes = pack_nv12_uniforms(
             self.uv_rect,
+            self.frame.format,
             self.color,
             self.pixel_blend,
             self.effective_scale,
             target_is_srgb,
+            target_is_hdr_scrgb,
+            self.frame.hdr10_plus_peak_nits(),
         );
         queue.write_buffer(&slot.uniform_buffer, 0, &uniform_bytes);
         Vec::new()
@@ -794,7 +1028,16 @@ mod tests {
             range: ColorRange::Tv,
             ..VideoColorInfo::default()
         };
-        let bytes = pack_nv12_uniforms([0.0, 0.0, 1.0, 1.0], color, 0.5, 0.78, false);
+        let bytes = pack_nv12_uniforms(
+            [0.0, 0.0, 1.0, 1.0],
+            VideoFrameFormat::Nv12,
+            color,
+            0.5,
+            0.78,
+            false,
+            false,
+            None,
+        );
         assert_eq!(bytes.len(), UNIFORM_BYTES);
         let blend = f32::from_ne_bytes(bytes[28..32].try_into().unwrap());
         assert!((blend - 0.5).abs() < 1e-6);
@@ -804,5 +1047,44 @@ mod tests {
         assert_eq!(is_srgb, 0.0);
         let eff_scale = f32::from_ne_bytes(bytes[52..56].try_into().unwrap());
         assert!((eff_scale - 0.78).abs() < 1e-5);
+        let uv_center = f32::from_ne_bytes(bytes[56..60].try_into().unwrap());
+        assert!((uv_center - (128.0 / 255.0)).abs() < 1e-5);
+        let transfer_mode = f32::from_ne_bytes(bytes[60..64].try_into().unwrap());
+        assert_eq!(transfer_mode, 0.0);
+    }
+
+    #[test]
+    fn pack_p010_hdr_uniforms_encodes_16bit_norm_and_pq_flags() {
+        let color = VideoColorInfo {
+            matrix: ColorMatrix::Bt2020,
+            range: ColorRange::Tv,
+            transfer: TransferFunc::Pq,
+            ..VideoColorInfo::default()
+        };
+        let bytes = pack_nv12_uniforms(
+            [0.0, 0.0, 1.0, 1.0],
+            VideoFrameFormat::P010,
+            color,
+            0.0,
+            1.0,
+            false,
+            false,
+            Some(2450.0),
+        );
+        assert_eq!(bytes.len(), UNIFORM_BYTES);
+        let y_bias = f32::from_ne_bytes(bytes[16..20].try_into().unwrap());
+        assert!((y_bias - (4096.0 / 65535.0)).abs() < 1e-6);
+        let uv_center = f32::from_ne_bytes(bytes[56..60].try_into().unwrap());
+        assert!((uv_center - (32768.0 / 65535.0)).abs() < 1e-6);
+        let transfer_mode = f32::from_ne_bytes(bytes[60..64].try_into().unwrap());
+        assert_eq!(transfer_mode, 1.0);
+        let hdr_scrgb = f32::from_ne_bytes(bytes[64..68].try_into().unwrap());
+        assert_eq!(hdr_scrgb, 0.0);
+        let gamut_2020 = f32::from_ne_bytes(bytes[68..72].try_into().unwrap());
+        assert_eq!(gamut_2020, 1.0);
+        let sdr_white = f32::from_ne_bytes(bytes[72..76].try_into().unwrap());
+        assert!((sdr_white - 203.0).abs() < 1e-4);
+        let src_peak = f32::from_ne_bytes(bytes[76..80].try_into().unwrap());
+        assert!((src_peak - 2450.0).abs() < 1e-3);
     }
 }

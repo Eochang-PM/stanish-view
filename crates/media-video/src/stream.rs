@@ -33,7 +33,7 @@ use viewer_core::color::{ColorMatrix, ColorRange};
 use viewer_core::config::HardwareProfilePref;
 use viewer_core::error::{MediaError, Result};
 use viewer_core::media::{
-    nv12_byte_len, DecodedVideoFrame, SessionId, VideoFrameFormat, VideoStreamInfo,
+    nv12_byte_len, p010_byte_len, DecodedVideoFrame, SessionId, VideoFrameFormat, VideoStreamInfo,
 };
 
 use crate::color::VideoColorInfo;
@@ -138,6 +138,37 @@ pub fn supports_nv12_stream_output(info: &VideoStreamInfo) -> bool {
         || fmt.starts_with("uyvy")
 }
 
+/// Returns `true` when `info` is a 10-bit or higher non-alpha YUV stream with
+/// even dimensions that benefits from direct 10-bit semi-planar `P010` GPU
+/// rendering instead of 8-bit NV12 truncation.
+pub fn supports_p010_stream_output(info: &VideoStreamInfo) -> bool {
+    if !supports_nv12_stream_output(info) {
+        return false;
+    }
+    let fmt = info.pixel_format.to_ascii_lowercase();
+    fmt.starts_with("p010")
+        || fmt.starts_with("p016")
+        || fmt.contains("10le")
+        || fmt.contains("10be")
+        || fmt.contains("12le")
+        || fmt.contains("12be")
+        || fmt.contains("16le")
+        || fmt.contains("16be")
+}
+
+fn resolve_stream_output_format(
+    requested_format: VideoFrameFormat,
+    info: &VideoStreamInfo,
+) -> VideoFrameFormat {
+    match requested_format {
+        VideoFrameFormat::P010 if supports_p010_stream_output(info) => VideoFrameFormat::P010,
+        VideoFrameFormat::P010 | VideoFrameFormat::Nv12 if supports_nv12_stream_output(info) => {
+            VideoFrameFormat::Nv12
+        }
+        _ => VideoFrameFormat::Rgba8,
+    }
+}
+
 /// Full argument list for one streaming `ffmpeg` spawn with explicit decode
 /// mode, probe profile, output pixel format (`Rgba8` or `Nv12`), and bounded
 /// decoder thread count (placed before `-i` so libavcodec never allocates
@@ -200,9 +231,11 @@ pub(crate) fn stream_decode_args_for_format(
     args.push(path.as_os_str().to_owned());
     let (vf, pix_fmt) = match output_format {
         VideoFrameFormat::Rgba8 => (scale_filter, "rgba"),
-        // NV12 keeps native YUV samples (matrix and range preserved for the
-        // GPU fragment shader) and skips CPU swscale YUV->RGB conversion.
+        // NV12 / P010 keep native YUV samples (matrix, range, and 10-bit HDR
+        // transfer preserved for the GPU fragment shader) and skip CPU swscale
+        // YUV->RGB conversion.
         VideoFrameFormat::Nv12 => ("format=nv12", "nv12"),
+        VideoFrameFormat::P010 => ("format=p010le", "p010le"),
     };
     args.extend(["-map", "0:v:0", "-vf", vf].iter().map(OsString::from));
     match mode {
@@ -1051,12 +1084,10 @@ impl StreamingVideoSession {
                 "streaming session: file path must not be empty".into(),
             ));
         }
-        let output_format = match requested_format {
-            VideoFrameFormat::Nv12 if supports_nv12_stream_output(&info) => VideoFrameFormat::Nv12,
-            _ => VideoFrameFormat::Rgba8,
-        };
+        let output_format = resolve_stream_output_format(requested_format, &info);
         let frame_bytes = match output_format {
             VideoFrameFormat::Nv12 => nv12_byte_len(info.width, info.height)?,
+            VideoFrameFormat::P010 => p010_byte_len(info.width, info.height)?,
             VideoFrameFormat::Rgba8 => (info.width as usize)
                 .checked_mul(info.height as usize)
                 .and_then(|bytes| bytes.checked_mul(4))
@@ -1173,12 +1204,7 @@ impl StreamingVideoSession {
             ));
         }
         let (probed_info, probed_color) = ffi_api.probe_stream_fast_with_color(&path)?;
-        let output_format = match requested_format {
-            VideoFrameFormat::Nv12 if supports_nv12_stream_output(&probed_info) => {
-                VideoFrameFormat::Nv12
-            }
-            _ => VideoFrameFormat::Rgba8,
-        };
+        let output_format = resolve_stream_output_format(requested_format, &probed_info);
         let tuning = profile.tuning();
         let decoder = FfmpegFfiDecoder::open(
             Arc::clone(&ffi_api),
@@ -1192,6 +1218,7 @@ impl StreamingVideoSession {
         let _ = (probed_info, probed_color);
         let frame_bytes = match output_format {
             VideoFrameFormat::Nv12 => nv12_byte_len(info.width, info.height)?,
+            VideoFrameFormat::P010 => p010_byte_len(info.width, info.height)?,
             VideoFrameFormat::Rgba8 => (info.width as usize)
                 .checked_mul(info.height as usize)
                 .and_then(|bytes| bytes.checked_mul(4))
@@ -1987,6 +2014,14 @@ fn reader_loop(shared: Arc<Mutex<Shared>>, child_cond: Arc<Condvar>, config: Rea
                     info.height,
                     buf,
                 ),
+                VideoFrameFormat::P010 => DecodedVideoFrame::new_p010(
+                    session_id,
+                    next_frame,
+                    pts_ns,
+                    info.width,
+                    info.height,
+                    buf,
+                ),
                 VideoFrameFormat::Rgba8 => DecodedVideoFrame::new(
                     session_id,
                     next_frame,
@@ -2445,10 +2480,21 @@ fn ffi_reader_loop(
         };
         let decode_result = decoder.decode_next_frame_into(&mut buf);
         match decode_result {
-            Ok(FfiFrameOutcome::Frame { pts_ns }) => {
+            Ok(FfiFrameOutcome::Frame {
+                pts_ns,
+                hdr10_plus_peak_nits,
+            }) => {
                 let resolved_pts = pts_ns.unwrap_or_else(|| frame_pts_ns(frame_ns, next_frame));
                 let built = match output_format {
                     VideoFrameFormat::Nv12 => DecodedVideoFrame::new_nv12(
+                        session_id,
+                        next_frame,
+                        resolved_pts,
+                        info.width,
+                        info.height,
+                        buf,
+                    ),
+                    VideoFrameFormat::P010 => DecodedVideoFrame::new_p010(
                         session_id,
                         next_frame,
                         resolved_pts,
@@ -2464,7 +2510,8 @@ fn ffi_reader_loop(
                         info.height,
                         buf,
                     ),
-                };
+                }
+                .map(|frame| frame.with_hdr10_plus_peak_nits(hdr10_plus_peak_nits));
                 match built {
                     Ok(frame) => {
                         let frame = Arc::new(frame);

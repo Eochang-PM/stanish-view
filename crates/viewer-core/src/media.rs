@@ -186,6 +186,10 @@ pub enum VideoFrameFormat {
     /// interleaved `UV` plane `W*(H/2)` bytes; 1.5 bytes/pixel for even
     /// dimensions).
     Nv12,
+    /// Semi-planar 10-bit 4:2:0 YUV (`P010LE`: upper 10 bits in little-endian
+    /// `u16`; `Y` plane `W*H*2` bytes followed immediately by interleaved `UV`
+    /// plane `W*(H/2)*2` bytes; 3 bytes/pixel for even dimensions).
+    P010,
 }
 
 /// One decoded video frame tagged with its session generation and
@@ -199,8 +203,14 @@ pub struct DecodedVideoFrame {
     pub height: u32,
     pub format: VideoFrameFormat,
     /// Raw pixel payload (`RGBA8` when `format == VideoFrameFormat::Rgba8`,
-    /// or packed `Y` + `UV` planes when `format == VideoFrameFormat::Nv12`).
+    /// packed 8-bit `Y` + `UV` planes when `format == VideoFrameFormat::Nv12`,
+    /// or packed 16-bit `P010LE` `Y` + `UV` planes when
+    /// `format == VideoFrameFormat::P010`).
     pub rgba8: Vec<u8>,
+    /// Optional per-frame HDR10+ (SMPTE ST 2094-40) dynamic scene peak luminance
+    /// stored in tenths of a nit (`10_000` = `1000.0 cd/m²`) so `DecodedVideoFrame`
+    /// retains `Eq`. `None` for non-HDR10+ streams.
+    pub hdr10_plus_peak_nits_tenths: Option<u32>,
 }
 
 impl DecodedVideoFrame {
@@ -230,6 +240,7 @@ impl DecodedVideoFrame {
             height,
             format: VideoFrameFormat::Rgba8,
             rgba8,
+            hdr10_plus_peak_nits_tenths: None,
         })
     }
 
@@ -264,12 +275,69 @@ impl DecodedVideoFrame {
             height,
             format: VideoFrameFormat::Nv12,
             rgba8: nv12,
+            hdr10_plus_peak_nits_tenths: None,
         })
+    }
+
+    /// Creates a semi-planar 10-bit P010LE frame (`3 bytes/pixel`), requiring
+    /// even non-zero dimensions and a payload of `width * height * 3` bytes.
+    pub fn new_p010(
+        session_id: SessionId,
+        frame_index: u64,
+        pts_ns: u64,
+        width: u32,
+        height: u32,
+        p010: Vec<u8>,
+    ) -> Result<Self> {
+        validate_dimensions(width, height)?;
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(MediaError::Decoder(format!(
+                "DecodedVideoFrame: P010 requires even dimensions (got {width}x{height})"
+            )));
+        }
+        let expected = p010_byte_len(width, height)?;
+        if p010.len() != expected {
+            return Err(MediaError::Decoder(format!(
+                "DecodedVideoFrame: expected {expected} bytes for {width}x{height} P010, got {}",
+                p010.len()
+            )));
+        }
+        Ok(Self {
+            session_id,
+            frame_index,
+            pts_ns,
+            width,
+            height,
+            format: VideoFrameFormat::P010,
+            rgba8: p010,
+            hdr10_plus_peak_nits_tenths: None,
+        })
+    }
+
+    /// Attaches an optional HDR10+ per-frame dynamic scene peak luminance in nits.
+    pub fn with_hdr10_plus_peak_nits(mut self, peak_nits: Option<f32>) -> Self {
+        self.hdr10_plus_peak_nits_tenths = peak_nits
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v.clamp(1.0, 10_000.0) * 10.0).round() as u32);
+        self
+    }
+
+    /// Returns the per-frame HDR10+ dynamic scene peak luminance in nits, if present.
+    pub fn hdr10_plus_peak_nits(&self) -> Option<f32> {
+        self.hdr10_plus_peak_nits_tenths
+            .filter(|&v| v > 0)
+            .map(|v| v as f32 / 10.0)
     }
 
     /// Exact byte length of the frame payload regardless of pixel format.
     pub fn byte_len(&self) -> usize {
         self.rgba8.len()
+    }
+
+    /// Returns `true` when this frame carries semi-planar YUV (`Nv12` or `P010`)
+    /// suitable for direct GPU shader rendering.
+    pub fn is_yuv_planar(&self) -> bool {
+        matches!(self.format, VideoFrameFormat::Nv12 | VideoFrameFormat::P010)
     }
 
     /// Returns the `(y_plane, uv_plane)` slices when this frame is NV12.
@@ -278,6 +346,20 @@ impl DecodedVideoFrame {
             return None;
         }
         let y_len = (self.width as usize).checked_mul(self.height as usize)?;
+        if y_len > self.rgba8.len() {
+            return None;
+        }
+        Some(self.rgba8.split_at(y_len))
+    }
+
+    /// Returns the `(y_plane, uv_plane)` byte slices when this frame is P010LE.
+    pub fn p010_planes(&self) -> Option<(&[u8], &[u8])> {
+        if self.format != VideoFrameFormat::P010 {
+            return None;
+        }
+        let y_len = (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(2)?;
         if y_len > self.rgba8.len() {
             return None;
         }
@@ -310,6 +392,16 @@ pub fn nv12_byte_len(width: u32, height: u32) -> Result<usize> {
     y_bytes.checked_add(uv_bytes).ok_or_else(|| {
         MediaError::Config(format!(
             "pixel dimensions {width}x{height} overflow the NV12 buffer size calculation"
+        ))
+    })
+}
+
+/// Computes the exact byte length of a packed 10-bit P010LE frame for even
+/// dimensions (`3 bytes/pixel`: `2 * W * H` Y bytes + `W * H` UV bytes).
+pub fn p010_byte_len(width: u32, height: u32) -> Result<usize> {
+    nv12_byte_len(width, height)?.checked_mul(2).ok_or_else(|| {
+        MediaError::Config(format!(
+            "pixel dimensions {width}x{height} overflow the P010 buffer size calculation"
         ))
     })
 }

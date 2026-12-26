@@ -106,6 +106,14 @@ pub enum VideoPanelAction {
     ToggleAnnotationBar,
     /// 完了 button on the annotation capsule.
     FinishAnnotation,
+    /// Opt-in advanced player: select subtitle track (`None` = off).
+    SelectSubtitleTrack(Option<usize>),
+    /// Opt-in advanced player: select audio track (`None` = off).
+    SelectAudioTrack(Option<usize>),
+    /// Opt-in advanced player: toggle 2.0ch stereo downmix vs device-native surround.
+    SetAudioStereoDownmix(bool),
+    /// Opt-in advanced player: toggle Windows WASAPI Exclusive IEC 61937 bitstream passthrough.
+    SetAudioBitstreamPassthrough(bool),
 }
 
 /// Scrubber geometry from the blueprint: 4 px rounded track, 4x10 px
@@ -141,6 +149,16 @@ pub fn speed_label(preset: f64) -> String {
     format!("{preset:.2}x")
 }
 
+/// Modern capsule status pill displayed on the video bottom bar
+/// (e.g. `HDR10+`, `HDR10`, `HDR→SDR`, `SDR`, `ATMOS`, `TrueHD`, `AAC`).
+#[derive(Debug, Clone, Copy)]
+pub struct StatusBadge<'a> {
+    pub label: &'a str,
+    pub tooltip: &'a str,
+    /// Highlights the pill with the app theme accent and a glowing live dot.
+    pub accent: bool,
+}
+
 /// Everything `app.rs` prepares each frame for the unified bottom bar.
 /// The bar is a pure projection: it reads these values and returns
 /// actions; it never touches session state directly.
@@ -152,6 +170,31 @@ pub struct BottomBarData<'a> {
     pub video_loading: bool,
     /// Start frames of committed annotation items (video timeline ticks).
     pub annotation_ticks: &'a [u64],
+    /// Opt-in advanced video player toggle (`AppConfig::advanced_video_player`).
+    pub advanced_video_player: bool,
+    /// Discovered audio tracks for the current video.
+    pub audio_tracks: &'a [media_video::AudioTrackInfo],
+    /// Currently selected index in `audio_tracks` (`None` = off).
+    pub selected_audio_track: Option<usize>,
+    /// True when forcing 2.0ch stereo downmix.
+    pub audio_stereo_downmix: bool,
+    /// True when Windows WASAPI Exclusive IEC 61937 bitstream passthrough is enabled.
+    pub audio_bitstream_passthrough: bool,
+    /// Active WASAPI Exclusive bitstream format label (e.g. Dolby TrueHD / Atmos), when active.
+    pub audio_passthrough_status: Option<&'a str>,
+    /// Active audio output device spec (sample rate & channels), when opened.
+    pub audio_output_spec: Option<media_video::AudioSpec>,
+    /// Discovered subtitle tracks (embedded + external sidecars).
+    pub subtitle_tracks: &'a [media_video::SubtitleTrackInfo],
+    /// Currently selected index in `subtitle_tracks` (`None` = off).
+    pub selected_subtitle_track: Option<usize>,
+    /// Compact video output badge (`HDR10+`, `HDR10`, `HLG`, `HDR→SDR`, `SDR`).
+    pub video_status_badge: Option<StatusBadge<'a>>,
+    /// Compact audio output badge (`ATMOS`, `TrueHD`, `DTS:X`, `AAC`, etc.).
+    pub audio_status_badge: Option<StatusBadge<'a>>,
+    /// True while Windows DirectComposition native HDR10 is actively presenting
+    /// so badge hover tooltips route to the top DirectComposition overlay visual.
+    pub native_hdr_active: bool,
 }
 
 /// Batch I (P1): pointer hover over the scrubber (not while dragging).
@@ -174,6 +217,18 @@ pub const SCRUB_THUMB_PLACEHOLDER: egui::Vec2 = egui::vec2(192.0, 108.0);
 /// #FF5C4D annotation markers; row 2 is left transport controls and a
 /// dedicated right-aligned mute/volume block. Returns the actions
 /// requested this frame and whether the pointer hovers the bar.
+/// Hovered bottom-bar status badge tooltip `(text, anchor_x_logical)`.
+pub type BadgeHoverTooltip = (String, f32);
+
+/// Return payload from [`show_bottom_bar`].
+pub type BottomBarResult = (
+    Vec<VideoPanelAction>,
+    bool,
+    f32,
+    Option<ScrubHover>,
+    Option<BadgeHoverTooltip>,
+);
+
 pub fn show_bottom_bar(
     ctx: &egui::Context,
     video: &VideoSessionState,
@@ -181,9 +236,10 @@ pub fn show_bottom_bar(
     tokens: &theme::StudioTokens,
     data: &BottomBarData,
     right_reserve: f32,
-) -> (Vec<VideoPanelAction>, bool, f32, Option<ScrubHover>) {
+) -> BottomBarResult {
     let mut actions = Vec::new();
     let mut scrub_hover: Option<ScrubHover> = None;
+    let mut hover_tooltip: Option<(String, f32)> = None;
     let screen = ctx.screen_rect();
     let canvas_width = (screen.width() - right_reserve).max(320.0);
     let bar_width = (canvas_width * 0.90)
@@ -216,6 +272,7 @@ pub fn show_bottom_bar(
                     data,
                     &mut actions,
                     &mut scrub_hover,
+                    &mut hover_tooltip,
                 );
             });
         });
@@ -227,7 +284,13 @@ pub fn show_bottom_bar(
     if let Some(hover) = scrub_hover.as_mut() {
         hover.anchor_y = bar_rect.min.y;
     }
-    (actions, hovered, overlay_bottom_reserve, scrub_hover)
+    (
+        actions,
+        hovered,
+        overlay_bottom_reserve,
+        scrub_hover,
+        hover_tooltip,
+    )
 }
 
 /// Batch I (P1): independent floating thumbnail card above the scrubber
@@ -292,6 +355,7 @@ pub fn show_scrub_thumbnail(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_video_bottom_bar_inner(
     ui: &mut Ui,
     video: &VideoSessionState,
@@ -300,6 +364,7 @@ fn render_video_bottom_bar_inner(
     data: &BottomBarData,
     actions: &mut Vec<VideoPanelAction>,
     scrub_hover: &mut Option<ScrubHover>,
+    hover_tooltip: &mut Option<(String, f32)>,
 ) {
     if data.video_active && data.video_loading {
         ui.label(strings.loading_video);
@@ -333,8 +398,311 @@ fn render_video_bottom_bar_inner(
             ) {
                 actions.push(VideoPanelAction::ToggleMute);
             }
+            if data.advanced_video_player {
+                render_advanced_track_menus(ui, strings, tokens, data, actions);
+            }
+            if let Some(badge) = data.audio_status_badge {
+                paint_status_badge(ui, badge, tokens, data.native_hdr_active, hover_tooltip);
+            }
+            if let Some(badge) = data.video_status_badge {
+                paint_status_badge(ui, badge, tokens, data.native_hdr_active, hover_tooltip);
+            }
         });
     });
+}
+
+/// Theme-aligned capsule status pill (`HDR10+`, `HDR→SDR`, `ATMOS`, `SDR`, etc.).
+fn paint_status_badge(
+    ui: &mut Ui,
+    badge: StatusBadge<'_>,
+    tokens: &theme::StudioTokens,
+    native_hdr_active: bool,
+    hover_tooltip: &mut Option<(String, f32)>,
+) {
+    let (fill, border_color, text_color, dot_color) = if badge.accent {
+        (
+            tokens.accent.gamma_multiply(0.16),
+            tokens.accent.gamma_multiply(0.75),
+            tokens.accent,
+            Some(tokens.accent),
+        )
+    } else {
+        (tokens.surface_bg, tokens.border, tokens.text_muted, None)
+    };
+
+    let frame_resp = egui::Frame::NONE
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border_color))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.5;
+                if let Some(dot) = dot_color {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(5.0, 12.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 2.3, dot);
+                }
+                ui.label(
+                    RichText::new(badge.label)
+                        .strong()
+                        .size(10.0)
+                        .color(text_color),
+                );
+            });
+        });
+    if native_hdr_active {
+        if frame_resp.response.hovered() {
+            *hover_tooltip = Some((
+                badge.tooltip.to_owned(),
+                frame_resp.response.rect.center().x,
+            ));
+        }
+    } else {
+        frame_resp.response.on_hover_text(badge.tooltip);
+    }
+}
+
+/// Opt-in compact `音声` and `字幕` icon popup menus rendered inside the video
+/// bottom bar ONLY when `AppConfig::advanced_video_player` is enabled.
+fn render_advanced_track_menus(
+    ui: &mut Ui,
+    strings: &UiStrings,
+    tokens: &theme::StudioTokens,
+    data: &BottomBarData,
+    actions: &mut Vec<VideoPanelAction>,
+) {
+    // In right-to-left layout, adding Audio first then Subtitles places
+    // `[HDR] [AUD] [字幕icon] [音声icon] [mute] [slider]` cleanly from left to right.
+    let audio_active = data.selected_audio_track.is_some();
+    let audio_btn = theme::icon_button(
+        ui,
+        theme::StudioIcon::AudioTrack,
+        audio_active,
+        None,
+        tokens,
+    )
+    .on_hover_text(strings.audio_tracks);
+    egui::Popup::menu(&audio_btn).show(|ui| {
+        ui.set_min_width(210.0);
+        if data.audio_tracks.is_empty() {
+            ui.label(
+                RichText::new(strings.no_tracks)
+                    .size(11.5)
+                    .color(tokens.text_muted),
+            );
+        } else {
+            if ui
+                .selectable_label(data.selected_audio_track.is_none(), strings.off)
+                .clicked()
+            {
+                actions.push(VideoPanelAction::SelectAudioTrack(None));
+                ui.close();
+            }
+            for (idx, track) in data.audio_tracks.iter().enumerate() {
+                let selected = data.selected_audio_track == Some(idx);
+                if ui
+                    .selectable_label(selected, track.display_label(idx))
+                    .clicked()
+                {
+                    actions.push(VideoPanelAction::SelectAudioTrack(Some(idx)));
+                    ui.close();
+                }
+            }
+        }
+        ui.separator();
+        if ui
+            .selectable_label(!data.audio_stereo_downmix, strings.audio_auto_channels)
+            .clicked()
+        {
+            actions.push(VideoPanelAction::SetAudioStereoDownmix(false));
+            ui.close();
+        }
+        if ui
+            .selectable_label(data.audio_stereo_downmix, strings.audio_stereo_downmix)
+            .clicked()
+        {
+            actions.push(VideoPanelAction::SetAudioStereoDownmix(true));
+            ui.close();
+        }
+        if cfg!(windows) {
+            ui.separator();
+            if ui
+                .selectable_label(
+                    data.audio_bitstream_passthrough,
+                    strings.audio_bitstream_passthrough,
+                )
+                .clicked()
+            {
+                actions.push(VideoPanelAction::SetAudioBitstreamPassthrough(
+                    !data.audio_bitstream_passthrough,
+                ));
+                ui.close();
+            }
+        }
+        let active_track = data
+            .selected_audio_track
+            .and_then(|idx| data.audio_tracks.get(idx));
+        if let Some(bt_label) = data.audio_passthrough_status {
+            ui.separator();
+            let status_text = if let Some(track) = active_track {
+                let badge = track.format_badge();
+                let ch = track.channel_label();
+                if bt_label == "DTS" && (badge.starts_with("DTS-HD") || badge == "DTS:X") {
+                    format!("WASAPI Exclusive: DTS Core ({ch})")
+                } else if !ch.is_empty() {
+                    format!("WASAPI Exclusive: {badge} ({ch})")
+                } else {
+                    format!("WASAPI Exclusive: {badge}")
+                }
+            } else {
+                format!("WASAPI Exclusive: {bt_label}")
+            };
+            ui.label(RichText::new(status_text).size(10.5).color(tokens.accent));
+        } else if let Some(spec) = data.audio_output_spec {
+            ui.separator();
+            let device_ch_text = match spec.channels {
+                6 => "5.1ch".to_owned(),
+                7 => "6.1ch".to_owned(),
+                8 => "7.1ch".to_owned(),
+                2 => "2.0ch".to_owned(),
+                n => format!("{n}ch"),
+            };
+            let src_ch_text = active_track
+                .map(media_video::AudioTrackInfo::channel_label)
+                .filter(|s| !s.is_empty());
+            let ch_text = if data.audio_stereo_downmix && spec.channels > 2 {
+                format!("2.0ch → {device_ch_text}")
+            } else if let Some(src) = src_ch_text.filter(|s| s != &device_ch_text) {
+                format!("{src} → {device_ch_text}")
+            } else {
+                device_ch_text
+            };
+            ui.label(
+                RichText::new(format!("PCM: {} · {} Hz", ch_text, spec.sample_rate))
+                    .size(10.5)
+                    .color(tokens.text_muted),
+            );
+        }
+    });
+
+    let sub_active = data.selected_subtitle_track.is_some();
+    let sub_btn = theme::icon_button(ui, theme::StudioIcon::Subtitles, sub_active, None, tokens)
+        .on_hover_text(strings.subtitles);
+    egui::Popup::menu(&sub_btn).show(|ui| {
+        ui.set_min_width(210.0);
+        if data.subtitle_tracks.is_empty() {
+            ui.label(
+                RichText::new(strings.no_tracks)
+                    .size(11.5)
+                    .color(tokens.text_muted),
+            );
+        } else {
+            if ui
+                .selectable_label(data.selected_subtitle_track.is_none(), strings.off)
+                .clicked()
+            {
+                actions.push(VideoPanelAction::SelectSubtitleTrack(None));
+                ui.close();
+            }
+            for (idx, track) in data.subtitle_tracks.iter().enumerate() {
+                let selected = data.selected_subtitle_track == Some(idx);
+                let resp = ui.add_enabled(
+                    track.is_supported(),
+                    egui::Button::selectable(selected, track.display_label(idx)),
+                );
+                if resp.clicked() {
+                    actions.push(VideoPanelAction::SelectSubtitleTrack(Some(idx)));
+                    ui.close();
+                }
+            }
+        }
+    });
+}
+
+/// Renders active subtitle cues near the bottom-center of `media_rect` with a
+/// clean dark translucent backdrop and crisp drop shadow for legibility on any
+/// scene brightness.
+pub fn paint_subtitle_overlay(painter: &Painter, media_rect: Rect, cues: &[&str]) {
+    if cues.is_empty() || media_rect.width() < 80.0 || media_rect.height() < 60.0 {
+        return;
+    }
+    let combined = cues.join("\n");
+    let font_size = (media_rect.height() * 0.042).clamp(14.0_f32, 34.0_f32);
+    let font_id = FontId::proportional(font_size);
+    let max_text_width = (media_rect.width() * 0.86).max(120.0);
+
+    let galley = painter.layout(
+        combined.clone(),
+        font_id.clone(),
+        Color32::WHITE,
+        max_text_width,
+    );
+    let shadow_galley = painter.layout(
+        combined,
+        font_id,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 220),
+        max_text_width,
+    );
+
+    let text_size = galley.size();
+    let pad_x = (font_size * 0.55).clamp(8.0_f32, 18.0_f32);
+    let pad_y = (font_size * 0.28).clamp(4.0_f32, 10.0_f32);
+    let bottom_margin = (media_rect.height() * 0.065).clamp(14.0_f32, 56.0_f32);
+
+    let box_w = (text_size.x + pad_x * 2.0).min(media_rect.width() - 16.0);
+    let box_h = text_size.y + pad_y * 2.0;
+    let center_x = media_rect.center().x;
+    let box_max_y = media_rect.max.y - bottom_margin;
+    let box_rect = Rect::from_min_max(
+        Pos2::new(
+            center_x - box_w * 0.5,
+            (box_max_y - box_h).max(media_rect.min.y + 8.0),
+        ),
+        Pos2::new(center_x + box_w * 0.5, box_max_y),
+    );
+
+    let clip = painter.with_clip_rect(media_rect);
+    clip.rect_filled(
+        box_rect,
+        egui::CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(10, 12, 16, 178),
+    );
+    let text_pos = Pos2::new(center_x - text_size.x * 0.5, box_rect.min.y + pad_y);
+    clip.galley(
+        Pos2::new(text_pos.x + 1.25, text_pos.y + 1.25),
+        shadow_galley,
+        Color32::BLACK,
+    );
+    clip.galley(text_pos, galley, Color32::WHITE);
+}
+
+/// Renders decoded Blu-ray PGS bitmap subtitle textures at their exact scaled
+/// coordinates inside `media_rect`.
+pub fn paint_bitmap_subtitle_overlay(
+    painter: &Painter,
+    media_rect: Rect,
+    canvas_width: u16,
+    canvas_height: u16,
+    bitmaps: &[(egui::TextureHandle, u16, u16, u16, u16)],
+) {
+    if bitmaps.is_empty() || canvas_width == 0 || canvas_height == 0 {
+        return;
+    }
+    let scale_x = media_rect.width() / f32::from(canvas_width);
+    let scale_y = media_rect.height() / f32::from(canvas_height);
+    let clip = painter.with_clip_rect(media_rect);
+    let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+    for (tex, x, y, w, h) in bitmaps {
+        let dst = Rect::from_min_size(
+            Pos2::new(
+                media_rect.min.x + f32::from(*x) * scale_x,
+                media_rect.min.y + f32::from(*y) * scale_y,
+            ),
+            egui::vec2(f32::from(*w) * scale_x, f32::from(*h) * scale_y),
+        );
+        clip.image(tex.id(), dst, uv, Color32::WHITE);
+    }
 }
 
 /// Row 1 of video mode: the custom-painted full-inner-width timeline
@@ -728,7 +1096,16 @@ fn render_video_controls_left(
     {
         actions.push(VideoPanelAction::SetSpeed(next_speed));
     }
-    if theme::pill_button(ui, strings.loop_, video.loop_enabled, tokens).clicked() {
+    if theme::icon_button(
+        ui,
+        theme::StudioIcon::Loop,
+        video.loop_enabled,
+        None,
+        tokens,
+    )
+    .on_hover_text(strings.loop_)
+    .clicked()
+    {
         actions.push(VideoPanelAction::ToggleLoop);
     }
 }

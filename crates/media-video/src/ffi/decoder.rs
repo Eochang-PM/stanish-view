@@ -17,22 +17,23 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use viewer_core::color::{AlphaMode, ColorMatrix, ColorRange, TransferFunc};
 use viewer_core::error::{MediaError, Result};
 use viewer_core::media::{
-    nv12_byte_len, DecodedVideoFrame, RationalFps, SessionId, VideoFrameFormat, VideoStreamInfo,
+    nv12_byte_len, p010_byte_len, DecodedVideoFrame, RationalFps, SessionId, VideoFrameFormat,
+    VideoStreamInfo,
 };
 
 use crate::backend::{is_video_magic, GopRange, VideoDecodeBackend};
-use crate::color::{VideoColorInfo, VideoRotation};
+use crate::color::{HdrMetadata, VideoColorInfo, VideoRotation};
 use crate::ffmpeg::{total_frames_from_duration, IndexedVideoStream};
 
 use super::sys::{
-    AvCodec, AvCodecContext, AvCodecParameters, AvCodecParametersPrefix, AvDictionary,
-    AvFormatContext, AvFormatContextPrefix, AvFrame, AvPacket, AvPacketPrefix, AvRational,
-    AvStreamPrefix, FfmpegFfiApi, InspectedFrame, SwsContext, AVCOL_RANGE_JPEG, AVCOL_RANGE_MPEG,
-    AVCOL_SPC_BT2020_CL, AVCOL_SPC_BT2020_NCL, AVCOL_SPC_BT470BG, AVCOL_SPC_BT709,
-    AVCOL_SPC_SMPTE170M, AVCOL_TRC_ARIB_STD_B67, AVCOL_TRC_LINEAR, AVCOL_TRC_SMPTE2084,
-    AVERROR_EAGAIN, AVERROR_EOF, AVMEDIA_TYPE_VIDEO, AVSEEK_FLAG_BACKWARD, AV_NOPTS_VALUE,
-    AV_PKT_DATA_DISPLAYMATRIX, AV_PKT_FLAG_KEY, AV_TIME_BASE, SWS_BILINEAR, SWS_CS_BT2020,
-    SWS_CS_ITU601, SWS_CS_ITU709,
+    AvCodec, AvCodecContext, AvCodecParameters, AvCodecParametersPrefix, AvContentLightMetadata,
+    AvDictionary, AvFormatContext, AvFormatContextPrefix, AvFrame, AvMasteringDisplayMetadata,
+    AvPacket, AvPacketPrefix, AvRational, AvStream, AvStreamPrefix, FfmpegFfiApi, InspectedFrame,
+    SwsContext, AVCOL_RANGE_JPEG, AVCOL_RANGE_MPEG, AVCOL_SPC_BT2020_CL, AVCOL_SPC_BT2020_NCL,
+    AVCOL_SPC_BT470BG, AVCOL_SPC_BT709, AVCOL_SPC_SMPTE170M, AVCOL_TRC_ARIB_STD_B67,
+    AVCOL_TRC_LINEAR, AVCOL_TRC_SMPTE2084, AVDISCARD_ALL, AVERROR_EAGAIN, AVERROR_EOF,
+    AVMEDIA_TYPE_VIDEO, AVSEEK_FLAG_BACKWARD, AV_NOPTS_VALUE, AV_PKT_DATA_DISPLAYMATRIX,
+    AV_PKT_FLAG_KEY, AV_TIME_BASE, SWS_BILINEAR, SWS_CS_BT2020, SWS_CS_ITU601, SWS_CS_ITU709,
 };
 
 const NS_PER_SECOND: i128 = 1_000_000_000;
@@ -127,20 +128,20 @@ fn rational_to_fps(r: AvRational) -> Option<RationalFps> {
 }
 
 /// RAII wrapper around `AVDictionary*`.
-struct AvDictGuard<'a> {
+pub(crate) struct AvDictGuard<'a> {
     api: &'a FfmpegFfiApi,
-    ptr: *mut AvDictionary,
+    pub(crate) ptr: *mut AvDictionary,
 }
 
 impl<'a> AvDictGuard<'a> {
-    fn new(api: &'a FfmpegFfiApi) -> Self {
+    pub(crate) fn new(api: &'a FfmpegFfiApi) -> Self {
         Self {
             api,
             ptr: null_mut(),
         }
     }
 
-    fn set(&mut self, key: &str, value: &str) {
+    pub(crate) fn set(&mut self, key: &str, value: &str) {
         let (Ok(k), Ok(v)) = (CString::new(key), CString::new(value)) else {
             return;
         };
@@ -162,22 +163,62 @@ impl Drop for AvDictGuard<'_> {
 }
 
 /// RAII wrapper around an opened `AVFormatContext*`.
-struct FormatContextGuard {
+pub(crate) struct FormatContextGuard {
     api: Arc<FfmpegFfiApi>,
-    ptr: *mut AvFormatContext,
+    pub(crate) ptr: *mut AvFormatContext,
 }
 
 impl FormatContextGuard {
-    fn open(api: Arc<FfmpegFfiApi>, path: &Path, relaxed_probe: bool) -> Result<Self> {
+    pub(crate) fn open(api: Arc<FfmpegFfiApi>, path: &Path, relaxed_probe: bool) -> Result<Self> {
+        let (probesize, analyzeduration) = if relaxed_probe {
+            ("5242880", "2000000")
+        } else {
+            ("1048576", "1000000")
+        };
+        Self::open_with_probe(api, path, probesize, analyzeduration)
+    }
+
+    pub(crate) fn open_with_probe(
+        api: Arc<FfmpegFfiApi>,
+        path: &Path,
+        probesize: &str,
+        analyzeduration: &str,
+    ) -> Result<Self> {
+        Self::open_internal(api, path, None, probesize, analyzeduration)
+    }
+
+    /// Opens `path` and marks every stream other than `keep_stream_index` as
+    /// `AVDISCARD_ALL` *before* calling `avformat_find_stream_info` whenever
+    /// the container header already populated `streams` (e.g. MKV/MP4/MOV).
+    /// This avoids probing/buffering 4K video and unused tracks on audio and
+    /// subtitle demuxers.
+    pub(crate) fn open_single_stream(
+        api: Arc<FfmpegFfiApi>,
+        path: &Path,
+        keep_stream_index: usize,
+        probesize: &str,
+        analyzeduration: &str,
+    ) -> Result<Self> {
+        Self::open_internal(
+            api,
+            path,
+            Some(keep_stream_index),
+            probesize,
+            analyzeduration,
+        )
+    }
+
+    fn open_internal(
+        api: Arc<FfmpegFfiApi>,
+        path: &Path,
+        keep_stream_index: Option<usize>,
+        probesize: &str,
+        analyzeduration: &str,
+    ) -> Result<Self> {
         let c_path = path_to_cstring(path)?;
         let mut opts = AvDictGuard::new(&api);
-        if relaxed_probe {
-            opts.set("probesize", "5242880");
-            opts.set("analyzeduration", "2000000");
-        } else {
-            opts.set("probesize", "1048576");
-            opts.set("analyzeduration", "1000000");
-        }
+        opts.set("probesize", probesize);
+        opts.set("analyzeduration", analyzeduration);
         let mut ptr: *mut AvFormatContext = null_mut();
         // SAFETY: `ptr` is initialized to NULL; `avformat_open_input` allocates
         // and populates `ptr` on success and leaves it NULL on failure.
@@ -193,6 +234,13 @@ impl FormatContextGuard {
             )));
         }
         let guard = Self { api, ptr };
+        if let Some(keep_idx) = keep_stream_index {
+            // SAFETY: `guard.ptr` is a live `AVFormatContext*` with verified prefix layout.
+            let nb = unsafe { (*(guard.ptr as *const AvFormatContextPrefix)).nb_streams as usize };
+            if keep_idx < nb {
+                guard.discard_all_except(keep_idx);
+            }
+        }
         // SAFETY: `guard.ptr` is a live `AVFormatContext*` from `avformat_open_input`.
         let info_rc = unsafe { (guard.api.syms.avformat_find_stream_info)(guard.ptr, null_mut()) };
         if info_rc < 0 {
@@ -202,7 +250,127 @@ impl FormatContextGuard {
                 guard.api.format_av_error(info_rc)
             )));
         }
+        if let Some(keep_idx) = keep_stream_index {
+            guard.discard_all_except(keep_idx);
+        }
         Ok(guard)
+    }
+
+    /// Returns the `AVStream*` for `stream_index` after bounds checking.
+    pub(crate) fn stream_ptr(&self, stream_index: usize) -> Result<*mut AvStream> {
+        // SAFETY: `self.ptr` is a live `AVFormatContext*` with verified prefix layout.
+        let fmt = unsafe { &*(self.ptr as *const AvFormatContextPrefix) };
+        if stream_index >= fmt.nb_streams as usize || fmt.streams.is_null() {
+            return Err(decoder_err(format!(
+                "stream index {stream_index} out of range (nb_streams = {})",
+                fmt.nb_streams
+            )));
+        }
+        // SAFETY: `stream_index < fmt.nb_streams` and `fmt.streams` is non-NULL.
+        let stream_ptr = unsafe { *fmt.streams.add(stream_index) };
+        if stream_ptr.is_null() {
+            return Err(decoder_err(format!(
+                "stream {stream_index} pointer is NULL"
+            )));
+        }
+        Ok(stream_ptr)
+    }
+
+    /// Marks every stream except `keep_stream_index` as `AVDISCARD_ALL` so the
+    /// demuxer avoids buffering unneeded 4K video or alternate track packets.
+    pub(crate) fn discard_all_except(&self, keep_stream_index: usize) {
+        // SAFETY: `self.ptr` is a live `AVFormatContext*` with verified prefix layout.
+        let fmt = unsafe { &*(self.ptr as *const AvFormatContextPrefix) };
+        if fmt.streams.is_null() {
+            return;
+        }
+        let nb = fmt.nb_streams as usize;
+        for idx in 0..nb {
+            if idx == keep_stream_index {
+                continue;
+            }
+            // SAFETY: `idx < nb` and `fmt.streams` is non-NULL.
+            let stream_ptr = unsafe { *fmt.streams.add(idx) };
+            if !stream_ptr.is_null() {
+                // SAFETY: `stream_ptr` is a live `AVStream*` with verified prefix layout
+                // where `discard` is writable.
+                unsafe {
+                    (*(stream_ptr as *mut AvStreamPrefix)).discard = AVDISCARD_ALL;
+                }
+            }
+        }
+    }
+
+    /// Returns the container start time in nanoseconds (0 if absent or negative).
+    pub(crate) fn container_start_ns(&self) -> u64 {
+        // SAFETY: `self.ptr` is a live `AVFormatContext*` with verified prefix layout.
+        let fmt = unsafe { &*(self.ptr as *const AvFormatContextPrefix) };
+        if fmt.start_time != AV_NOPTS_VALUE && fmt.start_time > 0 {
+            u64::try_from(i128::from(fmt.start_time) * (NS_PER_SECOND / i128::from(AV_TIME_BASE)))
+                .unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// Seeks backward to `target_ns` (relative to `container_start_ns`).
+    /// Prefers container-level `AV_TIME_BASE` seeking when `prefer_container_seek`
+    /// is `true` (ideal for sparse subtitle tracks) and falls back cleanly.
+    pub(crate) fn seek_ns(
+        &self,
+        stream_index: c_int,
+        time_base: AvRational,
+        target_ns: u64,
+        prefer_container_seek: bool,
+    ) -> Result<()> {
+        let abs_ns = self.container_start_ns().saturating_add(target_ns);
+        let container_us = i64::try_from(abs_ns / 1_000).unwrap_or(i64::MAX);
+        let stream_ts = ns_to_ts(abs_ns, time_base);
+
+        let try_container = || -> c_int {
+            // SAFETY: `self.ptr` is a live `AVFormatContext*`; stream_index -1 uses `AV_TIME_BASE`.
+            unsafe {
+                (self.api.syms.av_seek_frame)(self.ptr, -1, container_us, AVSEEK_FLAG_BACKWARD)
+            }
+        };
+        let try_stream = || -> c_int {
+            let Some(ts) = stream_ts else {
+                return -1;
+            };
+            // SAFETY: `self.ptr` is a live `AVFormatContext*` and `stream_index` is valid.
+            unsafe {
+                (self.api.syms.av_seek_frame)(self.ptr, stream_index, ts, AVSEEK_FLAG_BACKWARD)
+            }
+        };
+
+        let first = if prefer_container_seek {
+            try_container()
+        } else {
+            try_stream()
+        };
+        if first >= 0 {
+            return Ok(());
+        }
+        let second = if prefer_container_seek {
+            try_stream()
+        } else {
+            try_container()
+        };
+        if second >= 0 {
+            return Ok(());
+        }
+        // Final fallback: seek to start of file.
+        // SAFETY: `self.ptr` is a live `AVFormatContext*`.
+        let fallback =
+            unsafe { (self.api.syms.av_seek_frame)(self.ptr, -1, 0, AVSEEK_FLAG_BACKWARD) };
+        if fallback >= 0 {
+            Ok(())
+        } else {
+            Err(decoder_err(format!(
+                "av_seek_frame failed for target {target_ns} ns: {}",
+                self.api.format_av_error(first)
+            )))
+        }
     }
 
     fn find_best_video_stream(&self) -> Result<(c_int, *const AvCodec)> {
@@ -279,6 +447,14 @@ impl FormatContextGuard {
 
         let pixel_format = self.api.pix_fmt_name(par.format);
         let rotation = self.extract_rotation(par);
+        let hdr = self.extract_hdr_metadata(par);
+        let bit_depth = if pixel_format.contains("10") || pixel_format.contains("p010") {
+            10
+        } else if pixel_format.contains("12") {
+            12
+        } else {
+            8
+        };
 
         let info =
             VideoStreamInfo::new(width, height, fps, total_frames, duration_ns, pixel_format)?;
@@ -288,7 +464,8 @@ impl FormatContextGuard {
             transfer: map_av_transfer(par.color_trc),
             alpha: AlphaMode::Straight,
             rotation,
-            bit_depth: 8,
+            bit_depth,
+            hdr,
         };
 
         let start_pts = if stream.start_time != AV_NOPTS_VALUE {
@@ -348,6 +525,104 @@ impl FormatContextGuard {
             VideoRotation::Deg0
         }
     }
+
+    fn extract_hdr_metadata(&self, par: &AvCodecParametersPrefix) -> Option<HdrMetadata> {
+        let name_fn = self.api.syms.av_packet_side_data_name?;
+        if par.coded_side_data.is_null() || par.nb_coded_side_data <= 0 {
+            return None;
+        }
+        let count = usize::try_from(par.nb_coded_side_data).ok()?;
+        // SAFETY: `par.coded_side_data` points to `count` valid `AvPacketSideData` entries.
+        let entries = unsafe { std::slice::from_raw_parts(par.coded_side_data, count) };
+        let rational_to_f64 = |r: AvRational| -> Option<f64> {
+            if r.den > 0 {
+                Some(f64::from(r.num) / f64::from(r.den))
+            } else {
+                None
+            }
+        };
+        let mut meta = HdrMetadata::default();
+        for sd in entries {
+            if sd.data.is_null() || sd.size == 0 {
+                continue;
+            }
+            // SAFETY: `av_packet_side_data_name` returns a static NUL-terminated string or NULL.
+            let name_ptr = unsafe { name_fn(sd.side_data_type) };
+            if name_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: `name_ptr` is a valid static C string from libavcodec.
+            let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_str() else {
+                continue;
+            };
+            if name == "Mastering display metadata"
+                && sd.size >= std::mem::size_of::<AvMasteringDisplayMetadata>()
+            {
+                // SAFETY: `sd.data` has at least `size_of::<AvMasteringDisplayMetadata>()` bytes.
+                let md = unsafe {
+                    std::ptr::read_unaligned(sd.data as *const AvMasteringDisplayMetadata)
+                };
+                if md.has_luminance != 0 {
+                    if let Some(max_nits) = rational_to_f64(md.max_luminance) {
+                        if max_nits > 0.0 {
+                            meta.max_mastering_nits =
+                                Some(max_nits.round().clamp(1.0, 10_000.0) as u32);
+                        }
+                    }
+                    if let Some(min_nits) = rational_to_f64(md.min_luminance) {
+                        if min_nits >= 0.0 {
+                            meta.min_mastering_ten_thousandths =
+                                Some((min_nits * 10_000.0).round().clamp(0.0, 10_000_000.0) as u32);
+                        }
+                    }
+                }
+                if md.has_primaries != 0 {
+                    let to_50k = |r: AvRational| -> Option<u16> {
+                        let v = rational_to_f64(r)?;
+                        if (0.0..=1.0).contains(&v) {
+                            Some((v * 50_000.0).round().clamp(0.0, 50_000.0) as u16)
+                        } else {
+                            None
+                        }
+                    };
+                    if let (
+                        Some(rx),
+                        Some(ry),
+                        Some(gx),
+                        Some(gy),
+                        Some(bx),
+                        Some(by),
+                        Some(wx),
+                        Some(wy),
+                    ) = (
+                        to_50k(md.display_primaries[0][0]),
+                        to_50k(md.display_primaries[0][1]),
+                        to_50k(md.display_primaries[1][0]),
+                        to_50k(md.display_primaries[1][1]),
+                        to_50k(md.display_primaries[2][0]),
+                        to_50k(md.display_primaries[2][1]),
+                        to_50k(md.white_point[0]),
+                        to_50k(md.white_point[1]),
+                    ) {
+                        meta.primaries_50000 = Some(([rx, ry], [gx, gy], [bx, by], [wx, wy]));
+                    }
+                }
+            } else if name == "Content light level metadata"
+                && sd.size >= std::mem::size_of::<AvContentLightMetadata>()
+            {
+                // SAFETY: `sd.data` has at least `size_of::<AvContentLightMetadata>()` bytes.
+                let cll =
+                    unsafe { std::ptr::read_unaligned(sd.data as *const AvContentLightMetadata) };
+                if cll.max_cll > 0 {
+                    meta.max_cll_nits = Some(cll.max_cll);
+                }
+                if cll.max_fall > 0 {
+                    meta.max_fall_nits = Some(cll.max_fall);
+                }
+            }
+        }
+        (!meta.is_empty()).then_some(meta)
+    }
 }
 
 impl Drop for FormatContextGuard {
@@ -388,9 +663,13 @@ impl FfmpegFfiApi {
 }
 
 /// Outcome of pulling the next decoded frame from [`FfmpegFfiDecoder`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FfiFrameOutcome {
-    Frame { pts_ns: Option<u64> },
+    Frame {
+        pts_ns: Option<u64>,
+        /// Optional per-frame HDR10+ (SMPTE ST 2094-40) scene peak luminance in nits.
+        hdr10_plus_peak_nits: Option<f32>,
+    },
     Eof,
 }
 
@@ -419,9 +698,11 @@ pub struct FfmpegFfiDecoder {
     /// packs it without decoding it twice.
     has_pending_frame: bool,
     pix_fmt_nv12: c_int,
+    pix_fmt_p010le: c_int,
     pix_fmt_rgba: c_int,
     pix_fmt_yuv420p: c_int,
     pix_fmt_yuvj420p: c_int,
+    pix_fmt_yuv420p10le: c_int,
 }
 
 // SAFETY: `FfmpegFfiDecoder` owns its FFmpeg contexts exclusively (never shared
@@ -462,9 +743,11 @@ impl FfmpegFfiDecoder {
         decode_threads: u32,
     ) -> Result<Self> {
         let pix_fmt_nv12 = api.pix_fmt_by_name("nv12");
+        let pix_fmt_p010le = api.pix_fmt_by_name("p010le");
         let pix_fmt_rgba = api.pix_fmt_by_name("rgba");
         let pix_fmt_yuv420p = api.pix_fmt_by_name("yuv420p");
         let pix_fmt_yuvj420p = api.pix_fmt_by_name("yuvj420p");
+        let pix_fmt_yuv420p10le = api.pix_fmt_by_name("yuv420p10le");
         if pix_fmt_nv12 < 0 || pix_fmt_rgba < 0 {
             return Err(decoder_err(
                 "libavutil could not resolve nv12/rgba pixel formats",
@@ -553,9 +836,11 @@ impl FfmpegFfiDecoder {
             flushing: false,
             has_pending_frame: false,
             pix_fmt_nv12,
+            pix_fmt_p010le,
             pix_fmt_rgba,
             pix_fmt_yuv420p,
             pix_fmt_yuvj420p,
+            pix_fmt_yuv420p10le,
         })
     }
 
@@ -672,6 +957,9 @@ impl FfmpegFfiDecoder {
         }
         // SAFETY: `self.frame` was populated by `receive_raw_frame`.
         let inspected = unsafe { self.api.inspect_frame(self.frame) };
+        // SAFETY: `self.frame` is a live decoded `AVFrame*` whose side data is valid until `av_frame_unref`.
+        let hdr10_plus_peak_nits =
+            unsafe { self.api.extract_frame_hdr10_plus_peak_nits(self.frame) };
         let pts_ns = self.frame_pts_ns(inspected.pts);
         let pack_result = self.pack_frame_into(
             &inspected,
@@ -683,7 +971,10 @@ impl FfmpegFfiDecoder {
         // SAFETY: always release frame references before returning.
         unsafe { (self.api.syms.av_frame_unref)(self.frame) };
         pack_result?;
-        Ok(FfiFrameOutcome::Frame { pts_ns })
+        Ok(FfiFrameOutcome::Frame {
+            pts_ns,
+            hdr10_plus_peak_nits,
+        })
     }
 
     /// Extracts a single scaled RGBA8 thumbnail at `target_frame` directly
@@ -808,7 +1099,7 @@ impl FfmpegFfiDecoder {
         let src_w = inspected.width as u32;
         let src_h = inspected.height as u32;
 
-        // Zero-swscale fast paths when dimensions match and format is native NV12 or YUV420P.
+        // Zero-swscale fast paths when dimensions match and format is native NV12 / YUV420P / P010 / YUV420P10LE.
         if target_format == VideoFrameFormat::Nv12 && src_w == dst_w && src_h == dst_h {
             if inspected.format == self.pix_fmt_nv12 {
                 return pack_nv12_direct(inspected, dst_w, dst_h, dst);
@@ -818,11 +1109,25 @@ impl FfmpegFfiDecoder {
                 return pack_yuv420p_to_nv12_direct(inspected, dst_w, dst_h, dst);
             }
         }
+        if target_format == VideoFrameFormat::P010 && src_w == dst_w && src_h == dst_h {
+            if self.pix_fmt_p010le >= 0 && inspected.format == self.pix_fmt_p010le {
+                return pack_p010_direct(inspected, dst_w, dst_h, dst);
+            }
+            if self.pix_fmt_yuv420p10le >= 0 && inspected.format == self.pix_fmt_yuv420p10le {
+                return pack_yuv420p10le_to_p010_direct(inspected, dst_w, dst_h, dst);
+            }
+        }
 
         // General path via cached `SwsContext` (handles 10-bit, 4:2:2, 4:4:4,
         // alpha RGBA, scaling for thumbnails, and odd/exotic pixel formats).
         let dst_pix_fmt = match target_format {
             VideoFrameFormat::Nv12 => self.pix_fmt_nv12,
+            VideoFrameFormat::P010 => {
+                if self.pix_fmt_p010le < 0 {
+                    return Err(decoder_err("libavutil does not support p010le"));
+                }
+                self.pix_fmt_p010le
+            }
             VideoFrameFormat::Rgba8 => self.pix_fmt_rgba,
         };
         let key = (
@@ -864,7 +1169,7 @@ impl FfmpegFfiDecoder {
             };
             let dst_range = match target_format {
                 VideoFrameFormat::Rgba8 => 1, // full-range RGBA output
-                VideoFrameFormat::Nv12 => src_range,
+                VideoFrameFormat::Nv12 | VideoFrameFormat::P010 => src_range,
             };
             // SAFETY: `self.sws_ctx` is non-NULL; `sws_getCoefficients` returns
             // a static 4-element `int` array for standard `SWS_CS_*` constants.
@@ -927,6 +1232,36 @@ impl FfmpegFfiDecoder {
                 };
                 if scaled_h <= 0 {
                     return Err(decoder_err("sws_scale failed producing NV12 frame"));
+                }
+            }
+            VideoFrameFormat::P010 => {
+                let total = p010_byte_len(dst_w, dst_h)?;
+                let y_bytes = (dst_w as usize) * (dst_h as usize) * 2;
+                dst.resize(total, 0);
+                let (y_dst, uv_dst) = dst.split_at_mut(y_bytes);
+                let dst_ptrs: [*mut u8; 4] = [
+                    y_dst.as_mut_ptr(),
+                    uv_dst.as_mut_ptr(),
+                    null_mut(),
+                    null_mut(),
+                ];
+                let stride = (dst_w as c_int) * 2;
+                let dst_strides: [c_int; 4] = [stride, stride, 0, 0];
+                // SAFETY: `dst` has exact P010LE size `2*W*H + W*H` and
+                // `self.sws_ctx` was configured for `(dst_w, dst_h, P010LE)`.
+                let scaled_h = unsafe {
+                    (self.api.syms.sws_scale)(
+                        self.sws_ctx,
+                        src_ptrs.as_ptr(),
+                        src_strides.as_ptr(),
+                        0,
+                        inspected.height,
+                        dst_ptrs.as_ptr(),
+                        dst_strides.as_ptr(),
+                    )
+                };
+                if scaled_h <= 0 {
+                    return Err(decoder_err("sws_scale failed producing P010 frame"));
                 }
             }
             VideoFrameFormat::Rgba8 => {
@@ -1068,6 +1403,132 @@ pub(crate) fn pack_yuv420p_to_nv12_direct(
         for (pair, (&u, &v)) in pairs.iter_mut().zip(u_row.iter().zip(v_row.iter())) {
             pair[0] = u;
             pair[1] = v;
+        }
+    }
+    Ok(())
+}
+
+/// Copies a native `AV_PIX_FMT_P010LE` frame directly into packed `dst` with
+/// zero `SwsContext` allocation.
+pub(crate) fn pack_p010_direct(
+    inspected: &InspectedFrame,
+    width: u32,
+    height: u32,
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    let w_bytes = (width as usize) * 2;
+    let h = height as usize;
+    let uv_h = h / 2;
+    let total = p010_byte_len(width, height)?;
+    let y_stride = usize::try_from(inspected.linesize[0])
+        .ok()
+        .filter(|&s| s >= w_bytes)
+        .ok_or_else(|| decoder_err("invalid P010 Y stride"))?;
+    let uv_stride = usize::try_from(inspected.linesize[1])
+        .ok()
+        .filter(|&s| s >= w_bytes)
+        .ok_or_else(|| decoder_err("invalid P010 UV stride"))?;
+    if inspected.data[0].is_null() || inspected.data[1].is_null() {
+        return Err(decoder_err("NULL P010 plane pointer"));
+    }
+
+    dst.clear();
+    dst.reserve(total.saturating_sub(dst.capacity()));
+
+    // SAFETY: `inspected.data[0]` holds `h` rows of at least `y_stride` bytes.
+    let y_src = unsafe { std::slice::from_raw_parts(inspected.data[0], y_stride * h) };
+    if y_stride == w_bytes {
+        dst.extend_from_slice(&y_src[..w_bytes * h]);
+    } else {
+        for row in 0..h {
+            let start = row * y_stride;
+            dst.extend_from_slice(&y_src[start..start + w_bytes]);
+        }
+    }
+
+    // SAFETY: `inspected.data[1]` holds `uv_h` rows of at least `uv_stride` bytes.
+    let uv_src = unsafe { std::slice::from_raw_parts(inspected.data[1], uv_stride * uv_h) };
+    if uv_stride == w_bytes {
+        dst.extend_from_slice(&uv_src[..w_bytes * uv_h]);
+    } else {
+        for row in 0..uv_h {
+            let start = row * uv_stride;
+            dst.extend_from_slice(&uv_src[start..start + w_bytes]);
+        }
+    }
+    debug_assert_eq!(dst.len(), total);
+    Ok(())
+}
+
+/// Packs planar 10-bit `AV_PIX_FMT_YUV420P10LE` directly into semi-planar
+/// `P010LE` (upper 10 bits: `sample << 6`, interleaved `UV`) without allocating
+/// a `SwsContext`.
+pub(crate) fn pack_yuv420p10le_to_p010_direct(
+    inspected: &InspectedFrame,
+    width: u32,
+    height: u32,
+    dst: &mut Vec<u8>,
+) -> Result<()> {
+    let w = width as usize;
+    let h = height as usize;
+    let w_bytes = w * 2;
+    let uv_w = w / 2;
+    let uv_w_bytes = uv_w * 2;
+    let uv_h = h / 2;
+    let total = p010_byte_len(width, height)?;
+    let y_stride = usize::try_from(inspected.linesize[0])
+        .ok()
+        .filter(|&s| s >= w_bytes)
+        .ok_or_else(|| decoder_err("invalid YUV420P10LE Y stride"))?;
+    let u_stride = usize::try_from(inspected.linesize[1])
+        .ok()
+        .filter(|&s| s >= uv_w_bytes)
+        .ok_or_else(|| decoder_err("invalid YUV420P10LE U stride"))?;
+    let v_stride = usize::try_from(inspected.linesize[2])
+        .ok()
+        .filter(|&s| s >= uv_w_bytes)
+        .ok_or_else(|| decoder_err("invalid YUV420P10LE V stride"))?;
+    if inspected.data[0].is_null() || inspected.data[1].is_null() || inspected.data[2].is_null() {
+        return Err(decoder_err("NULL YUV420P10LE plane pointer"));
+    }
+
+    dst.resize(total, 0);
+    let y_len = w_bytes * h;
+    let (y_dst, uv_dst) = dst.split_at_mut(y_len);
+
+    // SAFETY: `inspected.data[0]` holds `h` rows of `y_stride` bytes.
+    let y_src = unsafe { std::slice::from_raw_parts(inspected.data[0], y_stride * h) };
+    for row in 0..h {
+        let src_row = &y_src[row * y_stride..row * y_stride + w_bytes];
+        let out_row = &mut y_dst[row * w_bytes..row * w_bytes + w_bytes];
+        let (src_chunks, _) = src_row.as_chunks::<2>();
+        let (dst_chunks, _) = out_row.as_chunks_mut::<2>();
+        for (dst_px, src_px) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            let shifted = u16::from_le_bytes(*src_px).wrapping_shl(6);
+            *dst_px = shifted.to_le_bytes();
+        }
+    }
+
+    // SAFETY: `inspected.data[1]` and `[2]` hold `uv_h` rows of `u_stride`/`v_stride` bytes.
+    let u_src = unsafe { std::slice::from_raw_parts(inspected.data[1], u_stride * uv_h) };
+    let v_src = unsafe { std::slice::from_raw_parts(inspected.data[2], v_stride * uv_h) };
+    for row in 0..uv_h {
+        let u_row = &u_src[row * u_stride..row * u_stride + uv_w_bytes];
+        let v_row = &v_src[row * v_stride..row * v_stride + uv_w_bytes];
+        let out_row = &mut uv_dst[row * w_bytes..row * w_bytes + w_bytes];
+        let (u_chunks, _) = u_row.as_chunks::<2>();
+        let (v_chunks, _) = v_row.as_chunks::<2>();
+        let (dst_pairs, _) = out_row.as_chunks_mut::<4>();
+        for (pair, (u_px, v_px)) in dst_pairs
+            .iter_mut()
+            .zip(u_chunks.iter().zip(v_chunks.iter()))
+        {
+            let u_shifted = u16::from_le_bytes(*u_px).wrapping_shl(6).to_le_bytes();
+            let v_shifted = u16::from_le_bytes(*v_px).wrapping_shl(6).to_le_bytes();
+            pair[0] = u_shifted[0];
+            pair[1] = u_shifted[1];
+            pair[2] = v_shifted[0];
+            pair[3] = v_shifted[1];
         }
     }
     Ok(())
@@ -1258,7 +1719,10 @@ impl VideoDecodeBackend for FfmpegFfiBackend {
         for frame_index in range.start_frame..range.end_frame_exclusive {
             let mut buf = Vec::with_capacity(frame_bytes);
             match decoder.decode_next_frame_into(&mut buf)? {
-                FfiFrameOutcome::Frame { pts_ns } => {
+                FfiFrameOutcome::Frame {
+                    pts_ns,
+                    hdr10_plus_peak_nits,
+                } => {
                     let exact_pts = indexed
                         .pts_ns
                         .get(usize::try_from(frame_index).unwrap_or(usize::MAX))
@@ -1267,7 +1731,8 @@ impl VideoDecodeBackend for FfmpegFfiBackend {
                         .unwrap_or(0);
                     frames.push(
                         DecodedVideoFrame::new(session, frame_index, exact_pts, width, height, buf)
-                            .map_err(|error| decoder_err(error.to_string()))?,
+                            .map_err(|error| decoder_err(error.to_string()))?
+                            .with_hdr10_plus_peak_nits(hdr10_plus_peak_nits),
                     );
                 }
                 FfiFrameOutcome::Eof => break,

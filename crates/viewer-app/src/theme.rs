@@ -552,6 +552,9 @@ pub enum StudioIcon {
     Layers,
     Details,
     Settings,
+    Loop,
+    Subtitles,
+    AudioTrack,
 }
 
 /// Compact floating-island icon button (`26 x 24` px) with hover/active
@@ -820,6 +823,93 @@ fn paint_studio_icon(
                 egui::pos2(c.x + 5.5, c.y - 1.4),
             ];
             painter.add(egui::Shape::line(head, s));
+        }
+        StudioIcon::Loop => {
+            // Two opposing repeat arrows (top going right, bottom going left).
+            let top_path = vec![
+                egui::pos2(c.x - 5.5, c.y - 0.8),
+                egui::pos2(c.x - 5.5, c.y - 3.6),
+                egui::pos2(c.x + 5.2, c.y - 3.6),
+            ];
+            painter.add(egui::Shape::line(top_path, s));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x + 2.8, c.y - 5.8),
+                    egui::pos2(c.x + 5.5, c.y - 3.6),
+                    egui::pos2(c.x + 2.8, c.y - 1.4),
+                ],
+                s,
+            ));
+            let bot_path = vec![
+                egui::pos2(c.x + 5.5, c.y + 0.8),
+                egui::pos2(c.x + 5.5, c.y + 3.6),
+                egui::pos2(c.x - 5.2, c.y + 3.6),
+            ];
+            painter.add(egui::Shape::line(bot_path, s));
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - 2.8, c.y + 1.4),
+                    egui::pos2(c.x - 5.5, c.y + 3.6),
+                    egui::pos2(c.x - 2.8, c.y + 5.8),
+                ],
+                s,
+            ));
+        }
+        StudioIcon::Subtitles => {
+            // Rounded screen box with two subtitle caption lines near the bottom.
+            let box_rect = egui::Rect::from_center_size(c, Vec2::new(13.0, 9.6));
+            painter.rect_stroke(box_rect, 2.0, s, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 4.0, c.y + 0.4),
+                    egui::pos2(c.x + 1.2, c.y + 0.4),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 2.4, c.y + 0.4),
+                    egui::pos2(c.x + 4.0, c.y + 0.4),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 4.0, c.y + 2.7),
+                    egui::pos2(c.x - 1.8, c.y + 2.7),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 0.5, c.y + 2.7),
+                    egui::pos2(c.x + 4.0, c.y + 2.7),
+                ],
+                thin,
+            );
+        }
+        StudioIcon::AudioTrack => {
+            // Headphones icon (clearly distinct from the adjacent mute speaker).
+            let arch = vec![
+                egui::pos2(c.x - 5.5, c.y + 0.8),
+                egui::pos2(c.x - 5.5, c.y - 1.8),
+                egui::pos2(c.x - 3.6, c.y - 4.6),
+                egui::pos2(c.x, c.y - 5.5),
+                egui::pos2(c.x + 3.6, c.y - 4.6),
+                egui::pos2(c.x + 5.5, c.y - 1.8),
+                egui::pos2(c.x + 5.5, c.y + 0.8),
+            ];
+            painter.add(egui::Shape::line(arch, s));
+            let left_cup = egui::Rect::from_min_max(
+                egui::pos2(c.x - 6.2, c.y + 0.3),
+                egui::pos2(c.x - 3.0, c.y + 5.2),
+            );
+            let right_cup = egui::Rect::from_min_max(
+                egui::pos2(c.x + 3.0, c.y + 0.3),
+                egui::pos2(c.x + 6.2, c.y + 5.2),
+            );
+            painter.rect_stroke(left_cup, 1.5, s, egui::StrokeKind::Inside);
+            painter.rect_stroke(right_cup, 1.5, s, egui::StrokeKind::Inside);
         }
     }
 }

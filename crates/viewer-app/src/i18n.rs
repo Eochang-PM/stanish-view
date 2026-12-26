@@ -178,6 +178,15 @@ pub struct UiStrings {
     pub compare_drop_hint: &'static str,
     pub compare_drop_replace: &'static str,
     pub compare_opacity: &'static str,
+    // Advanced video player (opt-in).
+    pub advanced_video_player: &'static str,
+    pub advanced_video_player_hint: &'static str,
+    pub subtitles: &'static str,
+    pub audio_tracks: &'static str,
+    pub audio_auto_channels: &'static str,
+    pub audio_stereo_downmix: &'static str,
+    pub audio_bitstream_passthrough: &'static str,
+    pub no_tracks: &'static str,
 }
 
 /// Japanese label table (default).
@@ -339,6 +348,14 @@ pub const JA: UiStrings = UiStrings {
     compare_drop_hint: "ファイルをここにドロップ",
     compare_drop_replace: "ここにドロップして差し替え",
     compare_opacity: "透明度",
+    advanced_video_player: "高度な動画プレーヤー機能を有効化（字幕・複数音声・サラウンド）",
+    advanced_video_player_hint: "オフのときは軽量・最小UIのまま動作します。オンにすると動画バーに字幕・音声トラック切替が追加されます。",
+    subtitles: "字幕",
+    audio_tracks: "音声",
+    audio_auto_channels: "自動 (デバイスch)",
+    audio_stereo_downmix: "ステレオ (2.0ch)",
+    audio_bitstream_passthrough: "ビットストリーム出力 (Atmos / DTS:X)",
+    no_tracks: "トラックなし",
 };
 
 /// English label table, mirroring the previous hardcoded labels.
@@ -501,6 +518,14 @@ pub const EN: UiStrings = UiStrings {
     compare_drop_hint: "Drop a file here",
     compare_drop_replace: "Drop here to replace",
     compare_opacity: "Opacity",
+    advanced_video_player: "Enable Advanced Video Player (Subtitles, Multi-Audio & Surround)",
+    advanced_video_player_hint: "Keep off for the minimal studio UI and lowest memory footprint. Turn on to show subtitle & audio track selectors.",
+    subtitles: "Sub",
+    audio_tracks: "Audio",
+    audio_auto_channels: "Auto (Device ch)",
+    audio_stereo_downmix: "Stereo (2.0ch)",
+    audio_bitstream_passthrough: "Bitstream Passthrough (Atmos / DTS:X)",
+    no_tracks: "No tracks",
 };
 
 /// Resolves the label table for `lang`; a const pointer lookup.
@@ -535,7 +560,7 @@ mod tests {
     /// Every field of a label table, in declaration order. Keeping this
     /// exhaustive means a new field added to `UiStrings` without a test
     /// entry fails compilation here instead of slipping through untested.
-    fn all_values(s: &UiStrings) -> [&'static str; 155] {
+    fn all_values(s: &UiStrings) -> [&'static str; 163] {
         [
             s.open,
             s.annotate,
@@ -692,6 +717,14 @@ mod tests {
             s.compare_drop_hint,
             s.compare_drop_replace,
             s.compare_opacity,
+            s.advanced_video_player,
+            s.advanced_video_player_hint,
+            s.subtitles,
+            s.audio_tracks,
+            s.audio_auto_channels,
+            s.audio_stereo_downmix,
+            s.audio_bitstream_passthrough,
+            s.no_tracks,
         ]
     }
 

@@ -26,6 +26,48 @@ impl VideoRotation {
     }
 }
 
+/// Mastering display primaries and white point in CIE 1931 0.00002 units
+/// (`coord * 50_000`): `(Red, Green, Blue, White)`.
+pub type HdrPrimaries50000 = ([u16; 2], [u16; 2], [u16; 2], [u16; 2]);
+
+/// Static HDR10 mastering display (SMPTE ST 2086) and content light level
+/// (CTA-861.3) metadata extracted from the video stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct HdrMetadata {
+    /// Maximum Content Light Level (MaxCLL) in nits.
+    pub max_cll_nits: Option<u32>,
+    /// Maximum Frame-Average Light Level (MaxFALL) in nits.
+    pub max_fall_nits: Option<u32>,
+    /// Mastering display maximum luminance in nits (e.g. 1000, 1400, 4000).
+    pub max_mastering_nits: Option<u32>,
+    /// Mastering display minimum luminance in 0.0001 nit units (e.g. 50 = 0.005 nits).
+    pub min_mastering_ten_thousandths: Option<u32>,
+    /// Mastering display primaries and white point in 0.00002 units (`coord * 50_000`):
+    /// `(Red, Green, Blue, White)`.
+    pub primaries_50000: Option<HdrPrimaries50000>,
+}
+
+impl HdrMetadata {
+    /// Returns `true` when no HDR10 mastering or light-level fields are populated.
+    pub fn is_empty(&self) -> bool {
+        self.max_cll_nits.is_none()
+            && self.max_fall_nits.is_none()
+            && self.max_mastering_nits.is_none()
+            && self.min_mastering_ten_thousandths.is_none()
+            && self.primaries_50000.is_none()
+    }
+
+    /// Best available source peak luminance in nits for SDR tone mapping.
+    /// Prefers `max_cll_nits` when present and non-zero, otherwise falls back
+    /// to `max_mastering_nits`.
+    pub fn effective_peak_nits(&self) -> Option<f32> {
+        self.max_cll_nits
+            .filter(|&v| v > 0)
+            .or_else(|| self.max_mastering_nits.filter(|&v| v > 0))
+            .map(|v| v as f32)
+    }
+}
+
 /// Complete color and orientation metadata for a video frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VideoColorInfo {
@@ -35,6 +77,7 @@ pub struct VideoColorInfo {
     pub alpha: AlphaMode,
     pub rotation: VideoRotation,
     pub bit_depth: u8,
+    pub hdr: Option<HdrMetadata>,
 }
 
 impl VideoColorInfo {
@@ -46,6 +89,7 @@ impl VideoColorInfo {
             alpha: AlphaMode::Straight,
             rotation: VideoRotation::Deg0,
             bit_depth: 8,
+            hdr: None,
         }
     }
 }
@@ -59,6 +103,7 @@ impl Default for VideoColorInfo {
             alpha: AlphaMode::Straight,
             rotation: VideoRotation::Deg0,
             bit_depth: 8,
+            hdr: None,
         }
     }
 }
@@ -226,8 +271,9 @@ pub fn nv12_to_rgba8(
     make_pixel_buffer(width, height, rgba8)
 }
 
-/// Converts any [`DecodedVideoFrame`] (RGBA8 or NV12) into an RGBA8
-/// [`PixelBuffer`] using `color` when NV12 YUV->RGB conversion is needed.
+/// Converts any [`DecodedVideoFrame`] (`Rgba8`, `Nv12`, or `P010`) into an
+/// RGBA8 [`PixelBuffer`] using `color` (including HDR->SDR tone mapping when
+/// `color.transfer` is PQ or HLG).
 pub fn decoded_frame_to_pixel_buffer(
     frame: &DecodedVideoFrame,
     color: &VideoColorInfo,
@@ -249,7 +295,136 @@ pub fn decoded_frame_to_pixel_buffer(
                 color,
             )
         }
+        VideoFrameFormat::P010 => {
+            let (y_bytes, uv_bytes) = frame
+                .p010_planes()
+                .ok_or_else(|| decoder_error("invalid P010 frame plane layout"))?;
+            let y_u16: Vec<u16> = y_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect();
+            let uv_u16: Vec<u16> = uv_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect();
+            p010_to_rgba8(
+                &y_u16,
+                &uv_u16,
+                frame.width,
+                frame.height,
+                frame.width as usize,
+                frame.width as usize,
+                color,
+            )
+        }
     }
+}
+
+fn pq_eotf_nits(e: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 4096.0 * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 2392.0 / 4096.0 * 32.0;
+    let ep = e.clamp(0.0, 1.0).powf(1.0 / M2);
+    let num = (ep - C1).max(0.0);
+    let den = (C2 - C3 * ep).max(1e-6);
+    (num / den).powf(1.0 / M1) * 10_000.0
+}
+
+fn hlg_inverse_oetf(e: f32) -> f32 {
+    const A: f32 = 0.178_832_77;
+    const B: f32 = 1.0 - 4.0 * A;
+    const C: f32 = 0.559_910_7;
+    let x = e.clamp(0.0, 1.0);
+    if x <= 0.5 {
+        (x * x) / 3.0
+    } else {
+        (((x - C) / A).exp() + B) / 12.0
+    }
+}
+
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// CPU HDR->SDR tone mapper (PQ / HLG -> linear BT.2020 -> BT.709 + BT.2390
+/// luminance roll-off -> sRGB8) used for screenshots/exports of HDR frames.
+fn hdr_rgb_to_srgb8(rgb: [f32; 3], color: &VideoColorInfo) -> [u8; 3] {
+    let mut lin = match color.transfer {
+        TransferFunc::Pq => [
+            pq_eotf_nits(rgb[0]),
+            pq_eotf_nits(rgb[1]),
+            pq_eotf_nits(rgb[2]),
+        ],
+        TransferFunc::Hlg => {
+            let s = [
+                hlg_inverse_oetf(rgb[0]),
+                hlg_inverse_oetf(rgb[1]),
+                hlg_inverse_oetf(rgb[2]),
+            ];
+            let ys = (0.2627 * s[0] + 0.6780 * s[1] + 0.0593 * s[2]).max(1e-6);
+            let gain = 1000.0 * ys.powf(0.2);
+            [s[0] * gain, s[1] * gain, s[2] * gain]
+        }
+        TransferFunc::Linear => [rgb[0] * 203.0, rgb[1] * 203.0, rgb[2] * 203.0],
+        TransferFunc::Srgb => {
+            return [
+                (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+        }
+    };
+
+    // Scale relative to ITU-R BT.2408 SDR reference white (203 nits).
+    const SDR_WHITE: f32 = 203.0;
+    let src_peak = color
+        .hdr
+        .and_then(|h| h.effective_peak_nits())
+        .unwrap_or(1000.0)
+        .max(SDR_WHITE);
+    let peak_ratio = src_peak / SDR_WHITE;
+    lin = [lin[0] / SDR_WHITE, lin[1] / SDR_WHITE, lin[2] / SDR_WHITE];
+
+    // BT.2020 -> BT.709 linear gamut conversion when BT.2020 matrix is used.
+    if color.matrix == ColorMatrix::Bt2020 {
+        let r = 1.660_491 * lin[0] - 0.587_641 * lin[1] - 0.072_850 * lin[2];
+        let g = -0.124_550 * lin[0] + 1.132_9 * lin[1] - 0.008_349 * lin[2];
+        let b = -0.018_151 * lin[0] - 0.100_579 * lin[1] + 1.118_73 * lin[2];
+        lin = [r.max(0.0), g.max(0.0), b.max(0.0)];
+    }
+
+    // Smooth luminance-preserving Reinhard/BT.2390-style highlight roll-off.
+    let peak = lin[0].max(lin[1]).max(lin[2]);
+    let mapped = if peak > 1e-6 {
+        let knee = 0.75;
+        let out_peak = if peak <= knee {
+            peak
+        } else {
+            let t = (peak - knee) / (peak_ratio - knee).max(0.25);
+            knee + (1.0 - knee) * (t / (1.0 + t))
+        };
+        let scale = out_peak / peak;
+        [lin[0] * scale, lin[1] * scale, lin[2] * scale]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    [
+        (linear_to_srgb_channel(mapped[0]) * 255.0).round() as u8,
+        (linear_to_srgb_channel(mapped[1]) * 255.0).round() as u8,
+        (linear_to_srgb_channel(mapped[2]) * 255.0).round() as u8,
+    ]
 }
 
 /// Converts P010 (upper-ten-bit samples) planes into an RGBA8 buffer.
@@ -275,6 +450,7 @@ pub fn p010_to_rgba8(
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| decoder_error("RGBA buffer length overflow"))?;
     let mut rgba8 = vec![0u8; rgba_len];
+    let is_hdr = matches!(color.transfer, TransferFunc::Pq | TransferFunc::Hlg);
     for y in 0..height {
         for x in 0..width {
             let y_offset = y as usize * y_stride + x as usize;
@@ -282,13 +458,31 @@ pub fn p010_to_rgba8(
             let y10 = y_plane[y_offset] >> 6;
             let u10 = uv_plane[uv_offset] >> 6;
             let v10 = uv_plane[uv_offset + 1] >> 6;
-            let rgb = yuv_to_rgb(
-                y10 as f32 / 1023.0,
-                u10 as f32 / 1023.0,
-                v10 as f32 / 1023.0,
-                color.matrix,
-                color.range,
-            );
+            let rgb = if is_hdr {
+                let raw = yuv_to_rgb(
+                    y10 as f32 / 1023.0,
+                    u10 as f32 / 1023.0,
+                    v10 as f32 / 1023.0,
+                    color.matrix,
+                    color.range,
+                );
+                hdr_rgb_to_srgb8(
+                    [
+                        raw[0] as f32 / 255.0,
+                        raw[1] as f32 / 255.0,
+                        raw[2] as f32 / 255.0,
+                    ],
+                    color,
+                )
+            } else {
+                yuv_to_rgb(
+                    y10 as f32 / 1023.0,
+                    u10 as f32 / 1023.0,
+                    v10 as f32 / 1023.0,
+                    color.matrix,
+                    color.range,
+                )
+            };
             let rgba_offset = (y as usize * w + x as usize) * 4;
             rgba8[rgba_offset] = rgb[0];
             rgba8[rgba_offset + 1] = rgb[1];

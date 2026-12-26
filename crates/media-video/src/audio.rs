@@ -264,6 +264,7 @@ impl AudioRingQueue {
 /// an unsupported sample format, or a stream build failure all surface as
 /// `MediaError::External` so the caller can fall back to a monotonic clock.
 pub struct CpalAudioOutput {
+    spec: AudioSpec,
     tracker: Arc<AudioClockTracker>,
     queue: Arc<AudioRingQueue>,
     stream: Box<dyn StreamTrait>,
@@ -297,12 +298,16 @@ impl CpalAudioOutput {
                 "audio output device reported an invalid sample rate or channel count".into(),
             ));
         }
+        let device_spec = AudioSpec::new(sample_rate.0, channel_count)?;
         let channels = usize::from(channel_count);
         // The callback receives samples at the device's actual rate. There is
         // no resampler in this wrapper, so using the requested rate here would
         // make the audio-master clock drift when the device rate differs.
         let tracker = Arc::new(AudioClockTracker::new(sample_rate.0)?);
-        let queue = Arc::new(AudioRingQueue::new(DEFAULT_MAX_QUEUED_SAMPLES));
+        let queue_cap = (sample_rate.0 as usize)
+            .saturating_mul(channels)
+            .max(DEFAULT_MAX_QUEUED_SAMPLES);
+        let queue = Arc::new(AudioRingQueue::new(queue_cap));
         let callback_tracker = Arc::clone(&tracker);
         let callback_queue = Arc::clone(&queue);
         let stream = device
@@ -334,10 +339,16 @@ impl CpalAudioOutput {
             MediaError::External(format!("failed to start audio output stream: {error}"))
         })?;
         Ok(Self {
+            spec: device_spec,
             tracker,
             queue,
             stream: Box::new(stream),
         })
+    }
+
+    /// Returns the actual opened device sample rate and channel count.
+    pub fn spec(&self) -> AudioSpec {
+        self.spec
     }
 
     pub fn tracker(&self) -> Arc<AudioClockTracker> {

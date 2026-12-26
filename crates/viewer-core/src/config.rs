@@ -263,6 +263,17 @@ pub struct AppConfig {
     pub update_repo: Option<String>,
     pub show_full_filename: bool,
     pub screenshot_dir: Option<String>,
+    /// Opt-in advanced video player mode (multi-track subtitles & audio,
+    /// surround output, and future HDR / upscaling features). Default `false`
+    /// keeps the lean studio UI and minimal resource footprint untouched.
+    pub advanced_video_player: bool,
+    /// When `true` in advanced video player mode, downmix surround audio to
+    /// 2.0ch stereo even on multi-channel speaker setups.
+    pub audio_stereo_downmix: bool,
+    /// When `true` on Windows in advanced video player mode, attempt WASAPI
+    /// Exclusive IEC61937 bitstream passthrough (Dolby Atmos / TrueHD / E-AC3 /
+    /// AC3 / DTS-HD MA / DTS:X) with automatic fallback to PCM.
+    pub audio_bitstream_passthrough: bool,
     pub external_apps: Vec<ExternalAppPreset>,
     pub shortcuts: BTreeMap<String, String>,
     pub extensions: BTreeMap<String, serde_json::Value>,
@@ -289,6 +300,9 @@ impl Default for AppConfig {
             update_repo: None,
             show_full_filename: false,
             screenshot_dir: None,
+            advanced_video_player: false,
+            audio_stereo_downmix: false,
+            audio_bitstream_passthrough: false,
             external_apps: Vec::new(),
             shortcuts: BTreeMap::new(),
             extensions: BTreeMap::new(),

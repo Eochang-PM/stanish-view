@@ -3,16 +3,24 @@
 //! platform-independent helpers in [`win_clipboard`] compile and
 //! are tested on every platform.
 
+pub mod hdr_d3d11;
 pub mod mac_clipboard;
 pub mod mac_open_file;
+pub mod wasapi_passthrough;
 pub mod win_assoc;
 pub mod win_clipboard;
 pub mod win_launch;
 pub mod win_storage;
 
+pub use hdr_d3d11::{
+    Hdr10StaticMetadata, HdrColorMatrix, HdrColorRange, HdrDisplayInfo, HdrFrameFormat,
+    HdrOverlayContent, HdrOverlayTooltip, HdrPgsBitmap, HdrPresentParams, HdrTransfer,
+    WindowsHdrPresenter,
+};
 pub use mac_open_file::{
     install_macos_open_file_handler, set_macos_open_file_wakeup, take_pending_open_files,
 };
+pub use wasapi_passthrough::{BitstreamByteQueue, BitstreamCodec, BitstreamOutputStream};
 pub use win_storage::{classify_storage_locality, is_unc_path, StorageLocality};
 
 #[cfg(target_os = "macos")]

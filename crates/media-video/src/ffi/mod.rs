@@ -8,13 +8,19 @@
 //! return `MediaError::External` so callers automatically fall back to
 //! `FfmpegProcessBackend`.
 
+mod audio;
 mod decoder;
+mod subtitle;
 mod sys;
 
+pub use audio::{
+    stream_spdif_ffi, FfmpegFfiAudioDecoder, FfmpegFfiSpdifFeeder, FfmpegFfiSpdifSession,
+};
 pub use decoder::{FfiFrameOutcome, FfmpegFfiBackend, FfmpegFfiDecoder};
+pub use subtitle::{EmbeddedTextEvent, FfmpegFfiSubtitleReader};
 pub use sys::{
     is_supported_abi, FfmpegFfiApi, SUPPORTED_AVCODEC_MAJORS, SUPPORTED_AVFORMAT_MAJORS,
-    SUPPORTED_AVUTIL_MAJORS, SUPPORTED_SWSCALE_MAJORS,
+    SUPPORTED_AVUTIL_MAJORS, SUPPORTED_SWRESAMPLE_MAJORS, SUPPORTED_SWSCALE_MAJORS,
 };
 
 use std::ffi::CStr;
@@ -563,8 +569,10 @@ mod tests {
                 std::ptr::null_mut(),
             ],
             linesize: [6, 6, 0, 0, 0, 0, 0, 0],
+            extended_data: std::ptr::null_mut(),
             width: 4,
             height: 2,
+            nb_samples: 0,
             format: 0,
             pts: 0,
         };
@@ -590,8 +598,10 @@ mod tests {
                 std::ptr::null_mut(),
             ],
             linesize: [6, 3, 3, 0, 0, 0, 0, 0],
+            extended_data: std::ptr::null_mut(),
             width: 4,
             height: 2,
+            nb_samples: 0,
             format: 0,
             pts: 0,
         };
@@ -734,5 +744,289 @@ mod tests {
         });
         t_a.join().expect("decoder A thread");
         t_b.join().expect("decoder B thread");
+    }
+
+    #[test]
+    fn truehd_major_sync_and_subtitle_codec_classifiers() {
+        assert!(audio::is_truehd_major_sync(&[
+            0x00, 0x10, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA, 0x01
+        ]));
+        assert!(audio::is_truehd_major_sync(&[
+            0x00, 0x10, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBB
+        ]));
+        assert!(!audio::is_truehd_major_sync(&[
+            0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]));
+        assert!(!audio::is_truehd_major_sync(&[0xF8, 0x72, 0x6F, 0xBA]));
+
+        assert!(subtitle::is_direct_ffi_pgs_subtitle_codec(
+            "hdmv_pgs_subtitle"
+        ));
+        assert!(!subtitle::is_direct_ffi_pgs_subtitle_codec("subrip"));
+        assert!(subtitle::is_direct_ffi_text_subtitle_codec("subrip"));
+        assert!(subtitle::is_direct_ffi_text_subtitle_codec("ass"));
+        assert!(subtitle::is_direct_ffi_text_subtitle_codec("webvtt"));
+        assert!(subtitle::is_direct_ffi_text_subtitle_codec("mov_text"));
+        assert!(!subtitle::is_direct_ffi_text_subtitle_codec("dvd_subtitle"));
+    }
+
+    /// Live end-to-end test for in-process FFI PCM audio decode, IEC 61937
+    /// `spdif` muxing, and embedded SRT/ASS subtitle demuxing using real LGPL
+    /// FFmpeg DLLs (auto-generates a tiny synthetic MKV via `ffmpeg.exe`).
+    /// Run manually with:
+    /// `SMV_TEST_FFMPEG_DLL_DIR=<dir> cargo test -p media-video ffi::tests::live_lgpl_ffi_audio_spdif_and_subtitles -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires real LGPL FFmpeg DLLs via SMV_TEST_FFMPEG_DLL_DIR"]
+    fn live_lgpl_ffi_audio_spdif_and_subtitles() {
+        use std::process::Command;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let dll_dir = PathBuf::from(
+            std::env::var("SMV_TEST_FFMPEG_DLL_DIR").expect("SMV_TEST_FFMPEG_DLL_DIR must be set"),
+        );
+        let ffmpeg_exe = dll_dir.join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
+        assert!(
+            ffmpeg_exe.is_file(),
+            "expected ffmpeg executable at {}",
+            ffmpeg_exe.display()
+        );
+
+        let work_dir = unique_temp_dir("live-audio-sub");
+        let srt_path = work_dir.join("test.srt");
+        let ass_path = work_dir.join("test.ass");
+        let sup_path = work_dir.join("test.sup");
+        let mkv_path = work_dir.join("test_multi.mkv");
+
+        fs::write(
+            &srt_path,
+            "1\n00:00:00,500 --> 00:00:01,500\n<i>Hello SRT</i>\n\n2\n00:00:02,000 --> 00:00:03,000\nSecond SRT\n",
+        )
+        .unwrap();
+        fs::write(
+            &ass_path,
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.50,0:00:01.80,Default,,0,0,0,,{\\an8}ASS Line 1\\NASS Line 2, ok\n",
+        )
+        .unwrap();
+
+        // Synthesize a valid Blu-ray PGS `.sup` stream (show at 0.5s, clear at 2.0s).
+        let mut sup = Vec::new();
+        let push_sup_seg = |buf: &mut Vec<u8>, pts_90k: u32, seg_type: u8, payload: &[u8]| {
+            buf.extend_from_slice(b"PG");
+            buf.extend_from_slice(&pts_90k.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes());
+            buf.push(seg_type);
+            buf.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            buf.extend_from_slice(payload);
+        };
+        let pcs_show: Vec<u8> = vec![
+            0x07, 0x80, 0x04, 0x38, 0x10, 0x00, 0x01, 0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x64, 0x03, 0x84,
+        ];
+        push_sup_seg(&mut sup, 45_000, 0x16, &pcs_show);
+        push_sup_seg(&mut sup, 45_000, 0x14, &[0, 0, 1, 235, 128, 128, 255]);
+        let ods: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x0A, 0x00, 0x02, 0x00, 0x02, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x01, 0x00, 0x00,
+        ];
+        push_sup_seg(&mut sup, 45_000, 0x15, &ods);
+        push_sup_seg(&mut sup, 45_000, 0x80, &[]);
+        let pcs_clear: Vec<u8> = vec![
+            0x07, 0x80, 0x04, 0x38, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+        ];
+        push_sup_seg(&mut sup, 180_000, 0x16, &pcs_clear);
+        push_sup_seg(&mut sup, 180_000, 0x80, &[]);
+        fs::write(&sup_path, &sup).unwrap();
+
+        // Build a 3-second MKV:
+        // stream 0: video (color)
+        // stream 1: 5.1ch AC-3 @ 48 kHz (for both PCM decode and IEC 61937 spdif!)
+        // stream 2: SRT subtitle
+        // stream 3: ASS subtitle
+        // stream 4: PGS (`hdmv_pgs_subtitle`) bitmap subtitle
+        let status = Command::new(&ffmpeg_exe)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=160x90:r=24:d=3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=3,aformat=channel_layouts=5.1",
+                "-i",
+            ])
+            .arg(&srt_path)
+            .arg("-i")
+            .arg(&ass_path)
+            .arg("-i")
+            .arg(&sup_path)
+            .args([
+                "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0", "-map", "3:s:0", "-map",
+                "4:s:0", "-c:v", "mpeg4", "-c:a", "ac3", "-b:a", "384k", "-c:s:0", "srt", "-c:s:1",
+                "ass", "-c:s:2", "copy",
+            ])
+            .arg(&mkv_path)
+            .status()
+            .expect("spawn ffmpeg to generate test MKV");
+        assert!(status.success(), "ffmpeg test MKV generation failed");
+
+        let api = Arc::new(FfmpegFfiApi::load_from_dir(&dll_dir).expect("FFI load_from_dir"));
+        assert!(api.supports_spdif_muxing(), "spdif symbols must resolve");
+        assert!(
+            api.supports_audio_decode(),
+            "swresample symbols must resolve"
+        );
+        assert!(
+            api.supports_subtitle_demux(),
+            "subtitle symbols must resolve"
+        );
+
+        // 1) In-process PCM audio decode: 5.1 -> 2.0 stereo downmix at 48 kHz + seek
+        let mut dec_stereo = FfmpegFfiAudioDecoder::open(
+            Arc::clone(&api),
+            &mkv_path,
+            1,
+            1_000_000_000, // seek to 1.0 s
+            48_000,
+            2,
+        )
+        .expect("open FFI stereo audio decoder");
+        let mut samples = Vec::new();
+        let mut total_samples = 0usize;
+        let mut max_abs = 0.0f32;
+        while dec_stereo
+            .decode_next_samples_into(&mut samples)
+            .expect("decode stereo chunk")
+        {
+            total_samples += samples.len();
+            for &s in &samples {
+                assert!(s.is_finite());
+                max_abs = max_abs.max(s.abs());
+            }
+        }
+        // ~2.0 s * 48000 Hz * 2 ch = ~192_000 samples (allow codec padding tolerance).
+        assert!(
+            (160_000..=230_000).contains(&total_samples),
+            "unexpected stereo sample count after 1s seek: {total_samples}"
+        );
+        assert!(max_abs > 0.05, "decoded sine wave should be non-silent");
+
+        // 2) In-process PCM audio decode: native 5.1 (6ch)
+        let mut dec_51 = FfmpegFfiAudioDecoder::open(Arc::clone(&api), &mkv_path, 1, 0, 48_000, 6)
+            .expect("open FFI 5.1 audio decoder");
+        assert!(dec_51
+            .decode_next_samples_into(&mut samples)
+            .expect("decode 5.1 chunk"));
+        assert_eq!(samples.len() % 6, 0);
+        assert!(!samples.is_empty());
+
+        // 3) In-process IEC 61937 `spdif` muxer (start at 0 and start at 1.0s seek)
+        let stop = AtomicBool::new(false);
+        let mut spdif_bytes = Vec::new();
+        stream_spdif_ffi(&api, &mkv_path, 1, 0, false, &stop, |chunk| {
+            spdif_bytes.extend_from_slice(chunk);
+            true
+        })
+        .expect("stream_spdif_ffi at 0");
+        assert!(
+            spdif_bytes.len() >= 6144,
+            "spdif output too small: {}",
+            spdif_bytes.len()
+        );
+        // IEC 61937 syncword Pa=0xF872, Pb=0x4E1F (little-endian: 72 F8 1F 4E).
+        assert_eq!(&spdif_bytes[..4], &[0x72, 0xF8, 0x1F, 0x4E]);
+
+        let mut spdif_seek_bytes = Vec::new();
+        stream_spdif_ffi(&api, &mkv_path, 1, 1_500_000_000, false, &stop, |chunk| {
+            spdif_seek_bytes.extend_from_slice(chunk);
+            true
+        })
+        .expect("stream_spdif_ffi at 1.5s");
+        assert!(spdif_seek_bytes.len() < spdif_bytes.len());
+        assert_eq!(&spdif_seek_bytes[..4], &[0x72, 0xF8, 0x1F, 0x4E]);
+
+        // 4) In-process embedded SRT subtitle reader
+        let mut srt_reader =
+            FfmpegFfiSubtitleReader::open(Arc::clone(&api), &mkv_path, 2, false, 0)
+                .expect("open FFI SRT subtitle reader");
+        let mut srt_cues = Vec::new();
+        while let Some(ev) = srt_reader.read_next_text_event().expect("read SRT event") {
+            if let EmbeddedTextEvent::Cue(cue) = ev {
+                srt_cues.push(cue);
+            }
+        }
+        assert_eq!(srt_cues.len(), 2);
+        assert_eq!(srt_cues[0].text, "Hello SRT");
+        assert_eq!(srt_cues[0].start_ns, 500_000_000);
+        assert_eq!(srt_cues[0].end_ns, 1_500_000_000);
+        assert_eq!(srt_cues[1].text, "Second SRT");
+
+        // 5) In-process embedded ASS subtitle reader
+        let mut ass_reader =
+            FfmpegFfiSubtitleReader::open(Arc::clone(&api), &mkv_path, 3, false, 0)
+                .expect("open FFI ASS subtitle reader");
+        let mut ass_cues = Vec::new();
+        while let Some(ev) = ass_reader.read_next_text_event().expect("read ASS event") {
+            if let EmbeddedTextEvent::Cue(cue) = ev {
+                ass_cues.push(cue);
+            }
+        }
+        assert_eq!(ass_cues.len(), 1);
+        assert_eq!(ass_cues[0].text, "ASS Line 1\nASS Line 2, ok");
+        assert_eq!(ass_cues[0].start_ns, 500_000_000);
+        assert_eq!(ass_cues[0].end_ns, 1_800_000_000);
+
+        // 6) In-process embedded PGS bitmap subtitle via LiveSubtitleSession (toolchain = None!)
+        let mut pgs_session = crate::subtitle_stream::LiveSubtitleSession::open_embedded(
+            Some(Arc::clone(&api)),
+            None,
+            &mkv_path,
+            4,
+            true,
+            0,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut got_pgs = false;
+        while std::time::Instant::now() < deadline {
+            if pgs_session
+                .active_bitmap_cue_key_at(1_000_000_000)
+                .is_some()
+            {
+                let decoded = pgs_session.decode_active_bitmap_cue_at(1_000_000_000);
+                assert_eq!(decoded.len(), 1);
+                assert_eq!(decoded[0].width, 2);
+                assert_eq!(decoded[0].height, 2);
+                assert_eq!(pgs_session.active_bitmap_cue_key_at(2_500_000_000), None);
+                got_pgs = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        pgs_session.stop();
+        assert!(got_pgs, "FFI PGS LiveSubtitleSession should decode cue");
+
+        // 7) Early cancellation of `stream_spdif_ffi` returns cleanly
+        let cancel = AtomicBool::new(false);
+        let mut early_chunks = 0usize;
+        stream_spdif_ffi(&api, &mkv_path, 1, 0, false, &cancel, |chunk| {
+            if !chunk.is_empty() {
+                early_chunks += 1;
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            false
+        })
+        .expect("early-cancelled stream_spdif_ffi should exit Ok(())");
+        assert!(early_chunks >= 1);
+
+        let _ = fs::remove_dir_all(&work_dir);
     }
 }
