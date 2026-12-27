@@ -1,0 +1,17 @@
+[package]
+name = "anime-checker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+viewer-core = { path = "../viewer-core" }
+media-image = { path = "../media-image" }
+media-psd = { path = "../media-psd" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+rayon = "1"
+
+[dev-dependencies]
+tempfile = "3"

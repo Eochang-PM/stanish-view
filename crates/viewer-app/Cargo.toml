@@ -18,6 +18,7 @@ media-image = { path = "../media-image" }
 media-annotate = { path = "../media-annotate" }
 media-psd = { path = "../media-psd" }
 media-video = { path = "../media-video" }
+anime-checker = { path = "../anime-checker" }
 eframe = { version = "0.32", default-features = false, features = ["wgpu", "glow", "default_fonts"] }
 wgpu = { version = "25", features = ["dx12", "vulkan", "gles"] }
 rfd = "0.16"

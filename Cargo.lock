@@ -98,6 +98,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "anime-checker"
+version = "0.1.0"
+dependencies = [
+ "media-image",
+ "media-psd",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+ "viewer-core",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3912,6 +3927,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "viewer-app"
 version = "0.1.0"
 dependencies = [
+ "anime-checker",
  "eframe",
  "external-bridge",
  "media-annotate",

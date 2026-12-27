@@ -6,6 +6,7 @@ members = [
     "crates/media-annotate",
     "crates/media-psd",
     "crates/media-video",
+    "crates/anime-checker",
     "crates/viewer-app",
     "crates/shell-thumb",
 ]

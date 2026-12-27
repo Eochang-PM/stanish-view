@@ -23,6 +23,8 @@ pub struct ViewerState {
     pub show_settings_modal: bool,
     pub show_annotation_bar: bool,
     pub show_layer_panel: bool,
+    /// Opt-in Anime Checker (X-Sheet) mode flag. Off by default for zero normal-mode overhead.
+    pub checker_mode: bool,
     /// True while the video scrubber is being dragged: keeps the chrome
     /// visible even past the idle interval (Batch 7 Phase A).
     pub video_scrubbing: bool,
@@ -50,6 +52,7 @@ impl ViewerState {
             show_settings_modal: false,
             show_annotation_bar: false,
             show_layer_panel: false,
+            checker_mode: false,
             video_scrubbing: false,
             is_fullscreen: false,
             status_message: None,

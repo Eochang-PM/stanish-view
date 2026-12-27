@@ -152,6 +152,9 @@ enum UiMessage {
     },
     FileChanged(PathBuf),
     FilePicked(Option<PathBuf>),
+    CheckerCutFolderPicked(Option<PathBuf>),
+    CheckerPresetImportPicked(Option<PathBuf>),
+    CheckerPresetExportPicked(anime_checker::PresetExportKind, Option<PathBuf>),
     ExternalAppExePicked(Option<PathBuf>),
     ScreenshotDirPicked(Option<PathBuf>),
     WatcherFailed(String),
@@ -428,6 +431,7 @@ struct TopBarOutcome {
     pen: bool,
     toggle_annotations_visible: bool,
     compare: bool,
+    checker: bool,
     layers: bool,
     details: bool,
     settings: bool,
@@ -2144,6 +2148,7 @@ struct StudioViewer {
     sequence_include_annotations: bool,
     export_progress: Option<String>,
     compare: CompareState,
+    checker: Option<crate::checker::CheckerSession>,
 }
 
 impl StudioViewer {
@@ -2279,6 +2284,7 @@ impl StudioViewer {
             sequence_include_annotations: true,
             export_progress: None,
             compare: CompareState::new(),
+            checker: None,
         }
     }
 
@@ -3542,6 +3548,33 @@ impl StudioViewer {
                     self.file_dialog_open = false;
                     if let Some(path) = path {
                         self.open_image(ctx, path);
+                    }
+                }
+                UiMessage::CheckerCutFolderPicked(path) => {
+                    self.file_dialog_open = false;
+                    if let (Some(dir), Some(session)) = (path, self.checker.as_mut()) {
+                        session.open_cut_folder(dir, Some(ctx));
+                    }
+                }
+                UiMessage::CheckerPresetImportPicked(path) => {
+                    self.file_dialog_open = false;
+                    if let (Some(file), Some(session)) = (path, self.checker.as_mut()) {
+                        session.import_preset_from_path(&file);
+                    }
+                }
+                UiMessage::CheckerPresetExportPicked(kind, path) => {
+                    self.file_dialog_open = false;
+                    if let (Some(dest), Some(session)) = (path, self.checker.as_mut()) {
+                        match session.active_preset.export_to_file(&dest, kind) {
+                            Ok(()) => {
+                                session.status_notice =
+                                    Some(format!("Exported preset: {}", dest.display()));
+                            }
+                            Err(err) => {
+                                session.status_notice =
+                                    Some(format!("Preset export failed: {err}"));
+                            }
+                        }
                     }
                 }
                 UiMessage::ExternalAppExePicked(path) => {
@@ -7256,6 +7289,10 @@ impl StudioViewer {
             self.toggle_compare_mode(ctx);
             self.state.note_activity(now);
         }
+        if outcome.checker {
+            self.toggle_checker_mode(ctx);
+            self.state.note_activity(now);
+        }
         if outcome.layers {
             let open_layers = !self.state.show_layer_panel;
             self.state.show_layer_panel = open_layers;
@@ -7376,6 +7413,12 @@ impl StudioViewer {
             .clicked()
             {
                 outcome.compare = true;
+            }
+            if theme::pill_button(ui, s.anime_checker, self.state.checker_mode, tokens)
+                .on_hover_text(format!("{} (Ctrl+Shift+X)", s.anime_checker))
+                .clicked()
+            {
+                outcome.checker = true;
             }
             theme::island_divider(ui, tokens);
             if psd_active
@@ -10168,6 +10211,152 @@ impl StudioViewer {
         self.refresh_compare_timeline_length();
     }
 
+    /// Toggles opt-in Anime Checker (X-Sheet) Mode (`Ctrl+Shift+X`).
+    fn toggle_checker_mode(&mut self, _ctx: &Context) {
+        if self.state.checker_mode {
+            self.exit_checker_mode();
+            return;
+        }
+        if self.video.is_playing() {
+            self.video.pause();
+            self.stop_video_audio();
+        }
+        if self.compare.active {
+            self.close_compare_mode();
+        }
+        let presets_dir = self
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("presets");
+        let tuning = self.effective_hardware_profile.tuning();
+        self.checker = Some(crate::checker::CheckerSession::new(presets_dir, tuning));
+        self.state.checker_mode = true;
+    }
+
+    /// Exits Anime Checker Mode and immediately releases all checker GPU & CPU caches.
+    fn exit_checker_mode(&mut self) {
+        if let Some(mut session) = self.checker.take() {
+            session.release_resources(self.wgpu_render_state.as_ref());
+        }
+        self.state.checker_mode = false;
+    }
+
+    /// Per-frame update & dispatch while Anime Checker Mode is active.
+    fn update_checker_mode(
+        &mut self,
+        ctx: &Context,
+        tokens: &theme::StudioTokens,
+        s: &crate::i18n::UiStrings,
+    ) {
+        let Some(session) = self.checker.as_mut() else {
+            self.state.checker_mode = false;
+            return;
+        };
+
+        // 1. Handle files/folders dropped onto the window in checker mode.
+        let mut dropped: Vec<PathBuf> = Vec::new();
+        ctx.input(|input| {
+            for file in &input.raw.dropped_files {
+                if let Some(path) = &file.path {
+                    dropped.push(path.clone());
+                }
+            }
+        });
+        if !dropped.is_empty() {
+            session.handle_dropped_paths(dropped, Some(ctx));
+        }
+
+        // 2. Tick playback & poll async decode / folder parse (zero idle repaints when paused).
+        let repaint_delay =
+            session.tick_and_poll(Instant::now(), self.wgpu_render_state.as_ref(), Some(ctx));
+        if let Some(delay) = repaint_delay {
+            ctx.request_repaint_after(delay);
+        }
+
+        // 3. Render checker UI & collect pure actions.
+        let wgpu_available = self.wgpu_render_state.is_some();
+        let actions =
+            crate::checker::render_checker_workspace(ctx, session, wgpu_available, s, tokens);
+
+        // 4. Dispatch actions (off-thread rfd dialogs or pure session transitions).
+        let mut should_exit = false;
+        let mut open_cut_dialog = false;
+        let mut import_preset_dialog = false;
+        let mut export_preset_kind = None;
+
+        for action in actions {
+            match action {
+                crate::checker::CheckerAction::ExitChecker => should_exit = true,
+                crate::checker::CheckerAction::OpenCutFolderDialog => open_cut_dialog = true,
+                crate::checker::CheckerAction::ImportPresetDialog => import_preset_dialog = true,
+                crate::checker::CheckerAction::ExportPresetDialog(kind) => {
+                    export_preset_kind = Some(kind);
+                }
+                other => session.apply_action(other, Some(ctx)),
+            }
+        }
+
+        if should_exit {
+            self.exit_checker_mode();
+            return;
+        }
+        if open_cut_dialog && !self.file_dialog_open {
+            self.file_dialog_open = true;
+            let ui_tx = self.ui_tx.clone();
+            let c = ctx.clone();
+            let title = s.checker_open_cut;
+            std::thread::spawn(move || {
+                let picked = rfd::FileDialog::new().set_title(title).pick_folder();
+                notify(&ui_tx, &c, UiMessage::CheckerCutFolderPicked(picked));
+            });
+        }
+        if import_preset_dialog && !self.file_dialog_open {
+            self.file_dialog_open = true;
+            let ui_tx = self.ui_tx.clone();
+            let c = ctx.clone();
+            let title = s.checker_import_preset;
+            std::thread::spawn(move || {
+                let picked = rfd::FileDialog::new()
+                    .set_title(title)
+                    .add_filter("StAnish Preset", &["toml"])
+                    .pick_file();
+                notify(&ui_tx, &c, UiMessage::CheckerPresetImportPicked(picked));
+            });
+        }
+        if let Some(kind) = export_preset_kind {
+            if !self.file_dialog_open {
+                self.file_dialog_open = true;
+                let ui_tx = self.ui_tx.clone();
+                let c = ctx.clone();
+                let title = s.checker_export_preset;
+                let default_name = self
+                    .checker
+                    .as_ref()
+                    .map(|ch| {
+                        format!(
+                            "{}{}",
+                            ch.active_preset.preset.name,
+                            anime_checker::PRESET_FILE_EXTENSION
+                        )
+                    })
+                    .unwrap_or_else(|| format!("studio{}", anime_checker::PRESET_FILE_EXTENSION));
+                std::thread::spawn(move || {
+                    let picked = rfd::FileDialog::new()
+                        .set_title(title)
+                        .set_file_name(&default_name)
+                        .add_filter("StAnish Preset", &["toml"])
+                        .save_file();
+                    notify(
+                        &ui_tx,
+                        &c,
+                        UiMessage::CheckerPresetExportPicked(kind, picked),
+                    );
+                });
+            }
+        }
+    }
+
     /// Updates `self.video.compare_total_frames` so playback, seeking, and
     /// looping span the full duration of the longest video in Compare Mode.
     fn refresh_compare_timeline_length(&mut self) {
@@ -11229,6 +11418,17 @@ impl eframe::App for StudioViewer {
             }
         }
         self.drain_ui_messages(ctx);
+        let toggle_checker_shortcut = !ctx.wants_keyboard_input()
+            && ctx
+                .input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::X));
+        if toggle_checker_shortcut {
+            self.toggle_checker_mode(ctx);
+        }
+        if self.state.checker_mode {
+            let s = crate::i18n::strings(self.state.config.language);
+            self.update_checker_mode(ctx, &tokens, s);
+            return;
+        }
         if let Some(path) = external_bridge::platform::take_pending_open_files()
             .into_iter()
             .rfind(|p| !p.is_dir())
