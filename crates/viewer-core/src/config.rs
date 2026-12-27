@@ -56,6 +56,24 @@ pub enum WheelAction {
     Zoom,
 }
 
+/// Optional real-time GPU upscaling / sharpening mode for video playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoUpscalerMode {
+    /// Standard 9-tap Catmull-Rom (no extra sharpening or super-resolution).
+    #[default]
+    Off,
+    /// AMD FidelityFX CAS (Contrast Adaptive Sharpening) — subtle, zero-ringing detail boost.
+    Cas,
+    /// AMD FidelityFX FSR 1.0-inspired edge-adaptive directional upscaling + mild RCAS.
+    Fsr,
+    /// Anime4K-inspired gradient-guided line-art thinning & restoration for cel animation.
+    Anime4k,
+    /// Windows NVIDIA RTX Video Super Resolution via D3D11 Video Processor
+    /// (automatically falls back to FSR on non-RTX GPUs or non-Windows).
+    RtxVsr,
+}
+
 /// Hardware profile preference (AGENTS.md invariant 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum HardwareProfilePref {
@@ -241,6 +259,31 @@ impl ExternalAppPreset {
     }
 }
 
+/// Persisted configuration for native HDR10 / HLG Dynamic Tone Mapping (DTM).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hdr10DtmSettings {
+    pub enabled: bool,
+    pub strength: f32,
+    pub midtone_lift: f32,
+    pub shadow_tighten: f32,
+    pub display_max_override_nits: f32,
+    pub respect_hdr10_plus: bool,
+}
+
+impl Default for Hdr10DtmSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: 0.70,
+            midtone_lift: 0.0,
+            shadow_tighten: 0.0,
+            display_max_override_nits: 0.0,
+            respect_hdr10_plus: true,
+        }
+    }
+}
+
 /// Root application configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -274,6 +317,16 @@ pub struct AppConfig {
     /// Exclusive IEC61937 bitstream passthrough (Dolby Atmos / TrueHD / E-AC3 /
     /// AC3 / DTS-HD MA / DTS:X) with automatic fallback to PCM.
     pub audio_bitstream_passthrough: bool,
+    /// Optional GPU upscaling / sharpening mode for video playback (default `Off`).
+    pub video_upscaler: VideoUpscalerMode,
+    /// Persisted UI quick-toggle: forces HDR videos to BT.2390 SDR tone-mapping.
+    pub hdr_force_sdr: bool,
+    /// Persisted UI quick-toggle: enables NVIDIA RTX Video HDR on SDR videos.
+    pub rtx_hdr_enabled: bool,
+    /// Persisted UI quick-toggle: bypasses the configured GPU upscaler (`補正なし`).
+    pub upscaler_bypass: bool,
+    /// Native HDR10 / HLG Dynamic Tone Mapping (DTM) settings.
+    pub hdr10_dtm: Hdr10DtmSettings,
     pub external_apps: Vec<ExternalAppPreset>,
     pub shortcuts: BTreeMap<String, String>,
     pub extensions: BTreeMap<String, serde_json::Value>,
@@ -303,6 +356,11 @@ impl Default for AppConfig {
             advanced_video_player: false,
             audio_stereo_downmix: false,
             audio_bitstream_passthrough: false,
+            video_upscaler: VideoUpscalerMode::Off,
+            hdr_force_sdr: false,
+            rtx_hdr_enabled: false,
+            upscaler_bypass: false,
+            hdr10_dtm: Hdr10DtmSettings::default(),
             external_apps: Vec::new(),
             shortcuts: BTreeMap::new(),
             extensions: BTreeMap::new(),
@@ -337,6 +395,19 @@ impl AppConfig {
                     "AppConfig: ring_buffer_budget_mb must be greater than 0 when set".into(),
                 ));
             }
+        }
+        if !self.hdr10_dtm.strength.is_finite()
+            || !(0.0..=1.0).contains(&self.hdr10_dtm.strength)
+            || !self.hdr10_dtm.midtone_lift.is_finite()
+            || !(0.0..=1.0).contains(&self.hdr10_dtm.midtone_lift)
+            || !self.hdr10_dtm.shadow_tighten.is_finite()
+            || !(0.0..=1.0).contains(&self.hdr10_dtm.shadow_tighten)
+            || !self.hdr10_dtm.display_max_override_nits.is_finite()
+            || !(0.0..=10_000.0).contains(&self.hdr10_dtm.display_max_override_nits)
+        {
+            return Err(MediaError::Config(
+                "AppConfig: hdr10_dtm values out of range".into(),
+            ));
         }
         for app in &self.external_apps {
             app.validate()?;
@@ -541,9 +612,47 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+        let cfg = AppConfig {
+            hdr10_dtm: Hdr10DtmSettings {
+                strength: 1.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
         let mut cfg = AppConfig::default();
         cfg.external_apps.push(ExternalAppPreset::default());
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn hdr10_dtm_settings_toml_round_trip_and_defaults() {
+        let default_cfg: AppConfig = toml::from_str("").unwrap();
+        assert!(!default_cfg.hdr10_dtm.enabled);
+        assert!((default_cfg.hdr10_dtm.strength - 0.70).abs() < 1e-6);
+        assert!((default_cfg.hdr10_dtm.midtone_lift - 0.0).abs() < 1e-6);
+        assert!((default_cfg.hdr10_dtm.shadow_tighten - 0.0).abs() < 1e-6);
+        assert!((default_cfg.hdr10_dtm.display_max_override_nits - 0.0).abs() < 1e-6);
+        assert!(default_cfg.hdr10_dtm.respect_hdr10_plus);
+        assert!(!default_cfg.hdr_force_sdr);
+        assert!(!default_cfg.rtx_hdr_enabled);
+        assert!(!default_cfg.upscaler_bypass);
+
+        let custom = AppConfig {
+            hdr10_dtm: Hdr10DtmSettings {
+                enabled: true,
+                strength: 0.8,
+                midtone_lift: 0.4,
+                shadow_tighten: 0.2,
+                display_max_override_nits: 1400.0,
+                respect_hdr10_plus: false,
+            },
+            ..Default::default()
+        };
+        custom.validate().unwrap();
+        let serialized = toml::to_string(&custom).unwrap();
+        let back: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(back.hdr10_dtm, custom.hdr10_dtm);
     }
 
     #[test]

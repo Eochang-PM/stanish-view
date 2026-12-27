@@ -3,6 +3,8 @@
 //! platform-independent helpers in [`win_clipboard`] compile and
 //! are tested on every platform.
 
+#[cfg(all(windows, feature = "experimental-dynamic-hdr"))]
+pub mod exp_ai_hdr;
 pub mod hdr_d3d11;
 pub mod mac_clipboard;
 pub mod mac_open_file;
@@ -12,10 +14,12 @@ pub mod win_clipboard;
 pub mod win_launch;
 pub mod win_storage;
 
+#[cfg(feature = "experimental-dynamic-hdr")]
+pub use hdr_d3d11::{ExpAiHdrStatus, ExpDynamicHdrConfig, ExpDynamicHdrStats};
 pub use hdr_d3d11::{
-    Hdr10StaticMetadata, HdrColorMatrix, HdrColorRange, HdrDisplayInfo, HdrFrameFormat,
-    HdrOverlayContent, HdrOverlayTooltip, HdrPgsBitmap, HdrPresentParams, HdrTransfer,
-    WindowsHdrPresenter,
+    Hdr10DtmConfig, Hdr10DtmStats, Hdr10StaticMetadata, HdrColorMatrix, HdrColorRange,
+    HdrDisplayInfo, HdrFrameFormat, HdrOverlayContent, HdrOverlayTooltip, HdrPgsBitmap,
+    HdrPresentParams, HdrTransfer, HdrUpscalerMode, RtxVsrStatus, WindowsHdrPresenter,
 };
 pub use mac_open_file::{
     install_macos_open_file_handler, set_macos_open_file_wakeup, take_pending_open_files,

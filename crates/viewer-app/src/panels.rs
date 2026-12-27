@@ -114,6 +114,14 @@ pub enum VideoPanelAction {
     SetAudioStereoDownmix(bool),
     /// Opt-in advanced player: toggle Windows WASAPI Exclusive IEC 61937 bitstream passthrough.
     SetAudioBitstreamPassthrough(bool),
+    /// Opt-in advanced player: quick-toggle native HDR10 output vs SDR tone-mapped fallback.
+    ToggleVideoHdrOutput,
+    /// Opt-in advanced player: open/close the HDR10 Dynamic Tone Mapping panel.
+    ToggleHdrDtmPanel,
+    /// Opt-in advanced player: quick-toggle surround/bitstream output vs 2.0ch stereo fallback.
+    ToggleAudioSurround,
+    /// Opt-in advanced player: quick-toggle configured GPU upscaler ON vs OFF (bypass).
+    ToggleVideoUpscaler,
 }
 
 /// Scrubber geometry from the blueprint: 4 px rounded track, 4x10 px
@@ -157,6 +165,8 @@ pub struct StatusBadge<'a> {
     pub tooltip: &'a str,
     /// Highlights the pill with the app theme accent and a glowing live dot.
     pub accent: bool,
+    /// When `true`, renders as an interactive toggle pill with pointer cursor.
+    pub clickable: bool,
 }
 
 /// Everything `app.rs` prepares each frame for the unified bottom bar.
@@ -190,8 +200,10 @@ pub struct BottomBarData<'a> {
     pub selected_subtitle_track: Option<usize>,
     /// Compact video output badge (`HDR10+`, `HDR10`, `HLG`, `HDR→SDR`, `SDR`).
     pub video_status_badge: Option<StatusBadge<'a>>,
-    /// Compact audio output badge (`ATMOS`, `TrueHD`, `DTS:X`, `AAC`, etc.).
+    /// Compact audio output badge (`ATMOS`, `TrueHD`, `DTS:X`, `AAC`, `2.0ch`, etc.).
     pub audio_status_badge: Option<StatusBadge<'a>>,
+    /// Compact upscaler badge (`VSR`, `Anime4K`, `FSR`, `CAS`).
+    pub upscaler_status_badge: Option<StatusBadge<'a>>,
     /// True while Windows DirectComposition native HDR10 is actively presenting
     /// so badge hover tooltips route to the top DirectComposition overlay visual.
     pub native_hdr_active: bool,
@@ -400,26 +412,57 @@ fn render_video_bottom_bar_inner(
             }
             if data.advanced_video_player {
                 render_advanced_track_menus(ui, strings, tokens, data, actions);
-            }
-            if let Some(badge) = data.audio_status_badge {
-                paint_status_badge(ui, badge, tokens, data.native_hdr_active, hover_tooltip);
-            }
-            if let Some(badge) = data.video_status_badge {
-                paint_status_badge(ui, badge, tokens, data.native_hdr_active, hover_tooltip);
+                if let Some(badge) = data.upscaler_status_badge {
+                    if paint_status_badge(ui, badge, tokens, data.native_hdr_active, hover_tooltip)
+                    {
+                        actions.push(VideoPanelAction::ToggleVideoUpscaler);
+                    }
+                }
+                if let Some(badge) = data.audio_status_badge {
+                    if paint_status_badge(ui, badge, tokens, data.native_hdr_active, hover_tooltip)
+                    {
+                        actions.push(VideoPanelAction::ToggleAudioSurround);
+                    }
+                }
+                if let Some(badge) = data.video_status_badge {
+                    let (clicked, secondary_clicked) = paint_status_badge_with_secondary(
+                        ui,
+                        badge,
+                        tokens,
+                        data.native_hdr_active,
+                        hover_tooltip,
+                    );
+                    if clicked {
+                        actions.push(VideoPanelAction::ToggleVideoHdrOutput);
+                    } else if secondary_clicked {
+                        actions.push(VideoPanelAction::ToggleHdrDtmPanel);
+                    }
+                }
             }
         });
     });
 }
 
-/// Theme-aligned capsule status pill (`HDR10+`, `HDR→SDR`, `ATMOS`, `SDR`, etc.).
+/// Theme-aligned interactive capsule status pill (`HDR10+`, `HDR→SDR`, `ATMOS`, `VSR`, etc.).
+/// Returns `true` when clicked (only possible if `badge.clickable` is `true`).
 fn paint_status_badge(
     ui: &mut Ui,
     badge: StatusBadge<'_>,
     tokens: &theme::StudioTokens,
     native_hdr_active: bool,
     hover_tooltip: &mut Option<(String, f32)>,
-) {
-    let (fill, border_color, text_color, dot_color) = if badge.accent {
+) -> bool {
+    paint_status_badge_with_secondary(ui, badge, tokens, native_hdr_active, hover_tooltip).0
+}
+
+fn paint_status_badge_with_secondary(
+    ui: &mut Ui,
+    badge: StatusBadge<'_>,
+    tokens: &theme::StudioTokens,
+    native_hdr_active: bool,
+    hover_tooltip: &mut Option<(String, f32)>,
+) -> (bool, bool) {
+    let (base_fill, border_color, text_color, dot_color) = if badge.accent {
         (
             tokens.accent.gamma_multiply(0.16),
             tokens.accent.gamma_multiply(0.75),
@@ -431,7 +474,7 @@ fn paint_status_badge(
     };
 
     let frame_resp = egui::Frame::NONE
-        .fill(fill)
+        .fill(base_fill)
         .stroke(Stroke::new(1.0_f32, border_color))
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(8, 2))
@@ -443,24 +486,42 @@ fn paint_status_badge(
                         ui.allocate_exact_size(egui::vec2(5.0, 12.0), egui::Sense::hover());
                     ui.painter().circle_filled(dot_rect.center(), 2.3, dot);
                 }
-                ui.label(
-                    RichText::new(badge.label)
-                        .strong()
-                        .size(10.0)
-                        .color(text_color),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(badge.label)
+                            .strong()
+                            .size(10.0)
+                            .color(text_color),
+                    )
+                    .selectable(false),
                 );
             });
         });
+    let resp = ui.interact(
+        frame_resp.response.rect,
+        ui.make_persistent_id(("status_badge", badge.label)),
+        egui::Sense::click(),
+    );
+    if badge.clickable && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(
+            resp.rect,
+            egui::CornerRadius::same(10),
+            if badge.accent {
+                tokens.accent.gamma_multiply(0.12)
+            } else {
+                tokens.hover_bg.gamma_multiply(0.45)
+            },
+        );
+    }
     if native_hdr_active {
-        if frame_resp.response.hovered() {
-            *hover_tooltip = Some((
-                badge.tooltip.to_owned(),
-                frame_resp.response.rect.center().x,
-            ));
+        if resp.hovered() {
+            *hover_tooltip = Some((badge.tooltip.to_owned(), resp.rect.center().x));
         }
     } else {
-        frame_resp.response.on_hover_text(badge.tooltip);
+        resp.clone().on_hover_text(badge.tooltip);
     }
+    (badge.clickable && resp.clicked(), resp.secondary_clicked())
 }
 
 /// Opt-in compact `音声` and `字幕` icon popup menus rendered inside the video

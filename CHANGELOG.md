@@ -4,6 +4,18 @@ StAnish View の主な変更点・仕様変更をまとめています。
 
 ## [Unreleased]
 
+## [v0.3.1-beta.1]
+
+### 新機能
+- **高機能動画プレイヤーモード（オプトイン）**: 複数トラックの音声・字幕切替（SRT / ASS / VTT および Blu-ray PGS ビットマップ字幕対応）と、Windows 向け **WASAPI Exclusive ビットストリーム出力**（Dolby Atmos TrueHD / E-AC-3 / AC-3 / DTS / DTS-HD MA / DTS:X）に対応
+- **ネイティブ HDR10 / HDR10+ 出力 & HDR10 DTM（Windows）**: DirectComposition 2 レイヤー合成による 10-bit P010 ネイティブ HDR10 / HDR10+（SMPTE ST 2094-40）出力と、色相を維持する GPU HDR→SDR 変換（ITU-R BT.2390）を実装。さらに外部依存なしの **HDR10 / HLG 動的トーンマッピング（HDR10 DTM）** を標準搭載し、`Alt+H` のサイドパネルから調整可能に
+- **BT.2020 SDR 広色域パススルー**: BT.2020 SDR 映像では RTX Video HDR を自動バイパスし、広色域を維持した 203 nit BT.2020 PQ 出力に対応
+- **NVIDIA RTX Video & GPU アップスケーラー連携**: **RTX Video Super Resolution / RTX Video HDR**（機能 OFF 時は dGPU 解放・アイドル負荷ゼロ）および GPU アップスケーラー（CAS / FSR / Anime4K）に対応。下部バーのバッジからワンクリックで ON / OFF 切替可能（初回起動時はすべて OFF、変更後は設定を永続化）
+
+### 改善・不具合修正
+- **WASAPI Exclusive 全画面 HDR 切替時の無音復旧**: フルスクリーン遷移や HDR 出力切替時に HDMI 音声同期が途切れた場合、400ms デバウンス後に WASAPI Exclusive ストリームを自動で再初期化して復旧するように改善
+- **フルスクリーン・サイドパネル UI 修正**: 全画面時のツールバー非表示に伴うキャンバスクリック／ダブルクリック無反応や HDR 切替時の黒フレームちらつきを解消し、`Alt+H` HDR パネル展開時のキャンバス重なりを修正
+
 ## [v0.3.0-beta.1]
 
 ### 新機能

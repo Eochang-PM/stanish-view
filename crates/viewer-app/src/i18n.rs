@@ -187,6 +187,12 @@ pub struct UiStrings {
     pub audio_stereo_downmix: &'static str,
     pub audio_bitstream_passthrough: &'static str,
     pub no_tracks: &'static str,
+    pub video_upscaler: &'static str,
+    pub video_upscaler_off: &'static str,
+    pub video_upscaler_cas: &'static str,
+    pub video_upscaler_fsr: &'static str,
+    pub video_upscaler_anime4k: &'static str,
+    pub video_upscaler_rtx_vsr: &'static str,
 }
 
 /// Japanese label table (default).
@@ -348,14 +354,20 @@ pub const JA: UiStrings = UiStrings {
     compare_drop_hint: "ファイルをここにドロップ",
     compare_drop_replace: "ここにドロップして差し替え",
     compare_opacity: "透明度",
-    advanced_video_player: "高度な動画プレーヤー機能を有効化（字幕・複数音声・サラウンド）",
-    advanced_video_player_hint: "オフのときは軽量・最小UIのまま動作します。オンにすると動画バーに字幕・音声トラック切替が追加されます。",
+    advanced_video_player: "高度な動画プレーヤー機能を有効化（字幕・複数音声・超解像）",
+    advanced_video_player_hint: "オフのときは軽量・最小UIのまま動作します。オンにすると動画バーに字幕・音声トラック切替や GPU 超解像が追加されます。",
     subtitles: "字幕",
     audio_tracks: "音声",
     audio_auto_channels: "自動 (デバイスch)",
     audio_stereo_downmix: "ステレオ (2.0ch)",
     audio_bitstream_passthrough: "ビットストリーム出力 (Atmos / DTS:X)",
     no_tracks: "トラックなし",
+    video_upscaler: "動画アップスケーリング",
+    video_upscaler_off: "オフ (標準 Catmull-Rom)",
+    video_upscaler_cas: "CAS (コントラスト適応シャープ)",
+    video_upscaler_fsr: "FSR (エッジ適応アップスケール)",
+    video_upscaler_anime4k: "Anime4K (アニメ線画復元)",
+    video_upscaler_rtx_vsr: "RTX VSR (NVIDIA AI 超解像)",
 };
 
 /// English label table, mirroring the previous hardcoded labels.
@@ -518,14 +530,20 @@ pub const EN: UiStrings = UiStrings {
     compare_drop_hint: "Drop a file here",
     compare_drop_replace: "Drop here to replace",
     compare_opacity: "Opacity",
-    advanced_video_player: "Enable Advanced Video Player (Subtitles, Multi-Audio & Surround)",
-    advanced_video_player_hint: "Keep off for the minimal studio UI and lowest memory footprint. Turn on to show subtitle & audio track selectors.",
+    advanced_video_player: "Enable Advanced Video Player (Subtitles, Multi-Audio & Upscaling)",
+    advanced_video_player_hint: "Keep off for the minimal studio UI and lowest memory footprint. Turn on to show subtitle/audio selectors and GPU upscaling.",
     subtitles: "Sub",
     audio_tracks: "Audio",
     audio_auto_channels: "Auto (Device ch)",
     audio_stereo_downmix: "Stereo (2.0ch)",
     audio_bitstream_passthrough: "Bitstream Passthrough (Atmos / DTS:X)",
     no_tracks: "No tracks",
+    video_upscaler: "Video upscaling",
+    video_upscaler_off: "Off (Standard Catmull-Rom)",
+    video_upscaler_cas: "CAS (Contrast Adaptive Sharpening)",
+    video_upscaler_fsr: "FSR (Edge-Adaptive Upscaling)",
+    video_upscaler_anime4k: "Anime4K (Line-Art Restoration)",
+    video_upscaler_rtx_vsr: "RTX VSR (NVIDIA AI Super Resolution)",
 };
 
 /// Resolves the label table for `lang`; a const pointer lookup.
@@ -560,7 +578,7 @@ mod tests {
     /// Every field of a label table, in declaration order. Keeping this
     /// exhaustive means a new field added to `UiStrings` without a test
     /// entry fails compilation here instead of slipping through untested.
-    fn all_values(s: &UiStrings) -> [&'static str; 163] {
+    fn all_values(s: &UiStrings) -> [&'static str; 169] {
         [
             s.open,
             s.annotate,
@@ -725,6 +743,12 @@ mod tests {
             s.audio_stereo_downmix,
             s.audio_bitstream_passthrough,
             s.no_tracks,
+            s.video_upscaler,
+            s.video_upscaler_off,
+            s.video_upscaler_cas,
+            s.video_upscaler_fsr,
+            s.video_upscaler_anime4k,
+            s.video_upscaler_rtx_vsr,
         ]
     }
 

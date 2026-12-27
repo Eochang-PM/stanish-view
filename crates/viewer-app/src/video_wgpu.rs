@@ -21,9 +21,10 @@ use eframe::egui_wgpu::{
 use eframe::wgpu;
 use media_video::VideoColorInfo;
 use viewer_core::color::{ColorMatrix, ColorRange, TransferFunc};
+use viewer_core::config::VideoUpscalerMode;
 use viewer_core::media::{DecodedVideoFrame, VideoFrameFormat};
 
-const UNIFORM_BYTES: usize = 80;
+const UNIFORM_BYTES: usize = 96;
 
 const NV12_SHADER_WGSL: &str = r#"
 struct Nv12Uniforms {
@@ -32,6 +33,7 @@ struct Nv12Uniforms {
     coeffs: vec4<f32>,   // (cr_r, cb_g, cr_g, cb_b)
     flags: vec4<f32>,    // (target_is_srgb, effective_scale, uv_center, transfer_mode)
     hdr: vec4<f32>,      // (target_is_hdr_scrgb, gamut_bt2020_to_709, sdr_white_nits, source_peak_nits)
+    extra: vec4<f32>,    // (upscaler_mode, 0.0, 0.0, 0.0)
 };
 
 @group(0) @binding(0) var<uniform> u: Nv12Uniforms;
@@ -244,13 +246,130 @@ fn sample_luma_smooth(uv: vec2<f32>, effective_scale: f32) -> f32 {
     return mix(cr, aa, t);
 }
 
+// Contrast Adaptive Sharpening (AMD FidelityFX CAS) on luma.
+// Uses the official CAS local-contrast attenuation `amp` so highlights and deep
+// shadows never clip, while avoiding `[min, max]` clamping that would erase
+// sharpening on peaks and fine edges.
+fn sample_luma_cas(uv: vec2<f32>, effective_scale: f32) -> f32 {
+    let base = sample_luma_smooth(uv, effective_scale);
+    if effective_scale < 0.45 {
+        return base;
+    }
+    let px = 1.0 / vec2<f32>(textureDimensions(y_tex, 0));
+    let n = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(0.0, -px.y), 0.0).r;
+    let s = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(0.0,  px.y), 0.0).r;
+    let w = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(-px.x, 0.0), 0.0).r;
+    let e = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>( px.x, 0.0), 0.0).r;
+    let min_y = min(base, min(min(n, s), min(w, e)));
+    let max_y = max(base, max(max(n, s), max(w, e)));
+    let amp = sqrt(clamp(min(min_y, 1.0 - max_y) / max(max_y, 1e-4), 0.0, 1.0));
+    let peak = mix(-0.18, -0.215, clamp((effective_scale - 0.8) * 0.7, 0.0, 1.0));
+    let weight = amp * peak;
+    let sharpened = (base + weight * (n + s + w + e)) / (1.0 + 4.0 * weight);
+    return clamp(sharpened, 0.0, 1.0);
+}
+
+// Spatial edge-directed upscaling (FSR EASU/RCAS-inspired) on luma.
+// Combines Catmull-Rom + edge-tangent smoothing with bounded RCAS unsharp
+// reconstruction so edges stay crisp without harsh ringing.
+fn sample_luma_fsr(uv: vec2<f32>, effective_scale: f32) -> f32 {
+    let base = sample_luma_smooth(uv, effective_scale);
+    if effective_scale < 0.50 {
+        return base;
+    }
+    let px = 1.0 / vec2<f32>(textureDimensions(y_tex, 0));
+    let n  = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(0.0, -px.y), 0.0).r;
+    let s  = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(0.0,  px.y), 0.0).r;
+    let w  = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(-px.x, 0.0), 0.0).r;
+    let e  = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>( px.x, 0.0), 0.0).r;
+    let nw = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(-px.x, -px.y), 0.0).r;
+    let ne = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>( px.x, -px.y), 0.0).r;
+    let sw = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(-px.x,  px.y), 0.0).r;
+    let se = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>( px.x,  px.y), 0.0).r;
+
+    // Directional gradient along the edge tangent to suppress stair-stepping on upscales.
+    let gx = (ne + 2.0 * e + se) - (nw + 2.0 * w + sw);
+    let gy = (sw + 2.0 * s + se) - (nw + 2.0 * n + ne);
+    let grad_len = length(vec2<f32>(gx, gy));
+    var dir_y = base;
+    if effective_scale > 1.02 && grad_len > 0.02 {
+        let tangent = vec2<f32>(-gy, gx) / grad_len;
+        let step_uv = tangent * px * 0.35;
+        let t0 = textureSampleLevel(y_tex, lin_sampler, uv + step_uv, 0.0).r;
+        let t1 = textureSampleLevel(y_tex, lin_sampler, uv - step_uv, 0.0).r;
+        let edge_blend = clamp((grad_len - 0.02) * 1.4, 0.0, 0.32);
+        dir_y = mix(base, 0.5 * (t0 + t1), edge_blend);
+    }
+    let min_y = min(base, min(min(n, s), min(w, e)));
+    let max_y = max(base, max(max(n, s), max(w, e)));
+    let local_mean = 0.25 * (n + s + w + e);
+    let detail = dir_y - local_mean;
+    let strength = mix(0.65, 1.15, clamp((effective_scale - 0.8) * 0.8, 0.0, 1.0));
+    let rcas = dir_y + detail * strength;
+    let budget = 0.16 * (max_y - min_y) + 0.035;
+    return clamp(rcas, max(0.0, min_y - budget), min(1.0, max_y + budget));
+}
+
+// Anime4K-inspired dark-line reconstruction & edge-aware sharpening on luma.
+// Sharpens and subtly deepens cel-shaded dark outlines while allowing a small
+// controlled overshoot envelope so thin lines actually gain crispness.
+fn sample_luma_anime4k(uv: vec2<f32>, effective_scale: f32) -> f32 {
+    let base = sample_luma_smooth(uv, effective_scale);
+    if effective_scale < 0.50 {
+        return base;
+    }
+    let px = 1.0 / vec2<f32>(textureDimensions(y_tex, 0));
+    let tl = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(-px.x, -px.y), 0.0).r;
+    let tc = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(  0.0, -px.y), 0.0).r;
+    let tr = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>( px.x, -px.y), 0.0).r;
+    let ml = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(-px.x,   0.0), 0.0).r;
+    let mr = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>( px.x,   0.0), 0.0).r;
+    let bl = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(-px.x,  px.y), 0.0).r;
+    let bc = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>(  0.0,  px.y), 0.0).r;
+    let br = textureSampleLevel(y_tex, lin_sampler, uv + vec2<f32>( px.x,  px.y), 0.0).r;
+
+    let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+    let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+    let grad = length(vec2<f32>(gx, gy));
+
+    let min_cross = min(base, min(min(tc, bc), min(ml, mr)));
+    let max_cross = max(base, max(max(tc, bc), max(ml, mr)));
+    let min_3x3 = min(min_cross, min(min(tl, tr), min(bl, br)));
+    let max_3x3 = max(max_cross, max(max(tl, tr), max(bl, br)));
+
+    let scale_gain = clamp(0.55 + (effective_scale - 0.5) * 0.45, 0.55, 1.15);
+    let local_mean = 0.25 * (tc + bc + ml + mr);
+    let detail = base - local_mean;
+    let line_push = clamp(grad * 0.75, 0.0, 0.65);
+    var out_y = base + detail * (0.95 + line_push) * scale_gain;
+    if detail < -0.008 && grad > 0.04 {
+        out_y -= clamp(grad * 0.18, 0.0, 0.14) * scale_gain;
+    }
+    let range = max_3x3 - min_3x3;
+    let lo = max(0.0, min_3x3 - 0.18 * range - 0.02);
+    let hi = min(1.0, max_3x3 + 0.12 * range + 0.02);
+    return clamp(out_y, lo, hi);
+}
+
+fn sample_luma_upscaled(uv: vec2<f32>, effective_scale: f32) -> f32 {
+    let mode = u.extra.x;
+    if mode < 0.5 {
+        return sample_luma_smooth(uv, effective_scale);
+    } else if mode < 1.5 {
+        return sample_luma_cas(uv, effective_scale);
+    } else if mode < 2.5 {
+        return sample_luma_fsr(uv, effective_scale);
+    }
+    return sample_luma_anime4k(uv, effective_scale);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let blend = u.params.w;
     let eff_scale = max(u.flags.y, 0.001);
     var signal: vec3<f32>;
     if blend <= 0.004 {
-        let y_s = sample_luma_smooth(in.uv, eff_scale);
+        let y_s = sample_luma_upscaled(in.uv, eff_scale);
         let uv_s = textureSampleLevel(uv_tex, lin_sampler, in.uv, 0.0).rg;
         signal = yuv_to_signal_rgb(y_s, uv_s.x, uv_s.y);
     } else if blend >= 0.996 {
@@ -258,7 +377,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let uv_s = textureSampleLevel(uv_tex, near_sampler, in.uv, 0.0).rg;
         signal = yuv_to_signal_rgb(y_s, uv_s.x, uv_s.y);
     } else {
-        let y_smooth = sample_luma_smooth(in.uv, eff_scale);
+        let y_smooth = sample_luma_upscaled(in.uv, eff_scale);
         let uv_lin = textureSampleLevel(uv_tex, lin_sampler, in.uv, 0.0).rg;
         let rgb_smooth = yuv_to_signal_rgb(y_smooth, uv_lin.x, uv_lin.y);
         let y_near = textureSampleLevel(y_tex, near_sampler, in.uv, 0.0).r;
@@ -708,7 +827,7 @@ pub fn clipped_uv_rect(image_rect: Rect, bg_viewport: Rect) -> Option<(Rect, [f3
     Some((visible, [u0, v0, u1, v1]))
 }
 
-/// Packs uniform floats into an 80-byte array without `unsafe` or `bytemuck`.
+/// Packs uniform floats into a 96-byte array without `unsafe` or `bytemuck`.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_nv12_uniforms(
     uv_rect: [f32; 4],
@@ -719,6 +838,7 @@ pub fn pack_nv12_uniforms(
     target_is_srgb: bool,
     target_is_hdr_scrgb: bool,
     hdr10_plus_peak_nits: Option<f32>,
+    upscaler: VideoUpscalerMode,
 ) -> [u8; UNIFORM_BYTES] {
     let (y_bias, y_scale, uv_scale, uv_center) = match (format, color.range) {
         (VideoFrameFormat::P010, ColorRange::Tv) => (
@@ -768,7 +888,13 @@ pub fn pack_nv12_uniforms(
     } else {
         1.0
     };
-    let floats: [f32; 20] = [
+    let upscaler_mode = match upscaler {
+        VideoUpscalerMode::Off => 0.0_f32,
+        VideoUpscalerMode::Cas => 1.0_f32,
+        VideoUpscalerMode::Fsr | VideoUpscalerMode::RtxVsr => 2.0_f32,
+        VideoUpscalerMode::Anime4k => 3.0_f32,
+    };
+    let floats: [f32; 24] = [
         uv_rect[0],
         uv_rect[1],
         uv_rect[2],
@@ -789,6 +915,10 @@ pub fn pack_nv12_uniforms(
         gamut_bt2020_to_709,
         sdr_white_nits,
         source_peak_nits,
+        upscaler_mode,
+        0.0,
+        0.0,
+        0.0,
     ];
     let mut bytes = [0u8; UNIFORM_BYTES];
     for (idx, value) in floats.iter().enumerate() {
@@ -804,6 +934,7 @@ struct Nv12PaintCallback {
     uv_rect: [f32; 4],
     pixel_blend: f32,
     effective_scale: f32,
+    upscaler: VideoUpscalerMode,
 }
 
 impl CallbackTrait for Nv12PaintCallback {
@@ -919,6 +1050,7 @@ impl CallbackTrait for Nv12PaintCallback {
             target_is_srgb,
             target_is_hdr_scrgb,
             self.frame.hdr10_plus_peak_nits(),
+            self.upscaler,
         );
         queue.write_buffer(&slot.uniform_buffer, 0, &uniform_bytes);
         Vec::new()
@@ -957,6 +1089,7 @@ pub fn paint_nv12_frame(
     bg_viewport: Rect,
     pixel_blend: f32,
     effective_scale: f32,
+    upscaler: VideoUpscalerMode,
 ) {
     paint_nv12_frame_in_slot(
         painter,
@@ -967,6 +1100,7 @@ pub fn paint_nv12_frame(
         bg_viewport,
         pixel_blend,
         effective_scale,
+        upscaler,
     );
 }
 
@@ -983,6 +1117,7 @@ pub fn paint_nv12_frame_in_slot(
     bg_viewport: Rect,
     pixel_blend: f32,
     effective_scale: f32,
+    upscaler: VideoUpscalerMode,
 ) {
     let Some((visible_rect, uv_rect)) = clipped_uv_rect(image_rect, bg_viewport) else {
         return;
@@ -996,6 +1131,7 @@ pub fn paint_nv12_frame_in_slot(
             uv_rect,
             pixel_blend,
             effective_scale,
+            upscaler,
         },
     );
     painter.with_clip_rect(bg_viewport).add(callback);
@@ -1037,6 +1173,7 @@ mod tests {
             false,
             false,
             None,
+            VideoUpscalerMode::Cas,
         );
         assert_eq!(bytes.len(), UNIFORM_BYTES);
         let blend = f32::from_ne_bytes(bytes[28..32].try_into().unwrap());
@@ -1051,6 +1188,8 @@ mod tests {
         assert!((uv_center - (128.0 / 255.0)).abs() < 1e-5);
         let transfer_mode = f32::from_ne_bytes(bytes[60..64].try_into().unwrap());
         assert_eq!(transfer_mode, 0.0);
+        let upscaler_mode = f32::from_ne_bytes(bytes[80..84].try_into().unwrap());
+        assert_eq!(upscaler_mode, 1.0);
     }
 
     #[test]
@@ -1070,6 +1209,7 @@ mod tests {
             false,
             false,
             Some(2450.0),
+            VideoUpscalerMode::Anime4k,
         );
         assert_eq!(bytes.len(), UNIFORM_BYTES);
         let y_bias = f32::from_ne_bytes(bytes[16..20].try_into().unwrap());
@@ -1086,5 +1226,7 @@ mod tests {
         assert!((sdr_white - 203.0).abs() < 1e-4);
         let src_peak = f32::from_ne_bytes(bytes[76..80].try_into().unwrap());
         assert!((src_peak - 2450.0).abs() < 1e-3);
+        let upscaler_mode = f32::from_ne_bytes(bytes[80..84].try_into().unwrap());
+        assert_eq!(upscaler_mode, 3.0);
     }
 }

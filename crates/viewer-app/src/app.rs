@@ -17,11 +17,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Context, Pos2, Rect, TextureHandle, Ui};
 use external_bridge::launcher::ExternalAppLauncher;
+#[cfg(feature = "experimental-dynamic-hdr")]
+use external_bridge::platform::ExpDynamicHdrConfig;
 use external_bridge::platform::{
     association_bridge, classify_storage_locality, clipboard_bridge, BitstreamCodec,
-    BitstreamOutputStream, Hdr10StaticMetadata, HdrColorMatrix, HdrColorRange, HdrFrameFormat,
-    HdrOverlayContent, HdrOverlayTooltip, HdrPgsBitmap, HdrPresentParams, HdrTransfer,
-    StorageLocality, WindowsHdrPresenter,
+    BitstreamOutputStream, Hdr10DtmConfig, Hdr10StaticMetadata, HdrColorMatrix, HdrColorRange,
+    HdrFrameFormat, HdrOverlayContent, HdrOverlayTooltip, HdrPgsBitmap, HdrPresentParams,
+    HdrTransfer, HdrUpscalerMode, RtxVsrStatus, StorageLocality, WindowsHdrPresenter,
 };
 use external_bridge::watcher::FileChangeWatcher;
 use media_annotate::FlatPngExporter;
@@ -45,7 +47,7 @@ use viewer_core::command::CommandId;
 use viewer_core::config::{
     default_pictures_dir, load_config, resolve_config_path, resolve_screenshot_dir, save_config,
     AppConfig, ExternalAppPreset, HardwareProfilePref, ScaleFilterMode, ThemeMode,
-    TransparentBgMode, UiLanguage, WheelAction,
+    TransparentBgMode, UiLanguage, VideoUpscalerMode, WheelAction,
 };
 use viewer_core::media::{DecodedVideoFrame, PixelBuffer, SessionId, VideoFrameFormat};
 use viewer_core::traits::{ClipboardBridge, MediaExporter, OsAssociationBridge};
@@ -153,7 +155,7 @@ enum UiMessage {
     ExternalAppExePicked(Option<PathBuf>),
     ScreenshotDirPicked(Option<PathBuf>),
     WatcherFailed(String),
-    ConfigSaved(std::result::Result<AppConfig, String>),
+    ConfigSaved(u64, std::result::Result<AppConfig, String>),
     AssocAction(std::result::Result<(), String>),
     ClipboardAction(std::result::Result<(), String>, ClipboardActionKind),
     ExternalLaunch(std::result::Result<(), String>),
@@ -473,6 +475,7 @@ struct SettingsDraft {
     auto_check_updates: bool,
     show_full_filename: bool,
     advanced_video_player: bool,
+    video_upscaler: VideoUpscalerMode,
     screenshot_dir: String,
     external_apps: Vec<ExternalAppPreset>,
     shortcuts: std::collections::BTreeMap<String, String>,
@@ -494,6 +497,7 @@ impl SettingsDraft {
             auto_check_updates: config.auto_check_updates,
             show_full_filename: config.show_full_filename,
             advanced_video_player: config.advanced_video_player,
+            video_upscaler: config.video_upscaler,
             screenshot_dir: config.screenshot_dir.clone().unwrap_or_default(),
             external_apps: config.external_apps.clone(),
             shortcuts: config.shortcuts.clone(),
@@ -1960,6 +1964,10 @@ impl BitstreamAudioPlayer {
         self.stream.codec().display_name()
     }
 
+    fn is_alive(&self) -> bool {
+        self.stream.is_alive()
+    }
+
     fn set_muted(&self, muted: bool) {
         self.stream.set_muted(muted);
     }
@@ -2007,6 +2015,31 @@ struct StudioViewer {
     last_native_hdr_presented: bool,
     /// True when native HDR10 was paused solely because fullscreen chrome or a popup is open.
     last_hdr_paused_by_chrome_only: bool,
+    /// Delays `hdr_presenter.hide()` until both >=2 frames and >=35ms have elapsed
+    /// after switching to the wgpu fallback (immune to high-polling-rate mouse
+    /// bursts) so wgpu's live video frame is latched by DWM before DirectComposition
+    /// detaches.
+    hdr_hide_delay_frames: u8,
+    hdr_hide_not_before: Option<Instant>,
+    /// Last timestamp when native HDR DirectComposition presentation flipped
+    /// between active and hidden, used to detect rapid HDR/MPO flapping.
+    last_hdr_present_flip_at: Option<Instant>,
+    /// Debounced deadline to reopen WASAPI Exclusive HDMI bitstream audio after
+    /// HDR toggles or rapid fullscreen HDR/MPO transitions.
+    bitstream_hdr_resync_at: Option<Instant>,
+    /// Persisted UI quick-toggle: forces HDR videos to BT.2390 SDR tone-mapping when `true`.
+    hdr_force_sdr: bool,
+    /// Persisted UI quick-toggle: enables NVIDIA RTX Video HDR (SDR→HDR10) on SDR videos.
+    rtx_hdr_enabled: bool,
+    /// Persisted UI quick-toggle: bypasses the configured GPU upscaler (`補正なし`) when `true`.
+    upscaler_bypass: bool,
+    /// Open state of the HDR10 Dynamic Tone Mapping side panel (`Alt+H`).
+    hdr_dtm_panel_open: bool,
+    /// Monotonic generation counter for async config saves so stale `ConfigSaved`
+    /// completions never overwrite newer in-memory UI edits.
+    config_save_generation: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "experimental-dynamic-hdr")]
+    exp_dynamic_hdr: ExpDynamicHdrConfig,
     /// Bottom-bar hover tooltip `(text, anchor_x_logical)` routed to the top
     /// DirectComposition overlay visual while native HDR10 is active.
     hdr_overlay_tooltip: Option<(String, f32)>,
@@ -2122,6 +2155,9 @@ impl StudioViewer {
                 .to_owned(),
         );
         let settings_draft = SettingsDraft::from_config(&state.config);
+        let init_hdr_force_sdr = state.config.hdr_force_sdr;
+        let init_rtx_hdr_enabled = state.config.rtx_hdr_enabled;
+        let init_upscaler_bypass = state.config.upscaler_bypass;
         let mut annotate = AnnotationSessionState::new();
         annotate.style.stroke_width =
             crate::panels::clamp_stroke_width(state.config.default_stroke_width);
@@ -2147,6 +2183,17 @@ impl StudioViewer {
             hdr_presenter: startup.parent_hwnd.and_then(WindowsHdrPresenter::new),
             last_native_hdr_presented: false,
             last_hdr_paused_by_chrome_only: false,
+            hdr_hide_delay_frames: 0,
+            hdr_hide_not_before: None,
+            last_hdr_present_flip_at: None,
+            bitstream_hdr_resync_at: None,
+            hdr_force_sdr: init_hdr_force_sdr,
+            rtx_hdr_enabled: init_rtx_hdr_enabled,
+            upscaler_bypass: init_upscaler_bypass,
+            hdr_dtm_panel_open: false,
+            config_save_generation: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "experimental-dynamic-hdr")]
+            exp_dynamic_hdr: ExpDynamicHdrConfig::default(),
             hdr_overlay_tooltip: None,
             full_res_upgrade_in_flight: None,
             current_storage_locality: StorageLocality::LocalFast,
@@ -2285,6 +2332,36 @@ impl StudioViewer {
         {
             // Playback reached end with loop disabled: stop audio cleanly.
             self.stop_video_audio();
+        }
+        if self.video.clock.is_playing()
+            && self
+                .bitstream_player
+                .as_ref()
+                .is_some_and(|bt| !bt.is_alive())
+        {
+            // WASAPI Exclusive HDMI endpoint invalidated (e.g. DWM/HDR switch):
+            // reopen and re-sync transparently without requiring a manual seek.
+            self.bitstream_hdr_resync_at = None;
+            self.sync_video_audio_from_current_frame();
+        } else if let Some(deadline) = self.bitstream_hdr_resync_at {
+            if !self.video.clock.is_playing() || self.bitstream_player.is_none() {
+                self.bitstream_hdr_resync_at = None;
+            } else if Instant::now() >= deadline {
+                self.bitstream_hdr_resync_at = None;
+                // Force a full WASAPI Exclusive close + reopen so the HDMI audio
+                // driver and AVR re-lock IEC 61937 after fullscreen HDR/MPO
+                // transitions even when `IAudioClient` kept returning `S_OK`.
+                if let Some(mut old_bt) = self.bitstream_player.take() {
+                    old_bt.stop();
+                }
+                self.sync_video_audio_from_current_frame();
+            }
+        }
+    }
+
+    fn schedule_bitstream_hdr_resync(&mut self) {
+        if self.video.clock.is_playing() && self.bitstream_player.is_some() {
+            self.bitstream_hdr_resync_at = Some(Instant::now() + Duration::from_millis(400));
         }
     }
 
@@ -2481,7 +2558,7 @@ impl StudioViewer {
     }
 
     fn sync_video_audio_from_current_frame(&mut self) {
-        if !self.state.config.advanced_video_player || !self.video.active || self.video.loading {
+        if !self.video.active || self.video.loading {
             self.stop_video_audio();
             return;
         }
@@ -2524,18 +2601,25 @@ impl StudioViewer {
         let speed = self.video.clock.speed();
         let volume = self.video.volume;
         let muted = self.video.muted;
-        let stereo_downmix = self.state.config.audio_stereo_downmix;
+        let advanced = self.state.config.advanced_video_player;
+        // When advanced mode is OFF, always play clean 2.0ch stereo PCM (never bitstream).
+        let stereo_downmix = !advanced || self.state.config.audio_stereo_downmix;
+        let allow_bitstream = advanced
+            && self.state.config.audio_bitstream_passthrough
+            && !stereo_downmix
+            && (speed - 1.0).abs() < 1e-3;
 
         // Try Windows WASAPI Exclusive IEC 61937 bitstream passthrough when
         // enabled, at 1.0x speed, and the track codec supports bitstream output.
-        if self.state.config.audio_bitstream_passthrough && (speed - 1.0).abs() < 1e-3 {
+        if allow_bitstream {
             if let Some(codec) =
                 BitstreamCodec::from_codec_and_profile(&track.codec, track.profile.as_deref())
             {
                 // Fast path: reuse the already-open WASAPI Exclusive stream on seeks
                 // within the same format (avoids 500–1200 ms HDMI AVR re-handshake).
                 if let Some(bt) = self.bitstream_player.as_mut() {
-                    if bt.matches(codec, track.sample_rate)
+                    if bt.is_alive()
+                        && bt.matches(codec, track.sample_rate)
                         && bt.reseek(
                             ffi_api.clone(),
                             toolchain.clone(),
@@ -2861,6 +2945,39 @@ impl StudioViewer {
                     self.sync_video_audio_from_current_frame();
                 }
             }
+            VideoPanelAction::ToggleVideoHdrOutput => {
+                let (is_hdr_source, is_bt2020_sdr) =
+                    self.stream.as_ref().map_or((false, false), |s| {
+                        let c = s.color_info();
+                        let hdr = matches!(c.transfer, TransferFunc::Pq | TransferFunc::Hlg);
+                        (hdr, !hdr && c.matrix == ColorMatrix::Bt2020)
+                    });
+                if is_hdr_source || is_bt2020_sdr {
+                    self.hdr_force_sdr = !self.hdr_force_sdr;
+                    self.state.config.hdr_force_sdr = self.hdr_force_sdr;
+                } else {
+                    self.rtx_hdr_enabled = !self.rtx_hdr_enabled;
+                    self.state.config.rtx_hdr_enabled = self.rtx_hdr_enabled;
+                }
+                self.schedule_bitstream_hdr_resync();
+                self.persist_shortcuts_only(ctx);
+                ctx.request_repaint();
+            }
+            VideoPanelAction::ToggleHdrDtmPanel => {
+                self.hdr_dtm_panel_open = !self.hdr_dtm_panel_open;
+                ctx.request_repaint();
+            }
+            VideoPanelAction::ToggleAudioSurround => {
+                self.state.config.audio_stereo_downmix = !self.state.config.audio_stereo_downmix;
+                self.persist_shortcuts_only(ctx);
+                self.sync_video_audio_from_current_frame();
+            }
+            VideoPanelAction::ToggleVideoUpscaler => {
+                self.upscaler_bypass = !self.upscaler_bypass;
+                self.state.config.upscaler_bypass = self.upscaler_bypass;
+                self.persist_shortcuts_only(ctx);
+                ctx.request_repaint();
+            }
             VideoPanelAction::SetScaleFilter(mode) => self.state.config.scale_filter = mode,
             VideoPanelAction::ZoomOut => self.state.set_zoom(self.state.zoom / 1.25),
             VideoPanelAction::ZoomIn => self.state.set_zoom(self.state.zoom * 1.25),
@@ -3113,9 +3230,7 @@ impl StudioViewer {
                             // and folder next/prev navigation).
                             self.video.play(Instant::now());
                             self.request_video_frame(self.video.current_frame);
-                            if self.state.config.advanced_video_player {
-                                self.spawn_media_track_probe(ctx, ui_session, path.clone());
-                            }
+                            self.spawn_media_track_probe(ctx, ui_session, path.clone());
                         }
                         Err(cause) => {
                             self.stream = None;
@@ -3127,21 +3242,22 @@ impl StudioViewer {
                     }
                 }
                 UiMessage::MediaTracksProbed { ui_session, tracks } => {
-                    if ui_session != self.state.current_session
-                        || !self.video.active
-                        || !self.state.config.advanced_video_player
-                    {
+                    if ui_session != self.state.current_session || !self.video.active {
                         continue;
                     }
                     let default_audio = tracks.default_audio_index();
                     let default_sub = tracks.default_subtitle_index();
                     self.media_tracks = tracks;
                     self.selected_audio_track = default_audio;
-                    self.selected_subtitle_track = default_sub;
                     self.live_subtitles = None;
                     self.pgs_cue_cache = None;
-                    if default_sub.is_some() {
-                        self.start_live_subtitle_from_current_frame();
+                    if self.state.config.advanced_video_player {
+                        self.selected_subtitle_track = default_sub;
+                        if default_sub.is_some() {
+                            self.start_live_subtitle_from_current_frame();
+                        }
+                    } else {
+                        self.selected_subtitle_track = None;
                     }
                     self.sync_video_audio_from_current_frame();
                 }
@@ -3443,23 +3559,48 @@ impl StudioViewer {
                         self.settings_draft.screenshot_dir = path.to_string_lossy().into_owned();
                     }
                 }
-                UiMessage::ConfigSaved(result) => match result {
+                UiMessage::ConfigSaved(save_gen, result) => match result {
                     Ok(config) => {
+                        let latest_gen = self
+                            .config_save_generation
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        if save_gen < latest_gen {
+                            continue;
+                        }
                         let prev_adv = self.state.config.advanced_video_player;
                         self.state.config = config;
                         self.state.rebuild_commands_from_config();
                         if !prev_adv && self.state.config.advanced_video_player {
                             if self.video.active && !self.video.loading {
-                                if let Some(path) = self.state.current_path.clone() {
-                                    self.spawn_media_track_probe(
-                                        ctx,
-                                        self.state.current_session,
-                                        path,
-                                    );
+                                if self.media_tracks.audio_tracks.is_empty() {
+                                    if let Some(path) = self.state.current_path.clone() {
+                                        self.spawn_media_track_probe(
+                                            ctx,
+                                            self.state.current_session,
+                                            path,
+                                        );
+                                    }
+                                } else {
+                                    let default_sub = self.media_tracks.default_subtitle_index();
+                                    self.selected_subtitle_track = default_sub;
+                                    if default_sub.is_some() {
+                                        self.start_live_subtitle_from_current_frame();
+                                    }
+                                    self.sync_video_audio_from_current_frame();
                                 }
                             }
                         } else if prev_adv && !self.state.config.advanced_video_player {
-                            self.clear_advanced_media_state();
+                            // Keep default audio playing in 2.0ch stereo PCM while disabling
+                            // subtitles, HDR passthrough, bitstream, and upscaling.
+                            self.hdr_force_sdr = false;
+                            self.upscaler_bypass = false;
+                            self.selected_subtitle_track = None;
+                            if let Some(mut sub) = self.live_subtitles.take() {
+                                sub.stop();
+                            }
+                            self.pgs_cue_cache = None;
+                            self.selected_audio_track = self.media_tracks.default_audio_index();
+                            self.sync_video_audio_from_current_frame();
                         }
                         self.set_status("Configuration saved.".to_owned());
                     }
@@ -6090,8 +6231,11 @@ impl StudioViewer {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.state.is_fullscreen));
     }
 
-    /// Builds the bottom-bar video HDR/SDR status pill `(label, tooltip, accent)`.
-    fn build_video_status_badge(&mut self) -> Option<(String, String, bool)> {
+    /// Builds the bottom-bar video HDR/SDR toggle pill `(label, tooltip, accent, clickable)`.
+    fn build_video_status_badge(&mut self) -> Option<(String, String, bool, bool)> {
+        if !self.state.config.advanced_video_player {
+            return None;
+        }
         let color = self.stream.as_ref().map(|s| *s.color_info())?;
         let hdr10_plus_peak = self
             .current_stream_frame
@@ -6109,9 +6253,80 @@ impl StudioViewer {
             } else {
                 "8-bit".to_owned()
             };
+            let display_info = self
+                .hdr_presenter
+                .as_mut()
+                .map(|h| h.query_display_hdr())
+                .unwrap_or_default();
+            if color.matrix == ColorMatrix::Bt2020 {
+                if display_info.hdr_active && !self.hdr_force_sdr {
+                    return Some((
+                        "BT.2020".to_owned(),
+                        format!(
+                            "BT.2020 広色域パススルー出力 ({depth}) · 色域破綻防止のため RTX Video HDR 自動バイパス · クリックで SDR 切替"
+                        ),
+                        true,
+                        true,
+                    ));
+                }
+                if display_info.hdr_active {
+                    return Some((
+                        "SDR 2020".to_owned(),
+                        format!(
+                            "SDR 表示 ({matrix} · {depth} · 手動 OFF) · クリックで BT.2020 広色域パススルーに戻す"
+                        ),
+                        false,
+                        true,
+                    ));
+                }
+                return Some((
+                    "SDR 2020".to_owned(),
+                    format!("SDR 表示 ({matrix} · {depth} · Windows HDR オフ)"),
+                    false,
+                    false,
+                ));
+            }
+            let can_rtx_hdr = display_info.hdr_active
+                && self
+                    .hdr_presenter
+                    .as_ref()
+                    .is_some_and(WindowsHdrPresenter::supports_rtx_video);
+            if can_rtx_hdr && self.rtx_hdr_enabled {
+                let rtx_hdr_running = self
+                    .hdr_presenter
+                    .as_ref()
+                    .is_some_and(WindowsHdrPresenter::rtx_hdr_active)
+                    || self.last_hdr_paused_by_chrome_only;
+                let (label, tip, accent) = if rtx_hdr_running {
+                    (
+                        "RTX HDR",
+                        format!(
+                            "RTX Video HDR 出力 (SDR→HDR10 · {matrix} · {depth} · NVIDIA App 側設定有効時に適用) · クリックで SDR に戻す"
+                        ),
+                        true,
+                    )
+                } else {
+                    (
+                        "RTX HDR",
+                        "RTX Video HDR 待機中 (非対応またはドライバ拒否) · クリックで SDR に戻す"
+                            .to_owned(),
+                        false,
+                    )
+                };
+                return Some((label.to_owned(), tip, accent, true));
+            }
+            if can_rtx_hdr {
+                return Some((
+                    "SDR".to_owned(),
+                    format!("SDR 表示 ({matrix} · {depth}) · クリックで RTX Video HDR 有効化"),
+                    false,
+                    true,
+                ));
+            }
             return Some((
                 "SDR".to_owned(),
                 format!("SDR 表示 ({matrix} · {depth})"),
+                false,
                 false,
             ));
         }
@@ -6121,12 +6336,27 @@ impl StudioViewer {
             .as_mut()
             .map(|h| h.query_display_hdr())
             .unwrap_or_default();
-        let native_active = self.last_native_hdr_presented
-            || (self.last_hdr_paused_by_chrome_only && display_info.hdr_active);
+        let can_toggle_hdr = display_info.hdr_active;
+        let native_active = !self.hdr_force_sdr
+            && (self.last_native_hdr_presented
+                || (self.last_hdr_paused_by_chrome_only && display_info.hdr_active));
 
         if native_active {
-            let label = if hdr10_plus_peak.is_some() {
+            let dtm_cfg = self.state.config.hdr10_dtm;
+            let dtm_stats = self
+                .hdr_presenter
+                .as_ref()
+                .map(WindowsHdrPresenter::hdr10_dtm_stats)
+                .unwrap_or_default();
+            let hdr10_plus_wins =
+                hdr10_plus_peak.is_some() && (!dtm_cfg.enabled || dtm_cfg.respect_hdr10_plus);
+            let dtm_active = !hdr10_plus_wins && (dtm_stats.active || dtm_cfg.enabled);
+            let label = if hdr10_plus_wins {
                 "HDR10+"
+            } else if dtm_active && color.transfer == TransferFunc::Hlg {
+                "HLG DTM"
+            } else if dtm_active {
+                "HDR10 DTM"
             } else if color.transfer == TransferFunc::Hlg {
                 "HLG"
             } else {
@@ -6144,14 +6374,27 @@ impl StudioViewer {
             } else if let Some(static_peak) = color.hdr.and_then(|h| h.effective_peak_nits()) {
                 details.push(format!("ソース {static_peak:.0} nit"));
             }
-            let tip = if details.is_empty() {
+            if dtm_active && dtm_stats.active {
+                details.push(format!(
+                    "DTM APL {:.1} / P99 {:.0} nit",
+                    dtm_stats.scene_apl_nits, dtm_stats.scene_p99_nits
+                ));
+            }
+            let mut tip = if details.is_empty() {
                 format!("ネイティブ {label} 出力")
             } else {
                 format!("ネイティブ {label} 出力 ({})", details.join(" / "))
             };
-            Some((label.to_owned(), tip, true))
+            if can_toggle_hdr {
+                tip.push_str(" · 左クリックで SDR 切替 / 右クリック・Alt+H で DTM 調整");
+            } else {
+                tip.push_str(" · Alt+H で DTM 調整");
+            }
+            Some((label.to_owned(), tip, true, can_toggle_hdr))
         } else {
-            let tip = if !display_info.hdr_active {
+            let tip = if self.hdr_force_sdr && display_info.hdr_active {
+                "SDR 変換表示 (手動 OFF) · クリックで HDR 出力に戻す"
+            } else if !display_info.hdr_active {
                 #[cfg(windows)]
                 {
                     "SDR 変換表示 (Windows HDR オフ)"
@@ -6163,12 +6406,15 @@ impl StudioViewer {
             } else {
                 "SDR 変換表示 (オーバーレイ表示中)"
             };
-            Some(("HDR→SDR".to_owned(), tip.to_owned(), false))
+            Some(("HDR→SDR".to_owned(), tip.to_owned(), false, can_toggle_hdr))
         }
     }
 
-    /// Builds the bottom-bar audio format status pill `(label, tooltip, accent)`.
-    fn build_audio_status_badge(&self) -> Option<(String, String, bool)> {
+    /// Builds the bottom-bar audio format toggle pill `(label, tooltip, accent, clickable)`.
+    fn build_audio_status_badge(&self) -> Option<(String, String, bool, bool)> {
+        if !self.state.config.advanced_video_player {
+            return None;
+        }
         let active_track = self
             .selected_audio_track
             .and_then(|idx| self.media_tracks.audio_tracks.get(idx));
@@ -6229,20 +6475,32 @@ impl StudioViewer {
                 } else {
                     format!("{full} ({ch})")
                 };
-                (short, format!("ビットストリーム出力: {detail}"))
+                (
+                    short,
+                    format!("ビットストリーム出力: {detail} · クリックで 2.0ch 切替"),
+                )
             } else {
                 (
                     compact_name(bt_label),
-                    format!("ビットストリーム出力: {bt_label}"),
+                    format!("ビットストリーム出力: {bt_label} · クリックで 2.0ch 切替"),
                 )
             };
-            return Some((short, tip, true));
+            return Some((short, tip, true, true));
         }
 
         let track = active_track?;
+        let is_surround = track.channels > 2;
         let full = track.format_badge();
-        let short = compact_name(&full);
         let ch = track.channel_label();
+        if is_surround && self.state.config.audio_stereo_downmix {
+            return Some((
+                "2.0ch".to_owned(),
+                format!("2.0ch ステレオ変換中 ({full}) · クリックでサラウンド出力に戻す"),
+                false,
+                true,
+            ));
+        }
+        let short = compact_name(&full);
         let mut tip = if ch.is_empty() {
             format!("PCM 出力: {full}")
         } else {
@@ -6255,7 +6513,85 @@ impl StudioViewer {
         {
             tip.push_str(&format!(" · {}ch / {} Hz", spec.channels, spec.sample_rate));
         }
-        Some((short, tip, false))
+        if is_surround {
+            tip.push_str(" · クリックで 2.0ch 切替");
+        }
+        Some((short, tip, is_surround, is_surround))
+    }
+
+    /// Builds the bottom-bar GPU upscaler toggle pill `(label, tooltip, accent, clickable)`.
+    fn build_upscaler_status_badge(&self) -> Option<(String, String, bool, bool)> {
+        if !self.state.config.advanced_video_player {
+            return None;
+        }
+        let mode = self.state.config.video_upscaler;
+        if mode == VideoUpscalerMode::Off {
+            return None;
+        }
+        let vsr_status = self
+            .hdr_presenter
+            .as_ref()
+            .map_or(RtxVsrStatus::Standby, WindowsHdrPresenter::rtx_vsr_status);
+        let vsr_running = !self.upscaler_bypass && vsr_status == RtxVsrStatus::Active;
+        let (label, mode_desc) = match mode {
+            VideoUpscalerMode::Off => return None,
+            VideoUpscalerMode::Cas => ("CAS", "CAS".to_owned()),
+            VideoUpscalerMode::Fsr => ("FSR", "FSR".to_owned()),
+            VideoUpscalerMode::Anime4k => ("Anime4K", "Anime4K".to_owned()),
+            VideoUpscalerMode::RtxVsr => {
+                if self.upscaler_bypass {
+                    ("VSR", "RTX VSR".to_owned())
+                } else if vsr_running {
+                    ("VSR", "RTX VSR (NVIDIA dGPU 動作中)".to_owned())
+                } else {
+                    let reason = match vsr_status {
+                        RtxVsrStatus::NotUpscaling => {
+                            "表示サイズが元解像度以下 → FSR 代替".to_owned()
+                        }
+                        RtxVsrStatus::SourceTooLarge => "元解像度が 1440p 超 → FSR 代替".to_owned(),
+                        RtxVsrStatus::NoNvidiaGpu => "NVIDIA GPU 未検出 → FSR 代替".to_owned(),
+                        RtxVsrStatus::DriverRejected(hr) => {
+                            format!("ドライバ拡張拒否 (0x{:08X}) → FSR 代替", hr as u32)
+                        }
+                        RtxVsrStatus::StepFailed(step) => {
+                            format!("VSR 初期化失敗 ({step}) → FSR 代替")
+                        }
+                        RtxVsrStatus::VideoProcessorFailed => "D3D11 VP 失敗 → FSR 代替".to_owned(),
+                        RtxVsrStatus::Standby | RtxVsrStatus::Active => "FSR 代替".to_owned(),
+                    };
+                    ("VSR·FSR", format!("RTX VSR ({reason})"))
+                }
+            }
+        };
+        let rtx_hdr_active_now = self
+            .hdr_presenter
+            .as_ref()
+            .is_some_and(WindowsHdrPresenter::rtx_hdr_active);
+        if !self.upscaler_bypass && rtx_hdr_active_now && mode != VideoUpscalerMode::RtxVsr {
+            return Some((
+                label.to_owned(),
+                format!(
+                    "超解像: {mode_desc} (RTX Video HDR 優先のため一時バイパス · RTX VSR なら併用可) · クリックで補正なしに切替"
+                ),
+                false,
+                true,
+            ));
+        }
+        if self.upscaler_bypass {
+            Some((
+                label.to_owned(),
+                format!("超解像: 補正なし ({mode_desc} 待機) · クリックで有効化"),
+                false,
+                true,
+            ))
+        } else {
+            Some((
+                label.to_owned(),
+                format!("超解像: {mode_desc} · クリックで補正なしに切替"),
+                true,
+                true,
+            ))
+        }
     }
 
     /// Fullscreen chrome is revealed only by an edge hover or by an
@@ -6461,13 +6797,17 @@ impl StudioViewer {
         self.update_modal_open = false;
         let mut config = self.state.config.clone();
         config.skipped_update_version = Some(tag);
+        let save_gen = self
+            .config_save_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         let path = self.config_path.clone();
         let ui_tx = self.ui_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let message = match save_config(&path, &config) {
-                Ok(()) => UiMessage::ConfigSaved(Ok(config)),
-                Err(error) => UiMessage::ConfigSaved(Err(error.to_string())),
+                Ok(()) => UiMessage::ConfigSaved(save_gen, Ok(config)),
+                Err(error) => UiMessage::ConfigSaved(save_gen, Err(error.to_string())),
             };
             notify(&ui_tx, &ctx, message);
         });
@@ -6492,6 +6832,7 @@ impl StudioViewer {
         config.auto_check_updates = self.settings_draft.auto_check_updates;
         config.show_full_filename = self.settings_draft.show_full_filename;
         config.advanced_video_player = self.settings_draft.advanced_video_player;
+        config.video_upscaler = self.settings_draft.video_upscaler;
         let screenshot_trimmed = self.settings_draft.screenshot_dir.trim();
         config.screenshot_dir = if screenshot_trimmed.is_empty() {
             None
@@ -6500,13 +6841,17 @@ impl StudioViewer {
         };
         config.external_apps = self.settings_draft.external_apps.clone();
         config.shortcuts = self.settings_draft.shortcuts.clone();
+        let save_gen = self
+            .config_save_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         let path = self.config_path.clone();
         let ui_tx = self.ui_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let message = match save_config(&path, &config) {
-                Ok(()) => UiMessage::ConfigSaved(Ok(config)),
-                Err(error) => UiMessage::ConfigSaved(Err(error.to_string())),
+                Ok(()) => UiMessage::ConfigSaved(save_gen, Ok(config)),
+                Err(error) => UiMessage::ConfigSaved(save_gen, Err(error.to_string())),
             };
             notify(&ui_tx, &ctx, message);
         });
@@ -6515,13 +6860,17 @@ impl StudioViewer {
 
     fn persist_shortcuts_only(&self, ctx: &Context) {
         let config = self.state.config.clone();
+        let save_gen = self
+            .config_save_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         let path = self.config_path.clone();
         let ui_tx = self.ui_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let message = match save_config(&path, &config) {
-                Ok(()) => UiMessage::ConfigSaved(Ok(config)),
-                Err(error) => UiMessage::ConfigSaved(Err(error.to_string())),
+                Ok(()) => UiMessage::ConfigSaved(save_gen, Ok(config)),
+                Err(error) => UiMessage::ConfigSaved(save_gen, Err(error.to_string())),
             };
             notify(&ui_tx, &ctx, message);
         });
@@ -7810,6 +8159,49 @@ impl StudioViewer {
                             )
                             .wrap(),
                         );
+                        if self.settings_draft.advanced_video_player {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(s.video_upscaler);
+                                let cur_label = match self.settings_draft.video_upscaler {
+                                    VideoUpscalerMode::Off => s.video_upscaler_off,
+                                    VideoUpscalerMode::Cas => s.video_upscaler_cas,
+                                    VideoUpscalerMode::Fsr => s.video_upscaler_fsr,
+                                    VideoUpscalerMode::Anime4k => s.video_upscaler_anime4k,
+                                    VideoUpscalerMode::RtxVsr => s.video_upscaler_rtx_vsr,
+                                };
+                                egui::ComboBox::from_id_salt("settings_video_upscaler")
+                                    .selected_text(cur_label)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.settings_draft.video_upscaler,
+                                            VideoUpscalerMode::Off,
+                                            s.video_upscaler_off,
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.settings_draft.video_upscaler,
+                                            VideoUpscalerMode::Cas,
+                                            s.video_upscaler_cas,
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.settings_draft.video_upscaler,
+                                            VideoUpscalerMode::Fsr,
+                                            s.video_upscaler_fsr,
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.settings_draft.video_upscaler,
+                                            VideoUpscalerMode::Anime4k,
+                                            s.video_upscaler_anime4k,
+                                        );
+                                        #[cfg(windows)]
+                                        ui.selectable_value(
+                                            &mut self.settings_draft.video_upscaler,
+                                            VideoUpscalerMode::RtxVsr,
+                                            s.video_upscaler_rtx_vsr,
+                                        );
+                                    });
+                            });
+                        }
                         ui.add_space(8.0);
                         ui.strong(
                             egui::RichText::new(s.settings_updates).color(tokens.text_primary),
@@ -8751,13 +9143,6 @@ impl StudioViewer {
                     self.state.fit_to_window,
                     ppp,
                 );
-                let pixel_blend = match self.state.config.scale_filter {
-                    ScaleFilterMode::Smooth => 0.0,
-                    ScaleFilterMode::Nearest => 1.0,
-                    ScaleFilterMode::AutoNearestAbove200 => {
-                        canvas::auto_pixel_blend(effective_scale)
-                    }
-                };
                 let color = self
                     .stream
                     .as_ref()
@@ -8765,6 +9150,39 @@ impl StudioViewer {
                     .unwrap_or_else(|| {
                         VideoColorInfo::resolve_for_dimensions(frame.width, frame.height)
                     });
+                let active_upscaler =
+                    if self.state.config.advanced_video_player && !self.upscaler_bypass {
+                        self.state.config.video_upscaler
+                    } else {
+                        VideoUpscalerMode::Off
+                    };
+                let want_rtx_hdr = self.state.config.advanced_video_player
+                    && self.rtx_hdr_enabled
+                    && matches!(color.transfer, TransferFunc::Srgb | TransferFunc::Linear)
+                    && color.matrix != ColorMatrix::Bt2020;
+                #[cfg(feature = "experimental-dynamic-hdr")]
+                let want_exp_dynamic_hdr = self.state.config.advanced_video_player
+                    && self.exp_dynamic_hdr.enabled
+                    && !want_rtx_hdr;
+                #[cfg(not(feature = "experimental-dynamic-hdr"))]
+                let want_exp_dynamic_hdr = false;
+                // Video upscalers (CAS / FSR / Anime4K / RTX VSR) and RTX Video HDR
+                // must not be bypassed by `AutoNearestAbove200` on HiDPI displays;
+                // only explicit `Nearest` mode forces pixel-art blending.
+                let pixel_blend = match self.state.config.scale_filter {
+                    ScaleFilterMode::Smooth => 0.0,
+                    ScaleFilterMode::Nearest => 1.0,
+                    ScaleFilterMode::AutoNearestAbove200 => {
+                        if active_upscaler != VideoUpscalerMode::Off
+                            || want_rtx_hdr
+                            || want_exp_dynamic_hdr
+                        {
+                            0.0
+                        } else {
+                            canvas::auto_pixel_blend(effective_scale)
+                        }
+                    }
+                };
                 let raw_rect = canvas::image_rect(
                     media_viewport,
                     frame.width,
@@ -8778,10 +9196,31 @@ impl StudioViewer {
                     ppp,
                     (frame.width, frame.height),
                 );
-                let hdr_transfer = match color.transfer {
-                    TransferFunc::Pq => Some(HdrTransfer::Pq),
-                    TransferFunc::Hlg => Some(HdrTransfer::Hlg),
-                    _ => None,
+                let hdr_upscaler = match active_upscaler {
+                    VideoUpscalerMode::Off => HdrUpscalerMode::Off,
+                    VideoUpscalerMode::Cas => HdrUpscalerMode::Cas,
+                    VideoUpscalerMode::Fsr => HdrUpscalerMode::Fsr,
+                    VideoUpscalerMode::Anime4k => HdrUpscalerMode::Anime4k,
+                    VideoUpscalerMode::RtxVsr => HdrUpscalerMode::RtxVsr,
+                };
+                // Keep advanced native HDR10, RTX VSR & RTX Video HDR strictly opt-in
+                // under `advanced_video_player`; native HDR never uses RTX Video HDR.
+                let hdr_transfer = if self.state.config.advanced_video_player {
+                    match color.transfer {
+                        TransferFunc::Pq if !self.hdr_force_sdr => Some(HdrTransfer::Pq),
+                        TransferFunc::Hlg if !self.hdr_force_sdr => Some(HdrTransfer::Hlg),
+                        TransferFunc::Srgb | TransferFunc::Linear
+                            if active_upscaler == VideoUpscalerMode::RtxVsr
+                                || want_rtx_hdr
+                                || want_exp_dynamic_hdr
+                                || (color.matrix == ColorMatrix::Bt2020 && !self.hdr_force_sdr) =>
+                        {
+                            Some(HdrTransfer::Sdr)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
                 if !hdr_occluded {
                     if let (Some(transfer), Some(hdr_presenter)) =
@@ -8876,6 +9315,25 @@ impl StudioViewer {
                                     metadata,
                                     hdr10_plus_peak_nits: frame.hdr10_plus_peak_nits(),
                                     pixel_blend,
+                                    effective_scale,
+                                    upscaler: hdr_upscaler,
+                                    rtx_hdr: want_rtx_hdr,
+                                    hdr10_dtm: Hdr10DtmConfig {
+                                        enabled: self.state.config.hdr10_dtm.enabled,
+                                        strength: self.state.config.hdr10_dtm.strength,
+                                        midtone_lift: self.state.config.hdr10_dtm.midtone_lift,
+                                        shadow_tighten: self.state.config.hdr10_dtm.shadow_tighten,
+                                        display_max_override_nits: self
+                                            .state
+                                            .config
+                                            .hdr10_dtm
+                                            .display_max_override_nits,
+                                        respect_hdr10_plus: self
+                                            .state
+                                            .config
+                                            .hdr10_dtm
+                                            .respect_hdr10_plus,
+                                    },
                                     dpi_scale: ppp,
                                     overlay: HdrOverlayContent {
                                         subtitle_lines: &sub_refs,
@@ -8885,6 +9343,8 @@ impl StudioViewer {
                                         tooltip: overlay_tooltip,
                                         dark_mode: ui.visuals().dark_mode,
                                     },
+                                    #[cfg(feature = "experimental-dynamic-hdr")]
+                                    exp_dynamic_hdr: self.exp_dynamic_hdr,
                                 };
                                 presented_native_hdr = hdr_presenter.present(params);
                             }
@@ -8900,6 +9360,7 @@ impl StudioViewer {
                         bg_viewport,
                         pixel_blend,
                         effective_scale,
+                        active_upscaler,
                     );
                 }
                 // No egui RGBA textures are needed while rendering via NV12/HDR shader.
@@ -8914,12 +9375,41 @@ impl StudioViewer {
             false
         };
 
+        if self.last_native_hdr_presented != presented_native_hdr {
+            let now = Instant::now();
+            if self
+                .last_hdr_present_flip_at
+                .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(2500))
+            {
+                self.schedule_bitstream_hdr_resync();
+            }
+            self.last_hdr_present_flip_at = Some(now);
+        }
         self.last_native_hdr_presented = presented_native_hdr;
         self.last_hdr_paused_by_chrome_only = !hdr_hard_occluded && hdr_soft_occluded;
-        if !presented_native_hdr {
-            if let Some(hdr) = self.hdr_presenter.as_mut() {
-                if self.current_stream_frame.is_none() {
-                    hdr.release_resources();
+        if presented_native_hdr {
+            self.hdr_hide_delay_frames = 2;
+            self.hdr_hide_not_before = None;
+        } else if let Some(hdr) = self.hdr_presenter.as_mut() {
+            if self.current_stream_frame.is_none() {
+                self.hdr_hide_delay_frames = 0;
+                self.hdr_hide_not_before = None;
+                hdr.release_resources();
+            } else {
+                let now = Instant::now();
+                let deadline = *self
+                    .hdr_hide_not_before
+                    .get_or_insert_with(|| now + Duration::from_millis(35));
+                if self.hdr_hide_delay_frames > 0 || now < deadline {
+                    // Wait for both >=2 frames AND >=35ms (at least 2 VBlanks)
+                    // so high-polling-rate mouse events cannot detach DirectComposition
+                    // before wgpu's fallback frame is latched by DWM.
+                    self.hdr_hide_delay_frames = self.hdr_hide_delay_frames.saturating_sub(1);
+                    if let Some(rem) = deadline.checked_duration_since(now) {
+                        ctx.request_repaint_after(rem.min(Duration::from_millis(16)));
+                    } else {
+                        ctx.request_repaint();
+                    }
                 } else {
                     hdr.hide();
                 }
@@ -10318,6 +10808,12 @@ impl StudioViewer {
                         .unwrap_or_else(|| {
                             VideoColorInfo::resolve_for_dimensions(frame.width, frame.height)
                         });
+                    let active_upscaler =
+                        if self.state.config.advanced_video_player && !self.upscaler_bypass {
+                            self.state.config.video_upscaler
+                        } else {
+                            VideoUpscalerMode::Off
+                        };
                     crate::video_wgpu::paint_nv12_frame_in_slot(
                         ui.painter(),
                         0,
@@ -10327,6 +10823,7 @@ impl StudioViewer {
                         clip_rect,
                         pixel_blend,
                         effective_scale,
+                        active_upscaler,
                     );
                     return;
                 }
@@ -10530,6 +11027,12 @@ impl StudioViewer {
                         .unwrap_or_else(|| {
                             VideoColorInfo::resolve_for_dimensions(frame.width, frame.height)
                         });
+                    let active_upscaler =
+                        if self.state.config.advanced_video_player && !self.upscaler_bypass {
+                            self.state.config.video_upscaler
+                        } else {
+                            VideoUpscalerMode::Off
+                        };
                     crate::video_wgpu::paint_nv12_frame_in_slot(
                         ui.painter(),
                         slot.slot_id,
@@ -10539,6 +11042,7 @@ impl StudioViewer {
                         clip_rect,
                         pixel_blend,
                         effective_scale,
+                        active_upscaler,
                     );
                     return;
                 }
@@ -10855,9 +11359,409 @@ impl eframe::App for StudioViewer {
                 self.handle_layer_action(ctx, action);
             }
         }
+        {
+            let (toggle_panel, toggle_enable) = ctx.input(|i| {
+                let alt_h = i.modifiers.alt && !i.modifiers.ctrl && i.key_pressed(egui::Key::H);
+                (alt_h && !i.modifiers.shift, alt_h && i.modifiers.shift)
+            });
+            if toggle_panel {
+                self.hdr_dtm_panel_open = !self.hdr_dtm_panel_open;
+            }
+            if toggle_enable {
+                let is_sdr_video = self.stream.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.color_info().transfer,
+                        TransferFunc::Srgb | TransferFunc::Linear
+                    )
+                });
+                #[cfg(feature = "experimental-dynamic-hdr")]
+                if is_sdr_video {
+                    self.exp_dynamic_hdr.enabled = !self.exp_dynamic_hdr.enabled;
+                } else {
+                    self.state.config.hdr10_dtm.enabled = !self.state.config.hdr10_dtm.enabled;
+                    self.persist_shortcuts_only(ctx);
+                }
+                #[cfg(not(feature = "experimental-dynamic-hdr"))]
+                {
+                    let _ = is_sdr_video;
+                    self.state.config.hdr10_dtm.enabled = !self.state.config.hdr10_dtm.enabled;
+                    self.persist_shortcuts_only(ctx);
+                }
+            }
+            if self.hdr_dtm_panel_open {
+                let dtm_stats = self
+                    .hdr_presenter
+                    .as_ref()
+                    .map(WindowsHdrPresenter::hdr10_dtm_stats)
+                    .unwrap_or_default();
+                let mut dtm_persist = false;
+                #[cfg(feature = "experimental-dynamic-hdr")]
+                let (exp_stats, ai_status) = (
+                    self.hdr_presenter
+                        .as_ref()
+                        .map(|h| h.exp_dynamic_hdr_stats())
+                        .unwrap_or_default(),
+                    self.hdr_presenter
+                        .as_ref()
+                        .map(|h| h.exp_ai_hdr_status())
+                        .unwrap_or_default(),
+                );
+                #[cfg(feature = "experimental-dynamic-hdr")]
+                let mut pick_ai_model = false;
+                #[cfg(feature = "experimental-dynamic-hdr")]
+                let mut unload_ai_model = false;
+                let dtm_resp = egui::SidePanel::right("hdr_dtm_panel")
+                    .resizable(false)
+                    .default_width(288.0)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.heading("HDR10 Dynamic Tone Mapping");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        self.hdr_dtm_panel_open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new("Alt+H: パネル / Alt+Shift+H: ON-OFF切替")
+                                .small()
+                                .color(tokens.text_muted),
+                        );
+                        ui.separator();
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            if ui
+                                .checkbox(
+                                    &mut self.state.config.hdr10_dtm.enabled,
+                                    "HDR10 / HLG DTM を有効化",
+                                )
+                                .changed()
+                            {
+                                dtm_persist = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.state.config.hdr10_dtm.respect_hdr10_plus,
+                                    "HDR10+ 動的メタデータを優先",
+                                )
+                                .changed()
+                            {
+                                dtm_persist = true;
+                            }
+                            ui.add_space(4.0);
+                            ui.group(|ui| {
+                                if dtm_stats.active {
+                                    let status_text = if dtm_stats.scene_cut_detected {
+                                        "状態: 稼働中 (シーンカット検出)"
+                                    } else {
+                                        "状態: 稼働中 (4K HLSL)"
+                                    };
+                                    ui.colored_label(tokens.accent, status_text);
+                                    ui.label(format!(
+                                        "Scene APL: {:.1} nit  |  P99: {:.0} nit",
+                                        dtm_stats.scene_apl_nits, dtm_stats.scene_p99_nits
+                                    ));
+                                    ui.label(format!(
+                                        "Scene Peak: {:.0} nit",
+                                        dtm_stats.scene_peak_nits
+                                    ));
+                                    ui.label(format!(
+                                        "Target → Display: {:.0} → {:.0} nit",
+                                        dtm_stats.effective_target_peak_nits,
+                                        dtm_stats.effective_display_max_nits
+                                    ));
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "状態: 待機中 (HDR10 / HLG 再生時に適用)",
+                                        )
+                                        .color(tokens.text_muted),
+                                    );
+                                    if dtm_stats.effective_display_max_nits > 0.0 {
+                                        ui.label(format!(
+                                            "Display Max: {:.0} nit",
+                                            dtm_stats.effective_display_max_nits
+                                        ));
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Cinema (標準)").clicked() {
+                                    self.state.config.hdr10_dtm.strength = 0.70;
+                                    self.state.config.hdr10_dtm.midtone_lift = 0.0;
+                                    self.state.config.hdr10_dtm.shadow_tighten = 0.0;
+                                    dtm_persist = true;
+                                }
+                                if ui.button("Reference (控えめ)").clicked() {
+                                    self.state.config.hdr10_dtm.strength = 0.45;
+                                    self.state.config.hdr10_dtm.midtone_lift = 0.0;
+                                    self.state.config.hdr10_dtm.shadow_tighten = 0.0;
+                                    dtm_persist = true;
+                                }
+                                if ui.button("Bright Room").clicked() {
+                                    self.state.config.hdr10_dtm.strength = 0.80;
+                                    self.state.config.hdr10_dtm.midtone_lift = 0.50;
+                                    self.state.config.hdr10_dtm.shadow_tighten = 0.15;
+                                    dtm_persist = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                            let s1 = ui.add(
+                                egui::Slider::new(
+                                    &mut self.state.config.hdr10_dtm.strength,
+                                    0.0..=1.0,
+                                )
+                                .text("適用度 (Strength)"),
+                            );
+                            let s2 = ui.add(
+                                egui::Slider::new(
+                                    &mut self.state.config.hdr10_dtm.midtone_lift,
+                                    0.0..=1.0,
+                                )
+                                .text("中間調リフト (APL連動)"),
+                            );
+                            let s3 = ui.add(
+                                egui::Slider::new(
+                                    &mut self.state.config.hdr10_dtm.shadow_tighten,
+                                    0.0..=1.0,
+                                )
+                                .text("暗部締まり (<10nit保護)"),
+                            );
+                            let s4 = ui.add(
+                                egui::Slider::new(
+                                    &mut self.state.config.hdr10_dtm.display_max_override_nits,
+                                    0.0..=4000.0,
+                                )
+                                .step_by(50.0)
+                                .text("表示ピーク上限 (0=自動)"),
+                            );
+                            for resp in [s1, s2, s3, s4] {
+                                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                    dtm_persist = true;
+                                }
+                            }
+
+                            #[cfg(feature = "experimental-dynamic-hdr")]
+                            {
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.strong("Dynamic HDR (Exp / SDR→HDR)");
+                                ui.checkbox(
+                                    &mut self.exp_dynamic_hdr.enabled,
+                                    "実験的 SDR→HDR を有効化",
+                                );
+                                ui.add_space(4.0);
+                                ui.group(|ui| {
+                                    ui.strong("AI SDR→HDR (ONNX / CUDA)");
+                                    ui.horizontal(|ui| {
+                                        if ui.button("ONNXモデルを選択...").clicked() {
+                                            pick_ai_model = true;
+                                        }
+                                        if (ai_status.ready
+                                            || ai_status.loading
+                                            || !ai_status.model_name.is_empty())
+                                            && ui.button("解除").clicked()
+                                        {
+                                            unload_ai_model = true;
+                                        }
+                                    });
+                                    if ai_status.loading {
+                                        ui.label(format!("読込中: {}...", ai_status.model_name));
+                                    } else if ai_status.ready {
+                                        ui.label(format!(
+                                            "稼働中: {} [{}]",
+                                            ai_status.model_name, ai_status.backend
+                                        ));
+                                        ui.label(format!(
+                                            "推論: {:.1} ms  |  Map: {}x{}",
+                                            ai_status.infer_ms,
+                                            ai_status.map_dims.0,
+                                            ai_status.map_dims.1
+                                        ));
+                                    } else {
+                                        ui.label("未選択 (シェーダ単体フォールバック)");
+                                    }
+                                    if let Some(ref err) = ai_status.error {
+                                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                                    }
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.exp_dynamic_hdr.ai_strength,
+                                            0.0..=1.8,
+                                        )
+                                        .text("AI ハイライト伸び"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.exp_dynamic_hdr.ai_shadow_tighten,
+                                            0.0..=1.0,
+                                        )
+                                        .text("AI 暗部引き締め (0=元維持)"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.exp_dynamic_hdr.ai_color_blend,
+                                            0.0..=1.0,
+                                        )
+                                        .text("AI色ブレンド (0=色相維持)"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(
+                                            &mut self.exp_dynamic_hdr.ai_infer_width,
+                                            256..=1920,
+                                        )
+                                        .step_by(64.0)
+                                        .text("AI推論幅 (px)"),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.group(|ui| {
+                                    ui.label(format!(
+                                        "Scene Peak (99.9%): {:.0} nit",
+                                        exp_stats.scene_peak_nits
+                                    ));
+                                    ui.label(format!(
+                                        "Scene APL: {:.1} nit",
+                                        exp_stats.scene_apl_nits
+                                    ));
+                                    ui.label(format!(
+                                        "Display Max: {:.0} nit  |  Headroom: {:.2}x",
+                                        exp_stats.effective_display_max_nits,
+                                        exp_stats.effective_headroom
+                                    ));
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Anime HDR").clicked() {
+                                        let en = self.exp_dynamic_hdr.enabled;
+                                        self.exp_dynamic_hdr = ExpDynamicHdrConfig {
+                                            enabled: en,
+                                            ..Default::default()
+                                        };
+                                    }
+                                    if ui.button("Punchy").clicked() {
+                                        self.exp_dynamic_hdr.paper_white_knee_nits = 180.0;
+                                        self.exp_dynamic_hdr.highlight_boost = 1.50;
+                                        self.exp_dynamic_hdr.illum_boost = 1.15;
+                                        self.exp_dynamic_hdr.paper_suppress = 0.25;
+                                        self.exp_dynamic_hdr.shadow_tighten = 0.26;
+                                        self.exp_dynamic_hdr.max_headroom_cap = 5.0;
+                                        self.exp_dynamic_hdr.boost_curve_power = 1.05;
+                                    }
+                                    if ui.button("Paper Safe").clicked() {
+                                        self.exp_dynamic_hdr.paper_white_knee_nits = 180.0;
+                                        self.exp_dynamic_hdr.paper_suppress = 0.85;
+                                        self.exp_dynamic_hdr.illum_boost = 0.45;
+                                        self.exp_dynamic_hdr.highlight_boost = 1.15;
+                                        self.exp_dynamic_hdr.shadow_tighten = 0.14;
+                                        self.exp_dynamic_hdr.max_headroom_cap = 3.2;
+                                        self.exp_dynamic_hdr.boost_curve_power = 1.5;
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.exp_dynamic_hdr.display_max_override_nits,
+                                        0.0..=2000.0,
+                                    )
+                                    .step_by(50.0)
+                                    .text("Peak目標 (0=自動)"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.exp_dynamic_hdr.paper_white_knee_nits,
+                                        100.0..=300.0,
+                                    )
+                                    .step_by(5.0)
+                                    .text("Paper White Knee"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.exp_dynamic_hdr.highlight_boost,
+                                        0.0..=2.0,
+                                    )
+                                    .text("光源・鏡面ブースト"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.exp_dynamic_hdr.illum_boost,
+                                        0.0..=1.5,
+                                    )
+                                    .text("強照度エリア伸び"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.exp_dynamic_hdr.paper_suppress,
+                                        0.0..=1.0,
+                                    )
+                                    .text("紙の白ブレーキ"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.exp_dynamic_hdr.shadow_tighten,
+                                        0.0..=0.45,
+                                    )
+                                    .text("暗部引き締め"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.exp_dynamic_hdr.sdr_gamma,
+                                        1.80..=2.60,
+                                    )
+                                    .step_by(0.05)
+                                    .text("SDR ガンマ (2.2=標準)"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.exp_dynamic_hdr.max_headroom_cap,
+                                        1.0..=6.0,
+                                    )
+                                    .text("最大倍率上限"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(
+                                        &mut self.exp_dynamic_hdr.boost_curve_power,
+                                        0.5..=3.0,
+                                    )
+                                    .text("ハイライト集中度(p)"),
+                                );
+                            }
+                        });
+                    });
+                right_reserve += dtm_resp.response.rect.width();
+                if dtm_persist {
+                    self.persist_shortcuts_only(ctx);
+                }
+                #[cfg(feature = "experimental-dynamic-hdr")]
+                if pick_ai_model {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("ONNX Model", &["onnx"])
+                        .pick_file()
+                    {
+                        if let Some(h) = self.hdr_presenter.as_mut() {
+                            h.load_exp_ai_model(&path);
+                        }
+                        self.exp_dynamic_hdr.enabled = true;
+                    }
+                }
+                #[cfg(feature = "experimental-dynamic-hdr")]
+                if unload_ai_model {
+                    if let Some(h) = self.hdr_presenter.as_mut() {
+                        h.unload_exp_ai_model();
+                    }
+                }
+            }
+        }
         let mut fs_top_edge = 0.0_f32;
         let mut fs_bottom_edge = 0.0_f32;
         let mut scrub_hover: Option<ScrubHover> = None;
+        // Always clear `pointer_over_chrome` each frame after `update_fullscreen_chrome`
+        // so hiding fullscreen chrome right after hovering a bar never leaves
+        // `pointer_blocked` stuck at `true` on the canvas.
+        self.pointer_over_chrome = false;
         if !fullscreen || self.fullscreen_chrome_visible {
             let (top_y, _left_w, right_w) = self.show_chrome(ctx, &tokens, right_reserve);
             fs_top_edge = top_y;
@@ -10879,7 +11783,9 @@ impl eframe::App for StudioViewer {
                     // If opening the inspector made the current window narrower
                     // than required_min_w, expand the window once to fit cleanly.
                     let screen = ctx.screen_rect();
-                    if inspector_open && screen.width() + 2.0 < required_min_w {
+                    if (inspector_open || self.hdr_dtm_panel_open)
+                        && screen.width() + 2.0 < required_min_w
+                    {
                         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
                             required_min_w,
                             screen.height().max(400.0),
@@ -10935,6 +11841,7 @@ impl eframe::App for StudioViewer {
                     .collect();
                 let video_badge_owned = self.build_video_status_badge();
                 let audio_badge_owned = self.build_audio_status_badge();
+                let upscaler_badge_owned = self.build_upscaler_status_badge();
                 let data = crate::panels::BottomBarData {
                     video_active: true,
                     video_loading: self.video.loading,
@@ -10954,18 +11861,28 @@ impl eframe::App for StudioViewer {
                         .map(VideoAudioPlayer::device_spec),
                     subtitle_tracks: &self.media_tracks.subtitle_tracks,
                     selected_subtitle_track: self.selected_subtitle_track,
-                    video_status_badge: video_badge_owned.as_ref().map(|(l, t, a)| {
+                    video_status_badge: video_badge_owned.as_ref().map(|(l, t, a, c)| {
                         crate::panels::StatusBadge {
                             label: l.as_str(),
                             tooltip: t.as_str(),
                             accent: *a,
+                            clickable: *c,
                         }
                     }),
-                    audio_status_badge: audio_badge_owned.as_ref().map(|(l, t, a)| {
+                    audio_status_badge: audio_badge_owned.as_ref().map(|(l, t, a, c)| {
                         crate::panels::StatusBadge {
                             label: l.as_str(),
                             tooltip: t.as_str(),
                             accent: *a,
+                            clickable: *c,
+                        }
+                    }),
+                    upscaler_status_badge: upscaler_badge_owned.as_ref().map(|(l, t, a, c)| {
+                        crate::panels::StatusBadge {
+                            label: l.as_str(),
+                            tooltip: t.as_str(),
+                            accent: *a,
+                            clickable: *c,
                         }
                     }),
                     native_hdr_active: self.last_native_hdr_presented,
@@ -10994,6 +11911,12 @@ impl eframe::App for StudioViewer {
             } else if self.hdr_overlay_tooltip.is_some() {
                 self.hdr_overlay_tooltip = None;
             }
+        } else if self.hdr_overlay_tooltip.is_some() {
+            self.hdr_overlay_tooltip = None;
+        }
+        if self.state.video_scrubbing && !ctx.input(|i| i.pointer.any_down()) {
+            self.state.video_scrubbing = false;
+            self.video.scrubber_dragging = false;
         }
         self.update_scrub_thumbnail(ctx, &tokens, scrub_hover, right_reserve);
         self.show_update_banner(ctx, &tokens, right_reserve, fs_bottom_edge);

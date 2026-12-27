@@ -178,6 +178,7 @@ impl BitstreamByteQueue {
             dst.len().max(self.prebuffer_bytes)
         };
         if guard.len() < required {
+            self.primed.store(false, Ordering::Release);
             dst.fill(0);
             return;
         }
@@ -208,6 +209,7 @@ pub struct BitstreamOutputStream {
     queue: Arc<BitstreamByteQueue>,
     muted: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -252,6 +254,12 @@ impl BitstreamOutputStream {
 
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::Release);
+    }
+
+    /// Returns `false` if the WASAPI Exclusive render thread exited (e.g. HDMI
+    /// endpoint invalidation on mode/surface change) so the caller can reopen it.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     pub fn stop(&mut self) {
@@ -390,11 +398,13 @@ mod win_impl {
         ));
         let muted = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
 
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<()>>(1);
         let queue_bg = Arc::clone(&queue);
         let muted_bg = Arc::clone(&muted);
         let stop_bg = Arc::clone(&stop);
+        let alive_bg = Arc::clone(&alive);
 
         let handle = thread::Builder::new()
             .name("wasapi-iec61937".into())
@@ -411,6 +421,7 @@ mod win_impl {
                         &init_tx,
                     )
                 };
+                alive_bg.store(false, Ordering::Release);
                 if let Err(err) = res {
                     let _ = init_tx.send(Err(err));
                 }
@@ -425,6 +436,7 @@ mod win_impl {
                 queue,
                 muted,
                 stop,
+                alive,
                 handle: Some(handle),
             }),
             Ok(Err(err)) => {
@@ -579,17 +591,34 @@ mod win_impl {
         // Signal caller that Exclusive IEC61937 stream is live!
         let _ = init_tx.send(Ok(()));
 
+        let mut consecutive_timeouts = 0u32;
         while !stop.load(Ordering::Acquire) {
             let wait = WaitForSingleObject(event, 100);
             if stop.load(Ordering::Acquire) {
                 break;
             }
             if wait == WAIT_OBJECT_0 {
-                if let Ok(buf_ptr) = render_client.GetBuffer(buffer_frames) {
-                    let byte_len = (buffer_frames as usize) * block_align;
-                    let dst = std::slice::from_raw_parts_mut(buf_ptr, byte_len);
-                    queue.pop_into(dst, muted.load(Ordering::Acquire));
-                    let _ = render_client.ReleaseBuffer(buffer_frames, 0);
+                consecutive_timeouts = 0;
+                match render_client.GetBuffer(buffer_frames) {
+                    Ok(buf_ptr) => {
+                        let byte_len = (buffer_frames as usize) * block_align;
+                        let dst = std::slice::from_raw_parts_mut(buf_ptr, byte_len);
+                        queue.pop_into(dst, muted.load(Ordering::Acquire));
+                        if render_client.ReleaseBuffer(buffer_frames, 0).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        // Endpoint invalidated (e.g. HDMI audio reset on DWM/HDR switch).
+                        // Exit cleanly so `is_alive()` signals the player to reopen WASAPI.
+                        break;
+                    }
+                }
+            } else {
+                consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                // If WASAPI stops signaling events for >500ms, treat endpoint as stalled.
+                if consecutive_timeouts >= 5 {
+                    break;
                 }
             }
         }

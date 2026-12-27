@@ -42,12 +42,16 @@ use crate::ffmpeg::{configure_hidden_command, FfmpegToolchain};
 use crate::ring_buffer::resolve_budget_bytes;
 
 const NS_PER_SECOND: u64 = 1_000_000_000;
-/// Hard lower bound of the decoded-frame window; upper bound scales per
-/// [`HardwareProfilePref::tuning`] so low-spec machines stay lean while
-/// high-spec machines keep deeper playback/stepping headroom.
+/// Hard lower bound of the decoded-frame window for HD (<= 1080p) streams;
+/// upper bound scales per [`HardwareProfilePref::tuning`].
 const MIN_WINDOW_FRAMES: usize = 8;
-/// Minimum prefetch/keep-behind margin in frames.
+/// Minimum prefetch/keep-behind margin in frames for HD (<= 1080p) streams.
 const MIN_WINDOW_MARGIN: usize = 4;
+/// Leaner lower bound for UHD (> 1080p, e.g. 4K NV12/P010) streams so a
+/// 25 MB/frame 4K 10-bit window stays around ~100 MB instead of ~200 MB
+/// while retaining 2-frame lookahead and 2-frame keep-behind headroom.
+const MIN_WINDOW_FRAMES_UHD: usize = 4;
+const MIN_WINDOW_MARGIN_UHD: usize = 2;
 /// Decoder thread count used for single-frame scrub keyframe previews.
 const SCRUB_DECODE_THREADS: u32 = 2;
 /// Maximum delta (in frames) for a backward move to count as consecutive
@@ -449,9 +453,14 @@ pub(crate) fn compute_window(
     let tuning = profile.tuning();
     let budget = resolve_budget_bytes(profile, None);
     let budgeted = budget / frame_bytes;
-    let upper = tuning.video_max_window_frames.max(MIN_WINDOW_FRAMES);
-    let max_frames = budgeted.clamp(MIN_WINDOW_FRAMES, upper);
-    let margin = (max_frames / 2).max(MIN_WINDOW_MARGIN);
+    let (min_frames, min_margin) = if frame_bytes > HD_FRAME_BYTES {
+        (MIN_WINDOW_FRAMES_UHD, MIN_WINDOW_MARGIN_UHD)
+    } else {
+        (MIN_WINDOW_FRAMES, MIN_WINDOW_MARGIN)
+    };
+    let upper = tuning.video_max_window_frames.max(min_frames);
+    let max_frames = budgeted.clamp(min_frames, upper);
+    let margin = (max_frames / 2).max(min_margin);
     Ok((max_frames, margin))
 }
 
@@ -1109,7 +1118,11 @@ impl StreamingVideoSession {
             loop_prefetching: false,
             window_mode: WindowMode::Forward,
             free_buffers: Vec::new(),
-            max_free_buffers: tuning.video_max_free_buffers,
+            max_free_buffers: if frame_bytes > HD_FRAME_BYTES {
+                tuning.video_max_free_buffers.min(1)
+            } else {
+                tuning.video_max_free_buffers
+            },
             frame_bytes,
             preview_frame: None,
             preview_active: false,
@@ -1239,7 +1252,11 @@ impl StreamingVideoSession {
             loop_prefetching: false,
             window_mode: WindowMode::Forward,
             free_buffers: Vec::new(),
-            max_free_buffers: tuning.video_max_free_buffers,
+            max_free_buffers: if frame_bytes > HD_FRAME_BYTES {
+                tuning.video_max_free_buffers.min(1)
+            } else {
+                tuning.video_max_free_buffers
+            },
             frame_bytes,
             preview_frame: None,
             preview_active: false,
@@ -2838,10 +2855,15 @@ mod tests {
             HardwareProfilePref::Eco.tuning().video_max_window_frames
         );
         assert_eq!(margin, max / 2);
-        // A huge frame size drives the budget below the floor.
+        // A huge (UHD+) frame size drives the budget down to the UHD floor.
         let (max, margin) = compute_window(HardwareProfilePref::Safe, 1 << 30).unwrap();
-        assert_eq!(max, MIN_WINDOW_FRAMES);
-        assert_eq!(margin, MIN_WINDOW_MARGIN);
+        assert_eq!(max, MIN_WINDOW_FRAMES_UHD);
+        assert_eq!(margin, MIN_WINDOW_MARGIN_UHD);
+        // 4K 10-bit P010 (~24.9 MB/frame) stays at the lean UHD floor (4 frames).
+        let p010_4k = 3840 * 2160 * 3;
+        let (max_4k, margin_4k) = compute_window(HardwareProfilePref::Auto, p010_4k).unwrap();
+        assert_eq!(max_4k, MIN_WINDOW_FRAMES_UHD);
+        assert_eq!(margin_4k, MIN_WINDOW_MARGIN_UHD);
         // Zero-size frames are rejected at the boundary.
         assert!(compute_window(HardwareProfilePref::Safe, 0).is_err());
     }

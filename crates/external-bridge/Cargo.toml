@@ -3,11 +3,16 @@ name = "external-bridge"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+experimental-dynamic-hdr = ["dep:ort", "dep:half"]
+
 [dependencies]
 viewer-core = { path = "../viewer-core" }
 notify = "6.1"
 png = "0.17"
 thiserror = "2"
+ort = { version = "=2.0.0-rc.15", optional = true, features = ["cuda", "directml", "half"] }
+half = { version = "2.4", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

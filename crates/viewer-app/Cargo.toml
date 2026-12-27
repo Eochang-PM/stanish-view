@@ -8,6 +8,9 @@ license = "MIT"
 name = "stanish-view"
 path = "src/main.rs"
 
+[features]
+experimental-dynamic-hdr = ["external-bridge/experimental-dynamic-hdr"]
+
 [dependencies]
 viewer-core = { path = "../viewer-core" }
 external-bridge = { path = "../external-bridge" }
