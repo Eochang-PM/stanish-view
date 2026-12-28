@@ -141,7 +141,7 @@ fn detect_folder_mode(dir: &Path, naming: &NamingRules) -> Result<PresetMode> {
         if path.is_file() {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 // If the root folder itself holds flat LO/Genga cel images or root-level
-                // timesheets, classify as LO/Genga even when archive folders like `zOLD` exist.
+                // timesheets, classify as LO/Genga even when archive folders like `old` exist.
                 if has_extension(&path, TIMESHEET_EXTS)
                     && naming.extract_timesheet_page(stem).is_some()
                 {
@@ -214,6 +214,10 @@ fn parse_lo_genga_folder(dir: &Path, preset: &CheckerPreset) -> Result<ParsedCut
             skipped_files.push(path);
             continue;
         };
+        if preset.naming.matches_ignore_pattern(stem) {
+            skipped_files.push(path);
+            continue;
+        }
 
         // 1. Check timesheet pattern first (PSD / PNG / JPG).
         if has_extension(&path, TIMESHEET_EXTS) {
@@ -226,6 +230,37 @@ fn parse_lo_genga_folder(dir: &Path, preset: &CheckerPreset) -> Result<ParsedCut
         // 2. Parse LO/Genga cel / zLO material images.
         if !has_extension(&path, LO_GENGA_IMAGE_EXTS) {
             skipped_files.push(path);
+            continue;
+        }
+
+        // 2a. Optional wildcard BG/LO/BOOK patterns (`bg_patterns`).
+        if preset.naming.matches_bg_pattern(stem) {
+            let num = extract_last_number(stem).unwrap_or(1);
+            let cel_name = stem.to_string();
+            raw_files.push(RawLoGengaFile {
+                path,
+                cel_name,
+                is_zlo: true,
+                stage_char: None,
+                main_num: num,
+                raw_suffix: String::new(),
+                explicit_role_suffix: None,
+            });
+            continue;
+        }
+
+        // 2b. Optional custom cel templates (`cel_patterns`), falling back to built-in parser.
+        if let Some(custom) = preset.naming.match_custom_cel(stem) {
+            let is_zlo = preset.naming.is_bg_prefix(&custom.cel_name);
+            raw_files.push(RawLoGengaFile {
+                path,
+                cel_name: custom.cel_name,
+                is_zlo,
+                stage_char: None,
+                main_num: custom.main_num,
+                raw_suffix: custom.raw_suffix,
+                explicit_role_suffix: custom.explicit_role_suffix,
+            });
             continue;
         }
 
@@ -597,6 +632,10 @@ fn parse_tp_folder(dir: &Path, preset: &CheckerPreset) -> Result<ParsedCut> {
                 skipped_files.push(path);
                 continue;
             };
+            if preset.naming.matches_ignore_pattern(stem) {
+                skipped_files.push(path);
+                continue;
+            }
             match extract_tp_cel_number(stem) {
                 Some(number) => {
                     track.insert_layer(number, CelLayerEntry::new(path, Vec::new(), false));
@@ -645,13 +684,15 @@ fn parse_tp_cel_dir_name(dir_name: &str) -> (String, Option<u32>) {
         let mut chars = right.chars();
         if let Some(prefix) = chars.next() {
             let digits = chars.as_str();
-            if prefix.eq_ignore_ascii_case(&'R')
-                && !left.is_empty()
-                && !digits.is_empty()
-                && digits.chars().all(|c| c.is_ascii_digit())
-            {
-                if let Ok(retake) = digits.parse::<u32>() {
-                    return (left.to_string(), Some(retake));
+            if prefix.eq_ignore_ascii_case(&'R') && !left.is_empty() {
+                if digits.is_empty() {
+                    // Accept bare `_R` (e.g. `A_R`, `B_R`) as retake 1 of cel `A` / `B`.
+                    return (left.to_string(), Some(1));
+                }
+                if digits.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(retake) = digits.parse::<u32>() {
+                        return (left.to_string(), Some(retake));
+                    }
                 }
             }
         }

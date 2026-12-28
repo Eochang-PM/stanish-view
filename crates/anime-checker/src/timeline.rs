@@ -97,6 +97,19 @@ impl XSheetTimeline {
         self.tracks.get_mut(&track_id)?.clear_mark(frame)
     }
 
+    /// Moves an explicit mark on `track_id` from `from_frame` to `to_frame`.
+    /// Returns `true` if a mark existed at `from_frame` and was moved.
+    pub fn move_mark(&mut self, track_id: TrackId, from_frame: u32, to_frame: u32) -> bool {
+        if from_frame == to_frame {
+            return false;
+        }
+        let Some(mark) = self.clear_mark(track_id, from_frame) else {
+            return false;
+        };
+        self.set_mark(track_id, to_frame, mark);
+        true
+    }
+
     /// Resolves the effective cel at `frame` for `track_id` (O(log N) hold lookup).
     pub fn effective_cel(&self, track_id: TrackId, frame: u32) -> Option<&CelNumber> {
         self.tracks.get(&track_id)?.effective_at(frame)
@@ -222,6 +235,18 @@ impl PlaybackClock {
         }
     }
 
+    /// Updates the cut's total playback length (end frame + 1), clamping the
+    /// playhead and any active loop In/Out bounds to stay within `0..total_frames`.
+    pub fn set_total_frames(&mut self, total_frames: u32) {
+        self.total_frames = total_frames.max(1);
+        let max_frame = self.total_frames.saturating_sub(1);
+        self.current_frame = self.current_frame.min(max_frame);
+        if self.loop_in.is_some() || self.loop_out.is_some() {
+            self.set_loop_range(self.loop_in, self.loop_out);
+        }
+        self.accumulated_ns = 0;
+    }
+
     pub fn set_loop_range(&mut self, loop_in: Option<u32>, loop_out: Option<u32>) {
         let max_frame = self.total_frames.saturating_sub(1);
         match (loop_in, loop_out) {
@@ -345,5 +370,30 @@ impl PlaybackClock {
         }
 
         self.current_frame
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_mark_relocates_cel_and_expands_total_frames() {
+        let mut tl = XSheetTimeline::new(24);
+        let tid = TrackId(1);
+        tl.set_mark(tid, 0, CellMark::Cel(CelNumber::plain(1)));
+        tl.set_mark(tid, 6, CellMark::Cel(CelNumber::plain(2)));
+
+        assert!(!tl.move_mark(tid, 6, 6));
+        assert!(!tl.move_mark(tid, 3, 9));
+        assert!(tl.move_mark(tid, 6, 12));
+
+        assert_eq!(tl.tracks[&tid].marks.get(&6), None);
+        assert_eq!(
+            tl.tracks[&tid].marks.get(&12),
+            Some(&CellMark::Cel(CelNumber::plain(2)))
+        );
+        assert_eq!(tl.effective_cel(tid, 11), Some(&CelNumber::plain(1)));
+        assert_eq!(tl.effective_cel(tid, 12), Some(&CelNumber::plain(2)));
     }
 }

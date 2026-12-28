@@ -58,6 +58,15 @@ pub struct PresetMeta {
     pub default_anchor: AnchorMode,
 }
 
+/// Result of matching a filename stem against a custom `{cel}`/`{num}` template pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomCelMatch {
+    pub cel_name: String,
+    pub main_num: u32,
+    pub raw_suffix: String,
+    pub explicit_role_suffix: Option<String>,
+}
+
 /// `[naming]` rules section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamingRules {
@@ -71,31 +80,43 @@ pub struct NamingRules {
     pub tp_timesheet_dir: String,
     /// Subdirectory names ignored in TP mode (e.g. `["pool", "tmp", "trash"]`).
     pub ignore_dirs: Vec<String>,
+    /// Optional ordered custom cel filename templates for external studio formats
+    /// (e.g. `["{*}_{cel}_{num}{role}", "{*}_{cel}{num}{branch}"]`).
+    /// When empty, the built-in studio parser runs unchanged.
+    #[serde(default)]
+    pub cel_patterns: Vec<String>,
+    /// Optional wildcard patterns (`*`, `?`) matching LO / BG / BOOK stems
+    /// (e.g. `["*BG*", "*BOOK*", "*_LO*"]`).
+    #[serde(default)]
+    pub bg_patterns: Vec<String>,
+    /// Optional wildcard + `{page}` timesheet patterns (e.g. `["*sheet*{page}*", "TS_{page}*"]`).
+    #[serde(default)]
+    pub timesheet_patterns: Vec<String>,
+    /// Optional wildcard patterns (`*`, `?`) for ignoring files or folders
+    /// (e.g. `["*_bak*", "*rough*"]`).
+    #[serde(default)]
+    pub ignore_patterns: Vec<String>,
 }
 
 impl Default for NamingRules {
     fn default() -> Self {
         Self {
-            roles: vec![
-                "e".into(),
-                "s".into(),
-                "y".into(),
-                "k".into(),
-                "f".into(),
-                "m".into(),
-            ],
-            bg_prefixes: vec!["zLO".into(), "BG".into()],
+            roles: Vec::new(),
+            bg_prefixes: vec!["BG".into(), "BOOK".into(), "LO".into()],
             timesheet_pattern: r"_ts(?P<page>\d+)".into(),
-            tp_timesheet_dir: "_sheet".into(),
+            tp_timesheet_dir: "ts".into(),
             ignore_dirs: vec![
                 "pool".into(),
                 "old".into(),
-                "zold".into(),
                 "bak".into(),
                 "backup".into(),
                 "tmp".into(),
                 "trash".into(),
             ],
+            cel_patterns: Vec::new(),
+            bg_patterns: Vec::new(),
+            timesheet_patterns: Vec::new(),
+            ignore_patterns: Vec::new(),
         }
     }
 }
@@ -133,22 +154,56 @@ impl NamingRules {
         self.ignore_dirs
             .iter()
             .any(|ignored| ignored.eq_ignore_ascii_case(dir_name))
+            || self.matches_ignore_pattern(dir_name)
     }
 
-    /// Returns `true` if `dir_name` is the TP timesheet folder (`_sheet` by default,
-    /// with legacy `ts` accepted when using the default `_sheet` setting).
+    /// Returns `true` if a file stem or folder name matches any configured `ignore_patterns`.
+    pub fn matches_ignore_pattern(&self, name: &str) -> bool {
+        self.ignore_patterns
+            .iter()
+            .any(|pat| !pat.trim().is_empty() && glob_match_ci(pat.trim(), name))
+    }
+
+    /// Returns `true` if a file stem matches any configured `bg_patterns`.
+    pub fn matches_bg_pattern(&self, stem: &str) -> bool {
+        self.bg_patterns
+            .iter()
+            .any(|pat| !pat.trim().is_empty() && glob_match_ci(pat.trim(), stem))
+    }
+
+    /// Attempts to parse `stem` against configured `cel_patterns` in order.
+    pub fn match_custom_cel(&self, stem: &str) -> Option<CustomCelMatch> {
+        for pat in &self.cel_patterns {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(m) = match_cel_template(trimmed, stem) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if `dir_name` matches the configured TP timesheet folder
+    /// (`ts` by default, or any custom studio folder name such as `sheet`).
     pub fn is_tp_timesheet_dir(&self, dir_name: &str) -> bool {
-        dir_name.eq_ignore_ascii_case(&self.tp_timesheet_dir)
-            || (self.tp_timesheet_dir.eq_ignore_ascii_case("_sheet")
-                && dir_name.eq_ignore_ascii_case("ts"))
+        !self.tp_timesheet_dir.trim().is_empty()
+            && dir_name.eq_ignore_ascii_case(self.tp_timesheet_dir.trim())
     }
 
-    /// Extracts the 1-based timesheet page number from a file stem using `timesheet_pattern`
-    /// without external regex crates.
-    ///
-    /// Supports both literal prefixes (e.g. `"_ts"`) and regex-like capture notation
-    /// (e.g. `"_ts(?P<page>\\d+)"`, `"_ts(\\d+)"`).
+    /// Extracts the 1-based timesheet page number from a file stem using optional
+    /// `timesheet_patterns` first, then falling back to `timesheet_pattern`.
     pub fn extract_timesheet_page(&self, file_stem: &str) -> Option<u32> {
+        for pat in &self.timesheet_patterns {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(page) = extract_timesheet_page_from_template(trimmed, file_stem) {
+                return Some(page);
+            }
+        }
         let prefix = extract_timesheet_prefix(&self.timesheet_pattern);
         if prefix.is_empty() {
             return None;
@@ -172,6 +227,246 @@ impl NamingRules {
         }
         found_page
     }
+}
+
+/// Case-insensitive wildcard matcher supporting `*` (0+ chars) and `?` (1 char).
+pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let t: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PatTok {
+    Wildcard,
+    AnyChar,
+    Cel,
+    Num,
+    Branch,
+    Role,
+    Page,
+    Literal(char),
+}
+
+fn tokenize_template(pattern: &str) -> Vec<PatTok> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if let Some(end_rel) = chars[i + 1..].iter().position(|&c| c == '}') {
+                let end = i + 1 + end_rel;
+                let name: String = chars[i + 1..end].iter().collect();
+                let tok = match name.trim().to_ascii_lowercase().as_str() {
+                    "*" => Some(PatTok::Wildcard),
+                    "cel" => Some(PatTok::Cel),
+                    "num" => Some(PatTok::Num),
+                    "branch" => Some(PatTok::Branch),
+                    "role" => Some(PatTok::Role),
+                    "page" => Some(PatTok::Page),
+                    _ => None,
+                };
+                if let Some(t) = tok {
+                    out.push(t);
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        match chars[i] {
+            '*' => out.push(PatTok::Wildcard),
+            '?' => out.push(PatTok::AnyChar),
+            c => out.push(PatTok::Literal(c)),
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Default)]
+struct TemplateCaptures {
+    cel: Option<String>,
+    num: Option<u32>,
+    branch: Option<String>,
+    role: Option<String>,
+    page: Option<u32>,
+}
+
+fn match_template_rec(
+    tokens: &[PatTok],
+    chars: &[char],
+    pos: usize,
+    caps: &mut TemplateCaptures,
+) -> bool {
+    let Some((&first, rest)) = tokens.split_first() else {
+        return pos == chars.len();
+    };
+    match first {
+        PatTok::Literal(ch) => {
+            pos < chars.len()
+                && chars[pos].eq_ignore_ascii_case(&ch)
+                && match_template_rec(rest, chars, pos + 1, caps)
+        }
+        PatTok::AnyChar => pos < chars.len() && match_template_rec(rest, chars, pos + 1, caps),
+        PatTok::Wildcard => {
+            for next in (pos..=chars.len()).rev() {
+                if match_template_rec(rest, chars, next, caps) {
+                    return true;
+                }
+            }
+            false
+        }
+        PatTok::Cel => {
+            let next_is_num = matches!(rest.first(), Some(PatTok::Num));
+            let mut end = pos;
+            while end < chars.len() {
+                let c = chars[end];
+                let allowed = if next_is_num {
+                    c.is_ascii_alphabetic()
+                } else {
+                    c.is_ascii_alphanumeric()
+                };
+                if !allowed {
+                    break;
+                }
+                end += 1;
+            }
+            for cand_end in (pos + 1..=end).rev() {
+                let prev = caps.cel.clone();
+                caps.cel = Some(chars[pos..cand_end].iter().collect());
+                if match_template_rec(rest, chars, cand_end, caps) {
+                    return true;
+                }
+                caps.cel = prev;
+            }
+            false
+        }
+        PatTok::Num | PatTok::Page => {
+            let mut end = pos;
+            while end < chars.len() && chars[end].is_ascii_digit() {
+                end += 1;
+            }
+            for cand_end in (pos + 1..=end).rev() {
+                let digits: String = chars[pos..cand_end].iter().collect();
+                let Ok(val) = digits.parse::<u32>() else {
+                    continue;
+                };
+                if first == PatTok::Num {
+                    let prev = caps.num;
+                    caps.num = Some(val);
+                    if match_template_rec(rest, chars, cand_end, caps) {
+                        return true;
+                    }
+                    caps.num = prev;
+                } else {
+                    let prev = caps.page;
+                    caps.page = Some(val);
+                    if match_template_rec(rest, chars, cand_end, caps) {
+                        return true;
+                    }
+                    caps.page = prev;
+                }
+            }
+            false
+        }
+        PatTok::Branch | PatTok::Role => {
+            let mut end = pos;
+            while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            for cand_end in (pos..=end).rev() {
+                let val: String = chars[pos..cand_end].iter().collect();
+                let slot = (!val.is_empty()).then_some(val);
+                if first == PatTok::Branch {
+                    let prev = caps.branch.clone();
+                    caps.branch = slot;
+                    if match_template_rec(rest, chars, cand_end, caps) {
+                        return true;
+                    }
+                    caps.branch = prev;
+                } else {
+                    let prev = caps.role.clone();
+                    caps.role = slot;
+                    if match_template_rec(rest, chars, cand_end, caps) {
+                        return true;
+                    }
+                    caps.role = prev;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn match_cel_template(pattern: &str, stem: &str) -> Option<CustomCelMatch> {
+    let tokens = tokenize_template(pattern);
+    let chars: Vec<char> = stem.chars().collect();
+    let mut caps = TemplateCaptures::default();
+    if !match_template_rec(&tokens, &chars, 0, &mut caps) {
+        return None;
+    }
+    let cel_name = caps.cel?.trim_matches('_').to_string();
+    if cel_name.is_empty() {
+        return None;
+    }
+    let main_num = caps.num?;
+    let raw_suffix = caps.branch.unwrap_or_default();
+    let explicit_role_suffix = caps.role;
+    Some(CustomCelMatch {
+        cel_name,
+        main_num,
+        raw_suffix,
+        explicit_role_suffix,
+    })
+}
+
+fn extract_timesheet_page_from_template(pattern: &str, stem: &str) -> Option<u32> {
+    let tokens = tokenize_template(pattern);
+    let chars: Vec<char> = stem.chars().collect();
+    let mut caps = TemplateCaptures::default();
+    if !match_template_rec(&tokens, &chars, 0, &mut caps) {
+        return None;
+    }
+    if let Some(page) = caps.page {
+        return Some(page);
+    }
+    let mut end = chars.len();
+    while end > 0 && !chars[end - 1].is_ascii_digit() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && chars[start - 1].is_ascii_digit() {
+        start -= 1;
+    }
+    if start < end {
+        let digits: String = chars[start..end].iter().collect();
+        if let Ok(page) = digits.parse::<u32>() {
+            return Some(page);
+        }
+    }
+    Some(1)
 }
 
 fn extract_timesheet_prefix(pattern: &str) -> &str {
@@ -417,6 +712,11 @@ impl CheckerPreset {
         ]
     }
 
+    /// Returns `true` if `name` matches one of the built-in presets.
+    pub fn is_builtin_name(name: &str) -> bool {
+        Self::builtins().iter().any(|b| b.preset.name == name)
+    }
+
     /// Validates schema version, normalized coordinates, and environment-independence.
     pub fn validate(&self) -> Result<()> {
         if self.schema_version == 0 || self.schema_version > PRESET_SCHEMA_VERSION {
@@ -597,8 +897,9 @@ impl PresetStore {
                 .collect();
             entries.sort();
             for path in entries {
-                let (preset, _) = CheckerPreset::import_from_file(&path, None)?;
-                by_name.insert(preset.preset.name.clone(), preset);
+                if let Ok((preset, _)) = CheckerPreset::import_from_file(&path, None) {
+                    by_name.insert(preset.preset.name.clone(), preset);
+                }
             }
         }
         Ok(by_name.into_values().collect())
@@ -620,6 +921,57 @@ impl PresetStore {
         let path = self.preset_path_for_name(&preset.preset.name);
         preset.export_to_file(&path, kind)?;
         Ok(path)
+    }
+
+    /// Returns the set of preset names that have a user-saved `.stanish-preset.toml` file on disk.
+    pub fn list_saved_preset_names(&self) -> std::collections::HashSet<String> {
+        let mut names = std::collections::HashSet::new();
+        let Ok(entries) = fs::read_dir(&self.root_dir) else {
+            return names;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_preset_file(&path) {
+                if let Ok((preset, _)) = CheckerPreset::import_from_file(&path, None) {
+                    names.insert(preset.preset.name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Deletes the user-saved `.stanish-preset.toml` file(s) matching `name`.
+    ///
+    /// Built-in presets cannot be permanently removed; if a built-in was overridden on disk,
+    /// deleting its saved file restores the built-in default.
+    /// Returns `Ok(true)` if at least one file was deleted.
+    pub fn delete_preset(&self, name: &str) -> Result<bool> {
+        let mut removed = false;
+        let direct = self.preset_path_for_name(name);
+        if direct.exists() {
+            fs::remove_file(&direct)?;
+            removed = true;
+        }
+        if self.root_dir.exists() {
+            for entry in fs::read_dir(&self.root_dir)?.flatten() {
+                let path = entry.path();
+                if is_preset_file(&path) {
+                    if let Ok((preset, _)) = CheckerPreset::import_from_file(&path, None) {
+                        if preset.preset.name == name {
+                            fs::remove_file(&path)?;
+                            removed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if removed
+            && !CheckerPreset::is_builtin_name(name)
+            && self.last_used_name().ok().flatten().as_deref() == Some(name)
+        {
+            let _ = self.set_last_used(&CheckerPreset::default_lo_genga_6sec().preset.name);
+        }
+        Ok(removed)
     }
 
     /// Imports a TOML preset into the store with explicit duplicate-name conflict handling.

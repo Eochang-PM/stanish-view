@@ -6,28 +6,39 @@
 //! [`XSheetTimeline`], [`PlaybackClock`], [`AsyncCheckerLoader`], and GPU/egui
 //! texture uploads while guaranteeing zero idle repaints when paused and loaded.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use anime_checker::{
-    parse_cut_folder, AnchorMode, AsyncCheckerLoader, BlendMode, CameraFramePreset, CelLayerEntry,
-    CelNumber, CelSet, CheckerPreset, LayerTransform, MissingBaseFallback, ParsedCut,
-    PlaybackClock, PresetExportKind, PresetImportConflict, PresetStore, SheetLayoutPreset,
-    TimesheetLayout, TrackId, WorkStage, XSheetTimeline, ZLayerId, ZloId, ZloItem, ZloPlacement,
-    PRESET_FILE_EXTENSION,
+    build_xdts_document, normalize_relative_path, parse_cut_folder, parse_xdts_file,
+    resolve_relative_path, suggest_xdts_track_mapping, AnchorMode, AsyncCheckerLoader, BlendMode,
+    CameraFramePreset, CelLayerEntry, CelNumber, CelSet, CheckerPreset, CheckerProjectFile,
+    ColumnId, LayerTransform, MissingBaseFallback, NamingRules, ParsedCut, ParsedXdts,
+    PlaybackClock, PresetExportKind, PresetImportConflict, PresetStore, SavedSheetColumn,
+    SavedTrackState, SavedZLayerKey, SavedZloState, SheetColumn, SheetLayoutPreset,
+    TimesheetLayout, TrackId, WorkStage, XSheetTimeline, XdtsDocument, ZLayerId, ZloId, ZloItem,
+    ZloPlacement, PRESET_FILE_EXTENSION, PROJECT_FILE_EXTENSION, PROJECT_SCHEMA_VERSION,
+    XDTS_FILE_EXTENSION,
 };
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use eframe::egui_wgpu::RenderState;
 use viewer_core::config::HardwareTuning;
-use viewer_core::media::{PixelBuffer, SessionId};
+use viewer_core::media::{PixelBuffer, RationalFps, SessionId};
 
 use super::wgpu_compositor::{
     has_checker_gpu_texture, init_checker_renderer, release_checker_gpu_resources,
-    upload_checker_texture, CheckerCanvasView, CheckerLayerDraw,
+    upload_checker_texture, CheckerCanvasView, CheckerLayerDraw, NO_TINT,
 };
 use super::CheckerAction;
+
+/// Opacity multiplier applied to previous/next Onion Skin ghost frames.
+pub const ONION_SKIN_OPACITY_SCALE: f32 = 0.32;
+/// Subtle cool-blue ink tint for the previous Onion Skin frame.
+pub const ONION_SKIN_PREV_TINT: [f32; 4] = [0.20, 0.55, 1.0, 0.90];
+/// Subtle warm-red ink tint for the next Onion Skin frame.
+pub const ONION_SKIN_NEXT_TINT: [f32; 4] = [1.0, 0.30, 0.25, 0.90];
 
 /// Active tab inside the left-docked Anime Checker explorer/guide panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -55,6 +66,142 @@ pub struct PendingPresetConflict {
     pub save_as_draft: String,
 }
 
+/// Modal state when importing an `.xdts` file so the user can confirm or adjust
+/// how each XDTS cell track maps onto the loaded cut's cel tracks.
+#[derive(Debug, Clone)]
+pub struct PendingXdtsImport {
+    pub file_name: String,
+    pub parsed: ParsedXdts,
+    pub selected_table_idx: usize,
+    pub track_mappings: Vec<Option<TrackId>>,
+    pub apply_duration: bool,
+    pub clear_existing: bool,
+}
+
+impl PendingXdtsImport {
+    pub fn rebuild_suggestions(&mut self, cut_tracks: &[(TrackId, String)]) {
+        self.track_mappings = self
+            .parsed
+            .tables
+            .get(self.selected_table_idx)
+            .map(|tt| suggest_xdts_track_mapping(&tt.tracks, cut_tracks))
+            .unwrap_or_default();
+    }
+}
+
+/// Classification category displayed in the Naming Rules Editor live preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamingPreviewKind {
+    CelCustom,
+    Bg,
+    Timesheet,
+    Ignored,
+    StandardFallback,
+}
+
+/// Modal state for editing the active preset's [`NamingRules`] in-app with live preview.
+#[derive(Debug, Clone)]
+pub struct NamingEditorState {
+    pub preset_name: String,
+    pub cel_patterns_text: String,
+    pub bg_patterns_text: String,
+    pub bg_prefixes_text: String,
+    pub roles_text: String,
+    pub timesheet_patterns_text: String,
+    pub timesheet_pattern: String,
+    pub tp_timesheet_dir: String,
+    pub ignore_dirs_text: String,
+    pub ignore_patterns_text: String,
+    /// Sample file stems captured once when opening the modal (zero per-frame disk I/O).
+    pub sample_stems: Vec<String>,
+    pub custom_test_stem: String,
+    pub validation_error: Option<String>,
+}
+
+impl NamingEditorState {
+    pub fn from_preset(preset: &CheckerPreset, sample_stems: Vec<String>) -> Self {
+        let n = &preset.naming;
+        Self {
+            preset_name: preset.preset.name.clone(),
+            cel_patterns_text: n.cel_patterns.join("\n"),
+            bg_patterns_text: n.bg_patterns.join("\n"),
+            bg_prefixes_text: n.bg_prefixes.join(", "),
+            roles_text: n.roles.join(", "),
+            timesheet_patterns_text: n.timesheet_patterns.join("\n"),
+            timesheet_pattern: n.timesheet_pattern.clone(),
+            tp_timesheet_dir: n.tp_timesheet_dir.clone(),
+            ignore_dirs_text: n.ignore_dirs.join(", "),
+            ignore_patterns_text: n.ignore_patterns.join("\n"),
+            sample_stems,
+            custom_test_stem: String::new(),
+            validation_error: None,
+        }
+    }
+
+    pub fn to_naming_rules(&self) -> NamingRules {
+        NamingRules {
+            roles: split_csv_tokens(&self.roles_text),
+            bg_prefixes: split_csv_tokens(&self.bg_prefixes_text),
+            timesheet_pattern: self.timesheet_pattern.trim().to_owned(),
+            tp_timesheet_dir: self.tp_timesheet_dir.trim().to_owned(),
+            ignore_dirs: split_csv_tokens(&self.ignore_dirs_text),
+            cel_patterns: split_lines(&self.cel_patterns_text),
+            bg_patterns: split_lines(&self.bg_patterns_text),
+            timesheet_patterns: split_lines(&self.timesheet_patterns_text),
+            ignore_patterns: split_lines(&self.ignore_patterns_text),
+        }
+    }
+
+    /// Classifies a single file stem (without extension) against `rules` in parser priority order.
+    pub fn preview_classification(rules: &NamingRules, stem: &str) -> (NamingPreviewKind, String) {
+        let stem = stem.trim();
+        if stem.is_empty() {
+            return (NamingPreviewKind::StandardFallback, String::new());
+        }
+        if rules.matches_ignore_pattern(stem) {
+            return (NamingPreviewKind::Ignored, "ignore_patterns".to_owned());
+        }
+        if let Some(page) = rules.extract_timesheet_page(stem) {
+            return (NamingPreviewKind::Timesheet, format!("p.{page}"));
+        }
+        if rules.matches_bg_pattern(stem) {
+            return (NamingPreviewKind::Bg, "bg_patterns".to_owned());
+        }
+        if let Some(m) = rules.match_custom_cel(stem) {
+            let mut desc = format!("{} #{}", m.cel_name, m.main_num);
+            if !m.raw_suffix.is_empty() {
+                desc.push_str(&m.raw_suffix);
+            }
+            if let Some(role) = m.explicit_role_suffix.as_deref().filter(|r| !r.is_empty()) {
+                desc.push_str(&format!(" [role:{role}]"));
+            }
+            return (NamingPreviewKind::CelCustom, desc);
+        }
+        if let Some((prefix, _)) = stem.split_once('_') {
+            if rules.is_bg_prefix(prefix) {
+                return (NamingPreviewKind::Bg, format!("bg_prefixes ({prefix})"));
+            }
+        }
+        (NamingPreviewKind::StandardFallback, "standard".to_owned())
+    }
+}
+
+fn split_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn split_csv_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| c == ',' || c == '、' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 struct ParseJobOutcome {
     session_id: SessionId,
     cut_dir: PathBuf,
@@ -66,6 +213,7 @@ struct ParseJobOutcome {
 pub struct CheckerSession {
     pub preset_store: PresetStore,
     pub available_presets: Vec<CheckerPreset>,
+    pub saved_preset_names: HashSet<String>,
     pub active_preset: CheckerPreset,
     pub cut: Option<ParsedCut>,
     pub layout: TimesheetLayout,
@@ -86,6 +234,13 @@ pub struct CheckerSession {
     /// Optional cel-group solo preview (`track_id`, `cel_number`) compositing all
     /// non-hidden layers belonging to that cel.
     pub solo_preview_cel: Option<(TrackId, CelNumber)>,
+    /// Cel-track solo playback mode: persists across play/scrub/step, hiding all other
+    /// cel tracks and `LO / BG / BOOK` items so a single cel's animation can be inspected.
+    pub solo_track_id: Option<TrackId>,
+    /// One-click Onion Skin toggle rendering previous (blue) & next (red) frames behind current.
+    pub onion_skin_enabled: bool,
+    /// Lowercase correction role codes hidden globally (e.g. `"e"`, `"s"`).
+    pub hidden_roles: HashSet<String>,
     pub show_timesheet_overlay: bool,
     pub timesheet_opacity: f32,
     pub calibration_mode: bool,
@@ -96,6 +251,8 @@ pub struct CheckerSession {
     pub hidden_tracks: HashSet<TrackId>,
     pub hidden_paths: HashSet<PathBuf>,
     pub pending_preset_conflict: Option<PendingPresetConflict>,
+    pub pending_xdts_import: Option<PendingXdtsImport>,
+    pub naming_editor: Option<NamingEditorState>,
     pub status_notice: Option<String>,
     pub timesheet_textures: HashMap<PathBuf, TextureHandle>,
     pub fallback_textures: HashMap<PathBuf, TextureHandle>,
@@ -117,6 +274,7 @@ pub struct CheckerSession {
     active_session: SessionId,
     parse_rx: Option<Receiver<ParseJobOutcome>>,
     parse_in_flight: bool,
+    pending_project_load: Option<(PathBuf, CheckerProjectFile)>,
     last_tick: Option<Instant>,
     last_requested_frame: Option<u32>,
     gpu_budget_bytes: usize,
@@ -130,6 +288,7 @@ impl CheckerSession {
         let available_presets = preset_store
             .list_presets()
             .unwrap_or_else(|_| CheckerPreset::builtins());
+        let saved_preset_names = preset_store.list_saved_preset_names();
         let active_preset = preset_store.resolve_last_used();
         let layout = TimesheetLayout::from_preset(&active_preset.sheet_layout, 1);
         let total_frames = layout.total_frames().max(1);
@@ -160,6 +319,7 @@ impl CheckerSession {
         Self {
             preset_store,
             available_presets,
+            saved_preset_names,
             active_preset,
             cut: None,
             layout,
@@ -178,6 +338,9 @@ impl CheckerSession {
             frame_drag_current: None,
             solo_preview_path: None,
             solo_preview_cel: None,
+            solo_track_id: None,
+            onion_skin_enabled: false,
+            hidden_roles: HashSet::new(),
             show_timesheet_overlay: true,
             timesheet_opacity: 0.45,
             calibration_mode: false,
@@ -188,6 +351,8 @@ impl CheckerSession {
             hidden_tracks: HashSet::new(),
             hidden_paths: HashSet::new(),
             pending_preset_conflict: None,
+            pending_xdts_import: None,
+            naming_editor: None,
             status_notice: None,
             timesheet_textures: HashMap::new(),
             fallback_textures: HashMap::new(),
@@ -204,6 +369,7 @@ impl CheckerSession {
             active_session: SessionId::new(1),
             parse_rx: None,
             parse_in_flight: false,
+            pending_project_load: None,
             last_tick: None,
             last_requested_frame: None,
             gpu_budget_bytes,
@@ -220,6 +386,49 @@ impl CheckerSession {
 
     pub fn is_solo_active(&self) -> bool {
         self.solo_preview_path.is_some() || self.solo_preview_cel.is_some()
+    }
+
+    /// Returns all distinct lowercase correction role codes actually present in the loaded
+    /// cut, ordered by the active preset's `naming.roles` (with extras sorted alphabetically).
+    pub fn cut_correction_roles(&self) -> Vec<String> {
+        let Some(cut) = self.cut.as_ref() else {
+            return Vec::new();
+        };
+        let mut discovered = BTreeSet::new();
+        for track in &cut.tracks {
+            for cel_set in track.cel_sets.values() {
+                for layer in &cel_set.layers {
+                    for role in &layer.roles {
+                        let norm = role.trim().to_ascii_lowercase();
+                        if !norm.is_empty() {
+                            discovered.insert(norm);
+                        }
+                    }
+                }
+            }
+        }
+        for zlo in &cut.zlo_items {
+            for layer in &zlo.cel_set.layers {
+                for role in &layer.roles {
+                    let norm = role.trim().to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        discovered.insert(norm);
+                    }
+                }
+            }
+        }
+        if discovered.is_empty() {
+            return Vec::new();
+        }
+        let mut ordered = Vec::with_capacity(discovered.len());
+        for configured in &self.active_preset.naming.roles {
+            let norm = configured.trim().to_ascii_lowercase();
+            if discovered.remove(&norm) {
+                ordered.push(norm);
+            }
+        }
+        ordered.extend(discovered);
+        ordered
     }
 
     fn clear_solo(&mut self) -> bool {
@@ -251,6 +460,15 @@ impl CheckerSession {
     /// Launches non-blocking folder parsing on a background thread using the current
     /// last-used preset (or auto-discovered project `.stanish-preset.toml` if present).
     pub fn open_cut_folder(&mut self, dir: PathBuf, ctx: Option<&Context>) {
+        self.open_cut_folder_with_options(dir, ctx, true);
+    }
+
+    fn open_cut_folder_with_options(
+        &mut self,
+        dir: PathBuf,
+        ctx: Option<&Context>,
+        allow_auto_preset: bool,
+    ) {
         if !dir.is_dir() {
             self.status_notice = Some(format!("Not a directory: {}", dir.display()));
             return;
@@ -260,18 +478,23 @@ impl CheckerSession {
         let (tx, rx) = mpsc::channel();
         self.parse_rx = Some(rx);
         self.parse_in_flight = true;
+        self.pending_project_load = None;
         self.status_notice = Some(format!("Loading cut: {}", dir.display()));
 
         let repaint_ctx = ctx.cloned();
         std::thread::spawn(move || {
-            let auto_preset = PresetStore::discover_project_preset(&dir)
-                .ok()
-                .flatten()
-                .and_then(|path| {
-                    CheckerPreset::import_from_file(&path, Some(&fallback_preset))
-                        .ok()
-                        .map(|(preset, _)| preset)
-                });
+            let auto_preset = if allow_auto_preset {
+                PresetStore::discover_project_preset(&dir)
+                    .ok()
+                    .flatten()
+                    .and_then(|path| {
+                        CheckerPreset::import_from_file(&path, Some(&fallback_preset))
+                            .ok()
+                            .map(|(preset, _)| preset)
+                    })
+            } else {
+                None
+            };
             let effective_preset = auto_preset.as_ref().unwrap_or(&fallback_preset);
             let result = parse_cut_folder(&dir, effective_preset).map_err(|err| err.to_string());
             let _ = tx.send(ParseJobOutcome {
@@ -291,36 +514,7 @@ impl CheckerSession {
     pub fn apply_parsed_cut(&mut self, cut: ParsedCut) {
         let page_count = cut.timesheets.len().max(1);
         let mut layout = TimesheetLayout::from_preset(&self.active_preset.sheet_layout, page_count);
-        // Bind existing columns to discovered cel tracks by case-insensitive label match.
-        for col in &mut layout.columns {
-            if let Some(track) = cut.track_by_name(&col.label) {
-                col.track_id = Some(track.track_id);
-            }
-        }
-        // Remove stale unbound combined cel columns (e.g. "ABC", "DE") left in older
-        // saved presets when any of their constituent single-letter tracks exist.
-        layout
-            .columns
-            .retain(|col| !is_stale_combined_column(col, &cut));
-        // Any discovered track not present in default_columns gets appended cleanly.
-        for track in &cut.tracks {
-            let already_bound = layout
-                .columns
-                .iter()
-                .any(|c| c.track_id == Some(track.track_id));
-            if !already_bound {
-                let col_idx = layout.columns.len();
-                let total = (col_idx + 1).max(1) as f32;
-                let x0 = (col_idx as f32) / total;
-                let x1 = 1.0_f32;
-                let id =
-                    layout.add_margin_column(track.display_label(), Some(track.track_id), x0, x1);
-                if let Some(col) = layout.columns.iter_mut().find(|c| c.id == id) {
-                    col.is_margin = false;
-                }
-            }
-        }
-        rebalance_standard_columns(&mut layout);
+        bind_layout_columns_to_cut(&mut layout, &cut);
 
         let total_frames = layout.total_frames().max(1);
         self.layout = layout;
@@ -332,12 +526,15 @@ impl CheckerSession {
         self.left_panel_tab = LeftPanelTab::Assets;
         self.solo_preview_path = None;
         self.solo_preview_cel = None;
+        self.solo_track_id = None;
+        self.pending_xdts_import = None;
         self.full_sheet_page_idx = 0;
         self.track_blends.clear();
         self.track_transforms.clear();
         self.track_opacities.clear();
         self.hidden_tracks.clear();
         self.hidden_paths.clear();
+        self.hidden_roles.clear();
         for track in &cut.tracks {
             self.track_blends
                 .insert(track.track_id, track.default_blend);
@@ -374,6 +571,14 @@ impl CheckerSession {
             if is_preset_path(&path) {
                 self.import_preset_from_path(&path);
                 continue;
+            }
+            if is_project_path(&path) {
+                self.load_project_from_path(&path, ctx);
+                return;
+            }
+            if is_xdts_path(&path) {
+                self.open_xdts_import_from_path(&path);
+                return;
             }
             if is_supported_extra_image(&path) {
                 self.add_extra_bg_or_book(path);
@@ -440,6 +645,10 @@ impl CheckerSession {
 
     /// Resolves all visible layers for `frame` in bottom-to-top Z-order.
     pub fn visible_layers_for_frame(&self, frame: u32) -> Vec<ResolvedLayer> {
+        self.resolve_layers_for_frame(frame, true)
+    }
+
+    fn resolve_layers_for_frame(&self, frame: u32, include_pinned_zlo: bool) -> Vec<ResolvedLayer> {
         let Some(cut) = self.cut.as_ref() else {
             return Vec::new();
         };
@@ -450,6 +659,11 @@ impl CheckerSession {
         for z_entry in cut.z_order.layers() {
             match *z_entry {
                 ZLayerId::CelTrack(track_id) => {
+                    if let Some(solo_tid) = self.solo_track_id {
+                        if track_id != solo_tid {
+                            continue;
+                        }
+                    }
                     if self.hidden_tracks.contains(&track_id) {
                         continue;
                     }
@@ -489,7 +703,9 @@ impl CheckerSession {
                         .copied()
                         .unwrap_or_default();
                     for entry in entries {
-                        if self.hidden_paths.contains(&entry.path) {
+                        if self.hidden_paths.contains(&entry.path)
+                            || self.entry_has_hidden_role(entry)
+                        {
                             continue;
                         }
                         out.push(ResolvedLayer {
@@ -502,6 +718,9 @@ impl CheckerSession {
                     }
                 }
                 ZLayerId::ZloPinned(zlo_id) => {
+                    if self.solo_track_id.is_some() || !include_pinned_zlo {
+                        continue;
+                    }
                     let Some(zlo) = cut.zlo_items.iter().find(|z| z.id == zlo_id) else {
                         continue;
                     };
@@ -512,7 +731,9 @@ impl CheckerSession {
                         .cel_set
                         .resolve_visible_layers(role_order, true, role_order);
                     for entry in entries {
-                        if self.hidden_paths.contains(&entry.path) {
+                        if self.hidden_paths.contains(&entry.path)
+                            || self.entry_has_hidden_role(entry)
+                        {
                             continue;
                         }
                         out.push(ResolvedLayer {
@@ -525,6 +746,9 @@ impl CheckerSession {
                     }
                 }
                 ZLayerId::ZloTrack(zlo_id, track_id) => {
+                    if self.solo_track_id.is_some() {
+                        continue;
+                    }
                     let Some(zlo) = cut.zlo_items.iter().find(|z| z.id == zlo_id) else {
                         continue;
                     };
@@ -543,7 +767,9 @@ impl CheckerSession {
                         .copied()
                         .unwrap_or_default();
                     for entry in entries {
-                        if self.hidden_paths.contains(&entry.path) {
+                        if self.hidden_paths.contains(&entry.path)
+                            || self.entry_has_hidden_role(entry)
+                        {
                             continue;
                         }
                         out.push(ResolvedLayer {
@@ -560,6 +786,117 @@ impl CheckerSession {
         out
     }
 
+    fn entry_has_hidden_role(&self, entry: &CelLayerEntry) -> bool {
+        !self.hidden_roles.is_empty()
+            && entry
+                .roles
+                .iter()
+                .any(|r| self.hidden_roles.contains(&r.to_ascii_lowercase()))
+    }
+
+    /// Resolves `(prev_frame, next_frame)` for Onion Skin, preferring distinct adjacent
+    /// cel drawings (stepping past held copies and blank marks) while respecting track solo.
+    fn onion_skin_neighbor_frames(&self) -> (Option<u32>, Option<u32>) {
+        if !self.onion_skin_enabled || self.is_solo_active() || self.cut.is_none() {
+            return (None, None);
+        }
+        let cur = self.clock.current_frame;
+        let total = self.clock.total_frames.max(1);
+        let cel_signature = |f: u32| -> Vec<PathBuf> {
+            self.resolve_layers_for_frame(f, false)
+                .into_iter()
+                .map(|l| l.path)
+                .collect()
+        };
+        let cur_sig = cel_signature(cur);
+
+        let prev_key = |from: u32| -> Option<u32> {
+            match self.solo_track_id {
+                Some(tid) => self.timeline.prev_keyframe_in_track(tid, from),
+                None => self.timeline.prev_keyframe(from),
+            }
+        };
+        let next_key = |from: u32| -> Option<u32> {
+            match self.solo_track_id {
+                Some(tid) => self.timeline.next_keyframe_in_track(tid, from),
+                None => self.timeline.next_keyframe(from),
+            }
+        };
+
+        let mut prev_found = None;
+        let mut cursor = cur;
+        for _ in 0..64 {
+            let Some(cand) = prev_key(cursor) else {
+                break;
+            };
+            let sig = cel_signature(cand);
+            if !sig.is_empty() && sig != cur_sig {
+                prev_found = Some(cand);
+                break;
+            }
+            if cand == 0 {
+                break;
+            }
+            cursor = cand;
+        }
+        if prev_found.is_none() {
+            if let Some(cand) = cur.checked_sub(1) {
+                let sig = cel_signature(cand);
+                if !sig.is_empty() && sig != cur_sig {
+                    prev_found = Some(cand);
+                }
+            }
+        }
+
+        let mut next_found = None;
+        let mut cursor = cur;
+        for _ in 0..64 {
+            let Some(cand) = next_key(cursor) else {
+                break;
+            };
+            if cand >= total {
+                break;
+            }
+            let sig = cel_signature(cand);
+            if !sig.is_empty() && sig != cur_sig {
+                next_found = Some(cand);
+                break;
+            }
+            cursor = cand;
+        }
+        if next_found.is_none() && cur + 1 < total {
+            let cand = cur + 1;
+            let sig = cel_signature(cand);
+            if !sig.is_empty() && sig != cur_sig {
+                next_found = Some(cand);
+            }
+        }
+
+        (prev_found, next_found)
+    }
+
+    fn resolved_to_draw_layer(
+        &self,
+        layer: ResolvedLayer,
+        opacity_scale: f32,
+        tint: [f32; 4],
+    ) -> CheckerLayerDraw {
+        let dims = self
+            .image_dimensions
+            .get(&layer.path)
+            .copied()
+            .unwrap_or(self.view.canvas_size);
+        CheckerLayerDraw {
+            path: layer.path,
+            layer_size: dims,
+            blend_mode: layer.blend_mode,
+            opacity: (layer.opacity * opacity_scale).clamp(0.0, 1.0),
+            tint,
+            transform: layer.transform,
+            anchor: layer.anchor,
+        }
+    }
+
     /// Builds [`CheckerLayerDraw`] records for the current preview canvas.
     /// When `solo_preview_path` is active, returns only that single asset for solo inspection.
     pub fn current_draw_layers(&self) -> Vec<CheckerLayerDraw> {
@@ -574,6 +911,7 @@ impl CheckerSession {
                 layer_size: dims,
                 blend_mode: BlendMode::Alpha,
                 opacity: 1.0,
+                tint: NO_TINT,
                 transform: LayerTransform::default(),
                 anchor: self.active_preset.preset.default_anchor,
             }];
@@ -603,7 +941,10 @@ impl CheckerSession {
                         return cel_set
                             .ordered_layers(&self.active_preset.naming.roles)
                             .into_iter()
-                            .filter(|entry| !self.hidden_paths.contains(&entry.path))
+                            .filter(|entry| {
+                                !self.hidden_paths.contains(&entry.path)
+                                    && !self.entry_has_hidden_role(entry)
+                            })
                             .map(|entry| {
                                 let dims = self
                                     .image_dimensions
@@ -615,6 +956,7 @@ impl CheckerSession {
                                     layer_size: dims,
                                     blend_mode: blend,
                                     opacity,
+                                    tint: NO_TINT,
                                     transform,
                                     anchor,
                                 }
@@ -626,24 +968,33 @@ impl CheckerSession {
             return Vec::new();
         }
 
-        self.visible_layers_for_frame(self.clock.current_frame)
-            .into_iter()
-            .map(|layer| {
-                let dims = self
-                    .image_dimensions
-                    .get(&layer.path)
-                    .copied()
-                    .unwrap_or(self.view.canvas_size);
-                CheckerLayerDraw {
-                    path: layer.path,
-                    layer_size: dims,
-                    blend_mode: layer.blend_mode,
-                    opacity: layer.opacity,
-                    transform: layer.transform,
-                    anchor: layer.anchor,
+        let mut layers = Vec::new();
+        if self.onion_skin_enabled {
+            let (prev_frame, next_frame) = self.onion_skin_neighbor_frames();
+            if let Some(pf) = prev_frame {
+                for layer in self.resolve_layers_for_frame(pf, false) {
+                    layers.push(self.resolved_to_draw_layer(
+                        layer,
+                        ONION_SKIN_OPACITY_SCALE,
+                        ONION_SKIN_PREV_TINT,
+                    ));
                 }
-            })
-            .collect()
+            }
+            if let Some(nf) = next_frame {
+                for layer in self.resolve_layers_for_frame(nf, false) {
+                    layers.push(self.resolved_to_draw_layer(
+                        layer,
+                        ONION_SKIN_OPACITY_SCALE,
+                        ONION_SKIN_NEXT_TINT,
+                    ));
+                }
+            }
+        }
+
+        for layer in self.visible_layers_for_frame(self.clock.current_frame) {
+            layers.push(self.resolved_to_draw_layer(layer, 1.0, NO_TINT));
+        }
+        layers
     }
 
     /// Returns the layers to present on screen. While an incoming frame still has
@@ -701,9 +1052,28 @@ impl CheckerSession {
                             cut.timesheets.len()
                         );
                         self.apply_parsed_cut(cut);
-                        self.status_notice = Some(summary);
+                        if let Some((proj_path, project)) = self.pending_project_load.take() {
+                            match self.import_project(project) {
+                                Ok(()) => {
+                                    self.status_notice = Some(format!(
+                                        "Loaded sheet: {}",
+                                        proj_path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("project")
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.status_notice =
+                                        Some(format!("Sheet restore failed: {err}"));
+                                }
+                            }
+                        } else {
+                            self.status_notice = Some(summary);
+                        }
                     }
                     Err(err) => {
+                        self.pending_project_load = None;
                         self.status_notice = Some(format!("Cut parse failed: {err}"));
                     }
                 }
@@ -911,11 +1281,21 @@ impl CheckerSession {
         if self.cut.is_none() {
             return;
         }
-        let current_paths: Vec<PathBuf> = self
+        let mut current_paths: Vec<PathBuf> = self
             .visible_layers_for_frame(frame)
             .into_iter()
             .map(|l| l.path)
             .collect();
+        if self.onion_skin_enabled && !self.is_solo_active() {
+            let (prev_frame, next_frame) = self.onion_skin_neighbor_frames();
+            for neighbor in [prev_frame, next_frame].into_iter().flatten() {
+                for layer in self.resolve_layers_for_frame(neighbor, false) {
+                    if !current_paths.contains(&layer.path) {
+                        current_paths.push(layer.path);
+                    }
+                }
+            }
+        }
 
         let (start, end) = self.clock.active_range();
         let span = (end - start).saturating_add(1).max(1);
@@ -968,17 +1348,49 @@ impl CheckerSession {
         match action {
             CheckerAction::ExitChecker
             | CheckerAction::OpenCutFolderDialog
+            | CheckerAction::SaveProjectDialog
+            | CheckerAction::LoadProjectDialog
+            | CheckerAction::ExportXdtsDialog
+            | CheckerAction::ImportXdtsDialog
             | CheckerAction::ExportPresetDialog(_)
             | CheckerAction::ImportPresetDialog => {
                 // Handled by app.rs (mode exit / rfd dialogs).
             }
+            CheckerAction::ApplyXdtsImport => {
+                self.apply_pending_xdts_import();
+            }
+            CheckerAction::CancelXdtsImport => {
+                self.pending_xdts_import = None;
+            }
             CheckerAction::SelectPreset(name) => {
-                if let Ok(preset) = self.preset_store.load_preset(&name) {
+                let found = self.preset_store.load_preset(&name).ok().or_else(|| {
+                    self.available_presets
+                        .iter()
+                        .find(|p| p.preset.name == name)
+                        .cloned()
+                });
+                if let Some(preset) = found {
                     self.apply_selected_preset(preset);
                     if let Some(root) = self.cut.as_ref().map(|c| c.root_dir.clone()) {
-                        self.open_cut_folder(root, ctx);
+                        self.open_cut_folder_with_options(root, ctx, false);
                     }
+                } else {
+                    self.status_notice = Some(format!("Preset '{name}' could not be loaded"));
                 }
+            }
+            CheckerAction::DeletePreset(name) => {
+                self.delete_saved_preset(&name, ctx);
+            }
+            CheckerAction::OpenNamingEditor => {
+                let samples = self.collect_naming_preview_samples();
+                self.naming_editor =
+                    Some(NamingEditorState::from_preset(&self.active_preset, samples));
+            }
+            CheckerAction::CloseNamingEditor => {
+                self.naming_editor = None;
+            }
+            CheckerAction::SaveNamingEditor => {
+                self.save_naming_editor(ctx);
             }
             CheckerAction::ResolvePresetConflict { overwrite, save_as } => {
                 if let Some(pending) = self.pending_preset_conflict.take() {
@@ -1096,6 +1508,37 @@ impl CheckerSession {
                     self.solo_preview_path = None;
                     self.solo_preview_cel = Some(target);
                     self.enqueue_solo_cel_layers();
+                }
+            }
+            CheckerAction::ToggleSoloTrack(track_id) => {
+                if self.solo_track_id == Some(track_id) {
+                    self.solo_track_id = None;
+                } else {
+                    self.clear_solo();
+                    self.solo_track_id = Some(track_id);
+                    self.active_track_id = Some(track_id);
+                    self.selected_layer_zlo = None;
+                }
+                self.last_requested_frame = None;
+                self.enqueue_current_and_prefetch();
+            }
+            CheckerAction::ToggleOnionSkin => {
+                self.onion_skin_enabled = !self.onion_skin_enabled;
+                self.last_requested_frame = None;
+                self.enqueue_current_and_prefetch();
+            }
+            CheckerAction::ToggleRoleVisible(role) => {
+                let norm = role.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    if !self.hidden_roles.remove(&norm) {
+                        self.hidden_roles.insert(norm);
+                    }
+                    if self.solo_preview_cel.is_some() {
+                        self.enqueue_solo_cel_layers();
+                    } else {
+                        self.last_requested_frame = None;
+                        self.enqueue_current_and_prefetch();
+                    }
                 }
             }
             CheckerAction::ClearSoloPreview => {
@@ -1294,6 +1737,17 @@ impl CheckerSession {
                 self.last_requested_frame = None;
                 self.enqueue_current_and_prefetch();
             }
+            CheckerAction::MoveCellMark {
+                track_id,
+                from_frame,
+                to_frame,
+            } => {
+                self.clear_solo();
+                if self.timeline.move_mark(track_id, from_frame, to_frame) {
+                    self.last_requested_frame = None;
+                    self.enqueue_current_and_prefetch();
+                }
+            }
             CheckerAction::ToggleZloVisible(zlo_id) => {
                 if let Some(cut) = self.cut.as_mut() {
                     if let Some(item) = cut.zlo_items.iter_mut().find(|z| z.id == zlo_id) {
@@ -1403,6 +1857,20 @@ impl CheckerSession {
             CheckerAction::ClearLoopRange => {
                 self.clock.set_loop_range(None, None);
             }
+            CheckerAction::SetCutLength(frames) => {
+                let clamped = frames.max(1);
+                self.clock.set_total_frames(clamped);
+                self.timeline.total_frames = clamped;
+                self.last_requested_frame = None;
+                self.enqueue_current_and_prefetch();
+            }
+            CheckerAction::ResetCutLength => {
+                let full = self.layout.total_frames().max(1);
+                self.clock.set_total_frames(full);
+                self.timeline.total_frames = full;
+                self.last_requested_frame = None;
+                self.enqueue_current_and_prefetch();
+            }
             CheckerAction::ResetView => {
                 self.view.fit_to_window = true;
                 self.view.zoom = 1.0;
@@ -1420,6 +1888,126 @@ impl CheckerSession {
             CheckerAction::ZoomOut => {
                 self.view.fit_to_window = false;
                 self.view.zoom = (self.view.zoom / 1.25).clamp(0.05, 32.0);
+            }
+        }
+    }
+
+    fn collect_naming_preview_samples(&self) -> Vec<String> {
+        let mut samples = Vec::new();
+        let mut push_path = |path: &Path| {
+            if samples.len() >= 12 {
+                return;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                let owned = stem.to_owned();
+                if !samples.contains(&owned) {
+                    samples.push(owned);
+                }
+            }
+        };
+        if let Some(cut) = self.cut.as_ref() {
+            for track in &cut.tracks {
+                for cel_set in track.cel_sets.values() {
+                    for layer in &cel_set.layers {
+                        push_path(&layer.path);
+                    }
+                }
+            }
+            for zlo in &cut.zlo_items {
+                for layer in &zlo.cel_set.layers {
+                    push_path(&layer.path);
+                }
+            }
+            for ts in &cut.timesheets {
+                push_path(&ts.path);
+            }
+        }
+        if samples.is_empty() {
+            samples = vec![
+                "AL_1".to_owned(),
+                "AL_1a".to_owned(),
+                "BG_1".to_owned(),
+                "cut01_ts1".to_owned(),
+            ];
+        }
+        samples
+    }
+
+    fn save_naming_editor(&mut self, ctx: Option<&Context>) {
+        let Some(editor) = self.naming_editor.as_mut() else {
+            return;
+        };
+        let trimmed_name = editor.preset_name.trim().to_owned();
+        if trimmed_name.is_empty() {
+            editor.validation_error = Some("Preset name cannot be empty.".to_owned());
+            return;
+        }
+        let mut updated = self.active_preset.clone();
+        updated.preset.name = trimmed_name;
+        updated.naming = editor.to_naming_rules();
+        if let Err(err) = updated.validate() {
+            editor.validation_error = Some(err.to_string());
+            return;
+        }
+        match self
+            .preset_store
+            .save_preset(&updated, PresetExportKind::StudioPack)
+        {
+            Ok(_) => {
+                let saved_name = updated.preset.name.clone();
+                self.naming_editor = None;
+                self.apply_selected_preset(updated);
+                self.refresh_preset_list();
+                self.status_notice = Some(format!("Saved naming rules to preset '{saved_name}'"));
+                if let Some(root) = self.cut.as_ref().map(|c| c.root_dir.clone()) {
+                    self.open_cut_folder_with_options(root, ctx, false);
+                }
+            }
+            Err(err) => {
+                if let Some(ed) = self.naming_editor.as_mut() {
+                    ed.validation_error = Some(format!("Save failed: {err}"));
+                }
+            }
+        }
+    }
+
+    fn delete_saved_preset(&mut self, name: &str, ctx: Option<&Context>) {
+        match self.preset_store.delete_preset(name) {
+            Ok(true) => {
+                self.refresh_preset_list();
+                let was_active = self.active_preset.preset.name == name;
+                let is_builtin = CheckerPreset::is_builtin_name(name);
+                if self
+                    .naming_editor
+                    .as_ref()
+                    .is_some_and(|e| e.preset_name.trim() == name)
+                {
+                    self.naming_editor = None;
+                }
+                if was_active {
+                    let replacement = if is_builtin {
+                        self.preset_store
+                            .load_preset(name)
+                            .unwrap_or_else(|_| self.preset_store.resolve_last_used())
+                    } else {
+                        self.preset_store.resolve_last_used()
+                    };
+                    self.apply_selected_preset(replacement);
+                    if let Some(root) = self.cut.as_ref().map(|c| c.root_dir.clone()) {
+                        self.open_cut_folder_with_options(root, ctx, false);
+                    }
+                }
+                self.status_notice = Some(if is_builtin {
+                    format!("Reset preset '{name}' to default")
+                } else {
+                    format!("Deleted preset '{name}'")
+                });
+            }
+            Ok(false) => {
+                self.status_notice = Some(format!("Preset '{name}' cannot be deleted"));
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Failed to delete preset: {err}"));
             }
         }
     }
@@ -1607,7 +2195,11 @@ impl CheckerSession {
     pub fn apply_selected_preset(&mut self, preset: CheckerPreset) {
         let _ = self.preset_store.set_last_used(&preset.preset.name);
         let pages = self.cut.as_ref().map_or(1, |c| c.timesheets.len().max(1));
-        self.layout = TimesheetLayout::from_preset(&preset.sheet_layout, pages);
+        let mut layout = TimesheetLayout::from_preset(&preset.sheet_layout, pages);
+        if let Some(cut) = self.cut.as_ref() {
+            bind_layout_columns_to_cut(&mut layout, cut);
+        }
+        self.layout = layout;
         let total_frames = self.layout.total_frames().max(1);
         self.timeline.total_frames = total_frames;
         self.clock.total_frames = total_frames;
@@ -1619,6 +2211,613 @@ impl CheckerSession {
         if let Ok(list) = self.preset_store.list_presets() {
             self.available_presets = list;
         }
+        self.saved_preset_names = self.preset_store.list_saved_preset_names();
+    }
+
+    /// Exports the active cut's timeline, layout columns, Z-order, visibility/blend/opacity,
+    /// hidden relative paths, hidden correction roles, camera frame, and playback settings
+    /// into a portable `.stanish-sheet.json` project document.
+    pub fn export_project(&self) -> Option<CheckerProjectFile> {
+        let cut = self.cut.as_ref()?;
+
+        let track_name_for_id = |tid: TrackId| -> Option<String> {
+            cut.tracks
+                .iter()
+                .find(|tr| tr.track_id == tid)
+                .map(|tr| tr.cel_name.clone())
+                .or_else(|| {
+                    cut.zlo_items
+                        .iter()
+                        .find(|z| {
+                            matches!(z.placement, ZloPlacement::TimelineTrack(ztid) if ztid == tid)
+                        })
+                        .map(|z| z.name.clone())
+                })
+        };
+
+        let columns: Vec<SavedSheetColumn> = self
+            .layout
+            .columns
+            .iter()
+            .map(|c| SavedSheetColumn {
+                label: c.label.clone(),
+                bound_cel_name: c.track_id.and_then(&track_name_for_id),
+                x0: c.x0,
+                x1: c.x1,
+                is_margin: c.is_margin,
+            })
+            .collect();
+
+        let mut tracks = BTreeMap::new();
+        for track in &cut.tracks {
+            let marks = self
+                .timeline
+                .tracks
+                .get(&track.track_id)
+                .map(|t| t.marks.clone())
+                .unwrap_or_default();
+            let blend_mode = self
+                .track_blends
+                .get(&track.track_id)
+                .copied()
+                .unwrap_or(track.default_blend);
+            let opacity = self
+                .track_opacities
+                .get(&track.track_id)
+                .copied()
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            let transform = self
+                .track_transforms
+                .get(&track.track_id)
+                .copied()
+                .unwrap_or_default();
+            let hidden = self.hidden_tracks.contains(&track.track_id);
+            tracks.insert(
+                track.cel_name.clone(),
+                SavedTrackState {
+                    marks,
+                    blend_mode,
+                    opacity,
+                    transform,
+                    hidden,
+                },
+            );
+        }
+
+        let mut zlo_items = BTreeMap::new();
+        for zlo in &cut.zlo_items {
+            let timeline_marks = match zlo.placement {
+                ZloPlacement::PinnedFullLength => None,
+                ZloPlacement::TimelineTrack(tid) => Some(
+                    self.timeline
+                        .tracks
+                        .get(&tid)
+                        .map(|t| t.marks.clone())
+                        .unwrap_or_default(),
+                ),
+            };
+            zlo_items.insert(
+                zlo.name.clone(),
+                SavedZloState {
+                    visible: zlo.visible,
+                    blend_mode: zlo.blend_mode,
+                    opacity: zlo.opacity.clamp(0.0, 1.0),
+                    timeline_marks,
+                },
+            );
+        }
+
+        let mut z_order = Vec::with_capacity(cut.z_order.layers().len());
+        for z_entry in cut.z_order.layers() {
+            match *z_entry {
+                ZLayerId::CelTrack(tid) => {
+                    if let Some(tr) = cut.tracks.iter().find(|t| t.track_id == tid) {
+                        z_order.push(SavedZLayerKey::Cel(tr.cel_name.clone()));
+                    }
+                }
+                ZLayerId::ZloPinned(zid) | ZLayerId::ZloTrack(zid, _) => {
+                    if let Some(zlo) = cut.zlo_items.iter().find(|z| z.id == zid) {
+                        z_order.push(SavedZLayerKey::Zlo(zlo.name.clone()));
+                    }
+                }
+            }
+        }
+
+        let mut hidden_relative_paths: Vec<String> = self
+            .hidden_paths
+            .iter()
+            .filter_map(|abs| normalize_relative_path(&cut.root_dir, abs))
+            .collect();
+        hidden_relative_paths.sort();
+        hidden_relative_paths.dedup();
+
+        let mut hidden_roles: Vec<String> = self.hidden_roles.iter().cloned().collect();
+        hidden_roles.sort();
+
+        Some(CheckerProjectFile {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            preset_name: self.active_preset.preset.name.clone(),
+            anchor: self.active_preset.preset.default_anchor,
+            fps_num: self.clock.fps.num,
+            fps_den: self.clock.fps.den,
+            speed_multiplier: self.clock.speed_multiplier,
+            total_frames: Some(self.clock.total_frames),
+            loop_in: self.clock.loop_in,
+            loop_out: self.clock.loop_out,
+            camera_frame_rect: self.view.camera_frame_rect,
+            show_camera_guide: self.view.show_camera_guide,
+            frame_overlay_opacity: self.view.frame_overlay_opacity,
+            canvas_size: self.view.canvas_size,
+            columns,
+            tracks,
+            zlo_items,
+            z_order,
+            hidden_relative_paths,
+            hidden_roles,
+        })
+    }
+
+    /// Restores a validated [`CheckerProjectFile`] onto the currently loaded cut folder,
+    /// matching tracks by `cel_name` and `LO / BG / BOOK` items by `name`.
+    pub fn import_project(
+        &mut self,
+        project: CheckerProjectFile,
+    ) -> std::result::Result<(), String> {
+        project.validate().map_err(|err| err.to_string())?;
+        if self.cut.is_none() {
+            return Err("Open a cut folder before loading a .stanish-sheet.json project.".into());
+        }
+
+        self.active_preset.preset.default_anchor = project.anchor;
+        self.clock.set_fps(RationalFps {
+            num: project.fps_num,
+            den: project.fps_den,
+        });
+        self.clock.set_speed_multiplier(project.speed_multiplier);
+        self.view.canvas_size = project.canvas_size;
+        self.view.camera_frame_rect = project.camera_frame_rect;
+        self.view.show_camera_guide = project.show_camera_guide;
+        self.view.frame_overlay_opacity = project.frame_overlay_opacity.clamp(0.0, 1.0);
+        self.clear_solo();
+        self.solo_track_id = None;
+
+        self.hidden_roles = project
+            .hidden_roles
+            .iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .filter(|r| !r.is_empty())
+            .collect();
+
+        let total_frames = self.layout.total_frames().max(1);
+        self.timeline = XSheetTimeline::new(total_frames);
+        self.hidden_tracks.clear();
+        self.hidden_paths.clear();
+
+        let cut = self.cut.as_mut().expect("cut checked above");
+
+        // Build lookup map of normalized relative path -> exact discovered PathBuf in `cut`.
+        let mut rel_to_cut_path: HashMap<String, PathBuf> = HashMap::new();
+        for tr in &cut.tracks {
+            for cel_set in tr.cel_sets.values() {
+                for layer in &cel_set.layers {
+                    if let Some(rel) = normalize_relative_path(&cut.root_dir, &layer.path) {
+                        rel_to_cut_path.insert(rel.to_ascii_lowercase(), layer.path.clone());
+                    }
+                }
+            }
+        }
+        for zlo in &cut.zlo_items {
+            for layer in &zlo.cel_set.layers {
+                if let Some(rel) = normalize_relative_path(&cut.root_dir, &layer.path) {
+                    rel_to_cut_path.insert(rel.to_ascii_lowercase(), layer.path.clone());
+                }
+            }
+        }
+        for rel in &project.hidden_relative_paths {
+            let key = rel.replace('\\', "/").to_ascii_lowercase();
+            if let Some(exact) = rel_to_cut_path.get(&key) {
+                self.hidden_paths.insert(exact.clone());
+            } else if let Some(resolved) = resolve_relative_path(&cut.root_dir, rel) {
+                self.hidden_paths.insert(resolved);
+            }
+        }
+
+        // Restore per-track state by stable `cel_name`.
+        for track in &cut.tracks {
+            let saved = project.tracks.get(&track.cel_name).or_else(|| {
+                project
+                    .tracks
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&track.cel_name))
+                    .map(|(_, v)| v)
+            });
+            if let Some(state) = saved {
+                for (&frame, mark) in &state.marks {
+                    self.timeline.set_mark(track.track_id, frame, mark.clone());
+                }
+                self.track_blends.insert(track.track_id, state.blend_mode);
+                self.track_opacities
+                    .insert(track.track_id, state.opacity.clamp(0.0, 1.0));
+                self.track_transforms
+                    .insert(track.track_id, state.transform);
+                if state.hidden {
+                    self.hidden_tracks.insert(track.track_id);
+                }
+            }
+        }
+
+        // Restore per-LO/BG/BOOK state by stable `zlo.name`.
+        let mut next_zlo_tid = cut
+            .tracks
+            .iter()
+            .map(|t| t.track_id.0.saturating_add(1))
+            .max()
+            .unwrap_or(100)
+            .max(100);
+        for zlo in &mut cut.zlo_items {
+            let saved = project.zlo_items.get(&zlo.name).or_else(|| {
+                project
+                    .zlo_items
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&zlo.name))
+                    .map(|(_, v)| v)
+            });
+            if let Some(state) = saved {
+                zlo.visible = state.visible;
+                zlo.blend_mode = state.blend_mode;
+                zlo.opacity = state.opacity.clamp(0.0, 1.0);
+                if let Some(marks) = &state.timeline_marks {
+                    let tid = TrackId(next_zlo_tid);
+                    next_zlo_tid = next_zlo_tid.saturating_add(1);
+                    zlo.placement = ZloPlacement::TimelineTrack(tid);
+                    for (&frame, mark) in marks {
+                        self.timeline.set_mark(tid, frame, mark.clone());
+                    }
+                } else {
+                    zlo.placement = ZloPlacement::PinnedFullLength;
+                }
+            }
+        }
+
+        // Reconstruct unified Z-order from stable names, preserving any newly discovered items.
+        if !project.z_order.is_empty() {
+            let mut restored_z = Vec::with_capacity(cut.tracks.len() + cut.zlo_items.len());
+            for key in &project.z_order {
+                match key {
+                    SavedZLayerKey::Cel(name) => {
+                        if let Some(tr) = cut.track_by_name(name) {
+                            let id = ZLayerId::CelTrack(tr.track_id);
+                            if !restored_z.contains(&id) {
+                                restored_z.push(id);
+                            }
+                        }
+                    }
+                    SavedZLayerKey::Zlo(name) => {
+                        if let Some(zlo) = cut.zlo_by_name(name) {
+                            let id = match zlo.placement {
+                                ZloPlacement::PinnedFullLength => ZLayerId::ZloPinned(zlo.id),
+                                ZloPlacement::TimelineTrack(tid) => ZLayerId::ZloTrack(zlo.id, tid),
+                            };
+                            if !restored_z.contains(&id) {
+                                restored_z.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+            for tr in &cut.tracks {
+                let id = ZLayerId::CelTrack(tr.track_id);
+                if !restored_z.contains(&id) {
+                    restored_z.push(id);
+                }
+            }
+            for zlo in &cut.zlo_items {
+                let id = match zlo.placement {
+                    ZloPlacement::PinnedFullLength => ZLayerId::ZloPinned(zlo.id),
+                    ZloPlacement::TimelineTrack(tid) => ZLayerId::ZloTrack(zlo.id, tid),
+                };
+                if !restored_z.contains(&id) {
+                    restored_z.push(id);
+                }
+            }
+            cut.z_order = anime_checker::LayerZOrder::new(restored_z);
+        }
+
+        // Restore sheet columns (including reordered standard columns and margin columns).
+        if !project.columns.is_empty() {
+            let mut new_cols = Vec::with_capacity(project.columns.len());
+            for (idx, saved_col) in project.columns.iter().enumerate() {
+                let track_id = saved_col.bound_cel_name.as_deref().and_then(|name| {
+                    cut.track_by_name(name).map(|t| t.track_id).or_else(|| {
+                        cut.zlo_by_name(name).and_then(|z| match z.placement {
+                            ZloPlacement::TimelineTrack(tid) => Some(tid),
+                            ZloPlacement::PinnedFullLength => None,
+                        })
+                    })
+                });
+                new_cols.push(SheetColumn {
+                    id: ColumnId(idx as u32),
+                    label: saved_col.label.clone(),
+                    track_id,
+                    x0: saved_col.x0,
+                    x1: saved_col.x1,
+                    is_margin: saved_col.is_margin,
+                });
+            }
+            self.layout.replace_columns(new_cols);
+        }
+
+        let restored_total = project.total_frames.map(|f| f.max(1)).unwrap_or_else(|| {
+            self.timeline
+                .total_frames
+                .max(self.layout.total_frames())
+                .max(1)
+        });
+        self.timeline.total_frames = restored_total;
+        self.clock.set_total_frames(restored_total);
+        self.clock.set_loop_range(project.loop_in, project.loop_out);
+        self.last_presented_layers.clear();
+        self.current_frame_ready = true;
+        self.last_requested_frame = None;
+        self.enqueue_current_and_prefetch();
+        Ok(())
+    }
+
+    /// Saves the current session state to a `.stanish-sheet.json` file on disk.
+    pub fn save_project_to_path(&mut self, path: &Path) {
+        let Some(project) = self.export_project() else {
+            self.status_notice = Some("Open a cut folder before saving a sheet project.".into());
+            return;
+        };
+        match project.save_to_file(path) {
+            Ok(()) => {
+                self.status_notice = Some(format!(
+                    "Saved sheet: {}",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("project")
+                ));
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("Sheet save failed: {err}"));
+            }
+        }
+    }
+
+    /// Loads and restores a `.stanish-sheet.json` project file from disk.
+    /// If no cut is open yet or the sheet lives in another cut folder, automatically
+    /// opens its parent cut folder in the background and restores the sheet on completion.
+    pub fn load_project_from_path(&mut self, path: &Path, ctx: Option<&Context>) {
+        let project = match CheckerProjectFile::load_from_file(path) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_notice = Some(format!("Sheet load failed: {err}"));
+                return;
+            }
+        };
+        self.refresh_preset_list();
+        let matched_preset = self
+            .preset_store
+            .load_preset(&project.preset_name)
+            .ok()
+            .or_else(|| {
+                self.available_presets
+                    .iter()
+                    .find(|p| p.preset.name == project.preset_name)
+                    .cloned()
+            });
+        let needs_preset_switch = matched_preset
+            .as_ref()
+            .is_some_and(|p| p.preset.name != self.active_preset.preset.name);
+
+        let parent_dir = path.parent().filter(|p| p.is_dir());
+        let same_cut_loaded = match (self.cut.as_ref(), parent_dir) {
+            (Some(cut), Some(parent)) => {
+                cut.root_dir == parent
+                    || std::fs::canonicalize(&cut.root_dir)
+                        .ok()
+                        .zip(std::fs::canonicalize(parent).ok())
+                        .is_some_and(|(a, b)| a == b)
+            }
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if same_cut_loaded && !needs_preset_switch {
+            match self.import_project(project) {
+                Ok(()) => {
+                    self.status_notice = Some(format!(
+                        "Loaded sheet: {}",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("project")
+                    ));
+                }
+                Err(err) => {
+                    self.status_notice = Some(format!("Sheet restore failed: {err}"));
+                }
+            }
+            return;
+        }
+        let cut_dir = if same_cut_loaded {
+            self.cut.as_ref().map(|c| c.root_dir.clone())
+        } else {
+            parent_dir.map(Path::to_path_buf)
+        };
+        let Some(cut_dir) = cut_dir else {
+            self.status_notice = Some(
+                "Could not locate parent cut folder for this .stanish-sheet.json file.".into(),
+            );
+            return;
+        };
+        let has_saved_preset = matched_preset.is_some();
+        if let Some(matched) = matched_preset {
+            self.apply_selected_preset(matched);
+        }
+        self.open_cut_folder_with_options(cut_dir, ctx, !has_saved_preset);
+        self.pending_project_load = Some((path.to_path_buf(), project));
+    }
+
+    /// Builds a spec-compliant XDTS v5 document from the active cut's cel tracks
+    /// (ordered bottom-to-top in Z-order per XDTS spec) and current cut length.
+    pub fn export_xdts(&self) -> Option<XdtsDocument> {
+        let cut = self.cut.as_ref()?;
+        let cut_name = cut
+            .root_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cut");
+        let mut ordered_tids = Vec::with_capacity(cut.tracks.len());
+        for z in cut.z_order.layers() {
+            if let ZLayerId::CelTrack(tid) = *z {
+                if cut.tracks.iter().any(|tr| tr.track_id == tid) && !ordered_tids.contains(&tid) {
+                    ordered_tids.push(tid);
+                }
+            }
+        }
+        for tr in &cut.tracks {
+            if !ordered_tids.contains(&tr.track_id) {
+                ordered_tids.push(tr.track_id);
+            }
+        }
+        let ordered_tracks: Vec<(&str, Option<&anime_checker::TimelineTrack>)> = ordered_tids
+            .iter()
+            .filter_map(|&tid| {
+                let tr = cut.tracks.iter().find(|t| t.track_id == tid)?;
+                Some((tr.cel_name.as_str(), self.timeline.tracks.get(&tid)))
+            })
+            .collect();
+        Some(build_xdts_document(
+            cut_name,
+            self.clock.total_frames,
+            &ordered_tracks,
+        ))
+    }
+
+    /// Writes the active cut's timeline to an official `.xdts` file on disk.
+    pub fn export_xdts_to_path(&mut self, path: &Path) {
+        let Some(doc) = self.export_xdts() else {
+            self.status_notice = Some("Open a cut folder before exporting XDTS.".into());
+            return;
+        };
+        match doc.save_to_file(path) {
+            Ok(()) => {
+                self.status_notice = Some(format!(
+                    "Exported XDTS: {}",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("timesheet.xdts")
+                ));
+            }
+            Err(err) => {
+                self.status_notice = Some(format!("XDTS export failed: {err}"));
+            }
+        }
+    }
+
+    /// Returns all tracks in the loaded cut that can receive imported XDTS marks
+    /// (all cel tracks plus any `zLO` items currently placed as timeline tracks).
+    pub fn cut_mappable_tracks(&self) -> Vec<(TrackId, String)> {
+        let Some(cut) = self.cut.as_ref() else {
+            return Vec::new();
+        };
+        let mut tracks: Vec<(TrackId, String)> = cut
+            .tracks
+            .iter()
+            .map(|tr| (tr.track_id, tr.display_label()))
+            .collect();
+        for zlo in &cut.zlo_items {
+            if let ZloPlacement::TimelineTrack(tid) = zlo.placement {
+                tracks.push((tid, zlo.name.clone()));
+            }
+        }
+        tracks
+    }
+
+    /// Parses an `.xdts` file and opens the track-mapping confirmation modal so the user
+    /// can review or adjust how each XDTS cell column maps onto the loaded cut's tracks.
+    pub fn open_xdts_import_from_path(&mut self, path: &Path) {
+        if self.cut.is_none() {
+            self.status_notice = Some("Open a cut folder before importing XDTS.".into());
+            return;
+        }
+        let parsed = match parse_xdts_file(path) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status_notice = Some(format!("XDTS load failed: {err}"));
+                return;
+            }
+        };
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("timesheet.xdts")
+            .to_owned();
+        let cut_tracks = self.cut_mappable_tracks();
+        let track_mappings = parsed
+            .tables
+            .first()
+            .map(|tt| suggest_xdts_track_mapping(&tt.tracks, &cut_tracks))
+            .unwrap_or_default();
+        self.pending_xdts_import = Some(PendingXdtsImport {
+            file_name,
+            parsed,
+            selected_table_idx: 0,
+            track_mappings,
+            apply_duration: true,
+            clear_existing: true,
+        });
+    }
+
+    /// Applies the user-confirmed [`PendingXdtsImport`] track mapping onto the active timeline.
+    pub fn apply_pending_xdts_import(&mut self) {
+        let Some(pending) = self.pending_xdts_import.take() else {
+            return;
+        };
+        let Some(table) = pending.parsed.tables.get(pending.selected_table_idx) else {
+            return;
+        };
+
+        self.clear_solo();
+        if pending.clear_existing {
+            self.timeline.tracks.clear();
+        }
+
+        let mut mapped_tracks = 0usize;
+        let mut applied_marks = 0usize;
+        for (xdts_track, target_tid) in table.tracks.iter().zip(pending.track_mappings.iter()) {
+            let Some(tid) = *target_tid else {
+                continue;
+            };
+            mapped_tracks += 1;
+            for (&frame, mark) in &xdts_track.marks {
+                self.timeline.set_mark(tid, frame, mark.clone());
+                applied_marks += 1;
+            }
+        }
+
+        if pending.apply_duration {
+            let dur = table.duration.max(1);
+            let frames_per_page = (self.layout.blocks.len().max(1) as u32)
+                .saturating_mul(self.layout.frames_per_block.max(1));
+            if frames_per_page > 0 {
+                let needed_pages = dur.div_ceil(frames_per_page) as usize;
+                if needed_pages > self.layout.page_count {
+                    self.layout.page_count = needed_pages;
+                }
+            }
+            self.timeline.total_frames = dur;
+            self.clock.set_total_frames(dur);
+        }
+
+        self.last_presented_layers.clear();
+        self.current_frame_ready = true;
+        self.last_requested_frame = None;
+        self.enqueue_current_and_prefetch();
+        self.status_notice = Some(format!(
+            "Imported XDTS: {} ({mapped_tracks} tracks, {applied_marks} marks)",
+            pending.file_name
+        ));
     }
 
     /// Releases all CPU LRU caches, egui textures, and GPU `wgpu` textures immediately
@@ -1628,6 +2827,9 @@ impl CheckerSession {
         self.last_tick = None;
         self.parse_rx = None;
         self.parse_in_flight = false;
+        self.pending_project_load = None;
+        self.pending_xdts_import = None;
+        self.naming_editor = None;
         let _ = self.next_session();
         self.loader.clear_cache();
         self.timesheet_textures.clear();
@@ -1678,6 +2880,38 @@ fn is_stale_combined_column(col: &anime_checker::SheetColumn, cut: &ParsedCut) -
     })
 }
 
+fn bind_layout_columns_to_cut(layout: &mut TimesheetLayout, cut: &ParsedCut) {
+    // Bind existing columns to discovered cel tracks by case-insensitive label match.
+    for col in &mut layout.columns {
+        if let Some(track) = cut.track_by_name(&col.label) {
+            col.track_id = Some(track.track_id);
+        }
+    }
+    // Remove stale unbound combined cel columns (e.g. "ABC", "DE") left in older
+    // saved presets when any of their constituent single-letter tracks exist.
+    layout
+        .columns
+        .retain(|col| !is_stale_combined_column(col, cut));
+    // Any discovered track not present in default_columns gets appended cleanly.
+    for track in &cut.tracks {
+        let already_bound = layout
+            .columns
+            .iter()
+            .any(|c| c.track_id == Some(track.track_id));
+        if !already_bound {
+            let col_idx = layout.columns.len();
+            let total = (col_idx + 1).max(1) as f32;
+            let x0 = (col_idx as f32) / total;
+            let x1 = 1.0_f32;
+            let id = layout.add_margin_column(track.display_label(), Some(track.track_id), x0, x1);
+            if let Some(col) = layout.columns.iter_mut().find(|c| c.id == id) {
+                col.is_margin = false;
+            }
+        }
+    }
+    rebalance_standard_columns(layout);
+}
+
 fn rebalance_standard_columns(layout: &mut TimesheetLayout) {
     let std_indices: Vec<usize> = layout
         .columns
@@ -1700,6 +2934,18 @@ fn is_preset_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name.ends_with(PRESET_FILE_EXTENSION))
+}
+
+fn is_project_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.ends_with(PROJECT_FILE_EXTENSION))
+}
+
+fn is_xdts_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(XDTS_FILE_EXTENSION))
 }
 
 fn is_supported_extra_image(path: &Path) -> bool {
@@ -1750,7 +2996,7 @@ mod tests {
         touch(&cut_dir.path().join("AL_1.png"));
         touch(&cut_dir.path().join("AL_1a.png"));
         touch(&cut_dir.path().join("AL_2.png"));
-        touch(&cut_dir.path().join("zLO_1.png"));
+        touch(&cut_dir.path().join("BG_1.png"));
         let cut = parse_cut_folder(cut_dir.path(), &session.active_preset).unwrap();
         session.apply_parsed_cut(cut);
 
@@ -1799,10 +3045,10 @@ mod tests {
             None,
         );
 
-        // 3. Verify visible layers per frame (pinned zLO_1 at bottom + track A on top).
+        // 3. Verify visible layers per frame (pinned BG_1 at bottom + track A on top).
         let f0 = session.visible_layers_for_frame(0);
         assert_eq!(f0.len(), 2);
-        assert!(f0[0].path.ends_with("zLO_1.png"));
+        assert!(f0[0].path.ends_with("BG_1.png"));
         assert!(f0[1].path.ends_with("AL_1.png"));
 
         // Solo preview shows only the selected file, toggles off on re-click,
@@ -1825,18 +3071,18 @@ mod tests {
         session.apply_action(CheckerAction::ClearSoloPreview, None);
         assert!(session.solo_preview_path.is_none());
 
-        // Step forward to frame 2 -> zLO_1.png (bottom) + AL_1a.png (top)
+        // Step forward to frame 2 -> BG_1.png (bottom) + AL_1a.png (top)
         session.apply_action(CheckerAction::StepForward, None);
         session.apply_action(CheckerAction::StepForward, None);
         assert_eq!(session.clock.current_frame, 2);
         let f2 = session.visible_layers_for_frame(session.clock.current_frame);
-        assert!(f2[0].path.ends_with("zLO_1.png"));
+        assert!(f2[0].path.ends_with("BG_1.png"));
         assert!(f2[1].path.ends_with("AL_1a.png"));
 
-        // Frame 6 has Blank cel -> only pinned zLO_1 remains visible
+        // Frame 6 has Blank cel -> only pinned BG_1 remains visible
         let f6 = session.visible_layers_for_frame(6);
         assert_eq!(f6.len(), 1);
-        assert!(f6[0].path.ends_with("zLO_1.png"));
+        assert!(f6[0].path.ends_with("BG_1.png"));
 
         // Clearing Blank at frame 6 immediately restores hold from frame 4 (AL_2.png)
         session.apply_action(
@@ -1848,7 +3094,7 @@ mod tests {
         );
         let f6_restored = session.visible_layers_for_frame(6);
         assert_eq!(f6_restored.len(), 2);
-        assert!(f6_restored[0].path.ends_with("zLO_1.png"));
+        assert!(f6_restored[0].path.ends_with("BG_1.png"));
         assert!(f6_restored[1].path.ends_with("AL_2.png"));
         assert!((session.xsheet_zoom - 1.0).abs() < f32::EPSILON);
 
@@ -1874,6 +3120,7 @@ mod tests {
         let store = PresetStore::new(presets_dir.path());
         let mut legacy = CheckerPreset::default_lo_genga_6sec();
         legacy.preset.name = "LegacyCombinedCols".into();
+        legacy.naming.roles = vec!["e".into()];
         legacy.sheet_layout.default_columns = vec![
             "A".into(),
             "ABC".into(),
@@ -1926,12 +3173,13 @@ mod tests {
             presets_dir.path().to_path_buf(),
             HardwareProfilePref::Eco.tuning(),
         );
+        session.active_preset.naming.roles = vec!["e".into()];
 
         let cut_dir = TempDir::new().unwrap();
         let al1 = cut_dir.path().join("AL_1.png");
         let al1e = cut_dir.path().join("AL_1e.png");
         let bl1 = cut_dir.path().join("BL_1.png");
-        let zlo1 = cut_dir.path().join("zLO_1.png");
+        let zlo1 = cut_dir.path().join("BG_1.png");
         touch(&al1);
         touch(&al1e);
         touch(&bl1);
@@ -2171,5 +3419,317 @@ mod tests {
             .unwrap();
         assert!((a_layer.opacity - 0.35).abs() < 1e-6);
         assert!((b_layer.opacity - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn solo_track_hides_other_tracks_and_zlo_and_persists_across_playback_step_seek() {
+        let presets_dir = TempDir::new().unwrap();
+        let mut session = CheckerSession::new(
+            presets_dir.path().to_path_buf(),
+            HardwareProfilePref::Eco.tuning(),
+        );
+
+        let cut_dir = TempDir::new().unwrap();
+        touch(&cut_dir.path().join("AL_1.png"));
+        touch(&cut_dir.path().join("AL_2.png"));
+        touch(&cut_dir.path().join("BL_1.png"));
+        touch(&cut_dir.path().join("BG_1.png"));
+
+        let cut = parse_cut_folder(cut_dir.path(), &session.active_preset).unwrap();
+        let track_a = cut.track_by_name("A").unwrap().track_id;
+        let track_b = cut.track_by_name("B").unwrap().track_id;
+        session.apply_parsed_cut(cut);
+
+        session.apply_action(
+            CheckerAction::SetCellMark {
+                track_id: track_a,
+                frame: 0,
+                mark: CellMark::Cel(CelNumber::plain(1)),
+            },
+            None,
+        );
+        session.apply_action(
+            CheckerAction::SetCellMark {
+                track_id: track_a,
+                frame: 1,
+                mark: CellMark::Cel(CelNumber::plain(2)),
+            },
+            None,
+        );
+        session.apply_action(
+            CheckerAction::SetCellMark {
+                track_id: track_b,
+                frame: 0,
+                mark: CellMark::Cel(CelNumber::plain(1)),
+            },
+            None,
+        );
+
+        // Baseline: zLO_1 + A + B = 3 layers
+        assert_eq!(session.visible_layers_for_frame(0).len(), 3);
+
+        // Toggle track solo on A -> only A visible (B and zLO hidden)
+        session.apply_action(CheckerAction::ToggleSoloTrack(track_a), None);
+        assert_eq!(session.solo_track_id, Some(track_a));
+        let f0 = session.visible_layers_for_frame(0);
+        assert_eq!(f0.len(), 1);
+        assert!(f0[0].path.ends_with("AL_1.png"));
+
+        // Persists across StepForward and SeekFrame
+        session.apply_action(CheckerAction::StepForward, None);
+        assert_eq!(session.solo_track_id, Some(track_a));
+        let f1 = session.visible_layers_for_frame(session.clock.current_frame);
+        assert_eq!(f1.len(), 1);
+        assert!(f1[0].path.ends_with("AL_2.png"));
+
+        session.apply_action(CheckerAction::SeekFrame(0), None);
+        assert_eq!(session.solo_track_id, Some(track_a));
+        assert_eq!(session.visible_layers_for_frame(0).len(), 1);
+
+        // Clicking ToggleSoloTrack(A) again restores all layers
+        session.apply_action(CheckerAction::ToggleSoloTrack(track_a), None);
+        assert!(session.solo_track_id.is_none());
+        assert_eq!(session.visible_layers_for_frame(0).len(), 3);
+    }
+
+    #[test]
+    fn onion_skin_prepends_blue_prev_and_red_next_cel_layers_without_pinned_zlo() {
+        let presets_dir = TempDir::new().unwrap();
+        let mut session = CheckerSession::new(
+            presets_dir.path().to_path_buf(),
+            HardwareProfilePref::Eco.tuning(),
+        );
+
+        let cut_dir = TempDir::new().unwrap();
+        touch(&cut_dir.path().join("AL_1.png"));
+        touch(&cut_dir.path().join("AL_2.png"));
+        touch(&cut_dir.path().join("AL_3.png"));
+        touch(&cut_dir.path().join("BG_1.png"));
+
+        let cut = parse_cut_folder(cut_dir.path(), &session.active_preset).unwrap();
+        let track_a = cut.track_by_name("A").unwrap().track_id;
+        session.apply_parsed_cut(cut);
+
+        session.apply_action(
+            CheckerAction::SetCellMark {
+                track_id: track_a,
+                frame: 0,
+                mark: CellMark::Cel(CelNumber::plain(1)),
+            },
+            None,
+        );
+        session.apply_action(
+            CheckerAction::SetCellMark {
+                track_id: track_a,
+                frame: 3,
+                mark: CellMark::Cel(CelNumber::plain(2)),
+            },
+            None,
+        );
+        session.apply_action(
+            CheckerAction::SetCellMark {
+                track_id: track_a,
+                frame: 6,
+                mark: CellMark::Cel(CelNumber::plain(3)),
+            },
+            None,
+        );
+
+        session.apply_action(CheckerAction::SeekFrame(3), None);
+        session.apply_action(CheckerAction::ToggleOnionSkin, None);
+        assert!(session.onion_skin_enabled);
+
+        let layers = session.current_draw_layers();
+        // Order: prev cel (AL_1, blue tint), next cel (AL_3, red tint),
+        // then normal current-frame layers (zLO_1 + AL_2, NO_TINT).
+        assert_eq!(layers.len(), 4);
+        assert!(layers[0].path.ends_with("AL_1.png"));
+        assert_eq!(layers[0].tint, ONION_SKIN_PREV_TINT);
+        assert!((layers[0].opacity - ONION_SKIN_OPACITY_SCALE).abs() < 1e-5);
+
+        assert!(layers[1].path.ends_with("AL_3.png"));
+        assert_eq!(layers[1].tint, ONION_SKIN_NEXT_TINT);
+        assert!((layers[1].opacity - ONION_SKIN_OPACITY_SCALE).abs() < 1e-5);
+
+        assert!(layers[2].path.ends_with("BG_1.png"));
+        assert_eq!(layers[2].tint, NO_TINT);
+        assert!(layers[3].path.ends_with("AL_2.png"));
+        assert_eq!(layers[3].tint, NO_TINT);
+    }
+
+    #[test]
+    fn toggle_role_visible_hides_and_restores_correction_role_layers() {
+        let presets_dir = TempDir::new().unwrap();
+        let mut session = CheckerSession::new(
+            presets_dir.path().to_path_buf(),
+            HardwareProfilePref::Eco.tuning(),
+        );
+        session.active_preset.naming.roles = vec!["e".into(), "s".into()];
+
+        let cut_dir = TempDir::new().unwrap();
+        touch(&cut_dir.path().join("AL_1.png"));
+        touch(&cut_dir.path().join("AL_1e.png"));
+        touch(&cut_dir.path().join("AL_1s.png"));
+
+        let cut = parse_cut_folder(cut_dir.path(), &session.active_preset).unwrap();
+        let track_a = cut.track_by_name("A").unwrap().track_id;
+        session.apply_parsed_cut(cut);
+
+        assert_eq!(session.cut_correction_roles(), vec!["e", "s"]);
+
+        session.apply_action(
+            CheckerAction::SetCellMark {
+                track_id: track_a,
+                frame: 0,
+                mark: CellMark::Cel(CelNumber::plain(1)),
+            },
+            None,
+        );
+        assert_eq!(session.visible_layers_for_frame(0).len(), 3);
+
+        // Hide role "e" -> AL_1e excluded, base AL_1 and AL_1s remain
+        session.apply_action(CheckerAction::ToggleRoleVisible("e".into()), None);
+        let paths: Vec<PathBuf> = session
+            .visible_layers_for_frame(0)
+            .into_iter()
+            .map(|l| l.path)
+            .collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().any(|p| p.ends_with("AL_1.png")));
+        assert!(paths.iter().any(|p| p.ends_with("AL_1s.png")));
+        assert!(!paths.iter().any(|p| p.ends_with("AL_1e.png")));
+
+        // Toggle role "e" back ON -> restored immediately
+        session.apply_action(CheckerAction::ToggleRoleVisible("e".into()), None);
+        assert_eq!(session.visible_layers_for_frame(0).len(), 3);
+    }
+
+    #[test]
+    fn export_and_import_project_roundtrips_full_checker_state() {
+        let presets_dir = TempDir::new().unwrap();
+        let mut session = CheckerSession::new(
+            presets_dir.path().to_path_buf(),
+            HardwareProfilePref::Eco.tuning(),
+        );
+        session.active_preset.naming.roles = vec!["e".into()];
+
+        let cut_dir = TempDir::new().unwrap();
+        let al1 = cut_dir.path().join("AL_1.png");
+        let al1e = cut_dir.path().join("AL_1e.png");
+        let bl1 = cut_dir.path().join("BL_1.png");
+        let zlo1 = cut_dir.path().join("BG_1.png");
+        touch(&al1);
+        touch(&al1e);
+        touch(&bl1);
+        touch(&zlo1);
+
+        let cut = parse_cut_folder(cut_dir.path(), &session.active_preset).unwrap();
+        let track_a = cut.track_by_name("A").unwrap().track_id;
+        let track_b = cut.track_by_name("B").unwrap().track_id;
+        let zlo_id = cut.zlo_items[0].id;
+        session.apply_parsed_cut(cut);
+
+        // Mutate marks, columns, margin column, Z-order, visibility, blend, opacity,
+        // hidden path, hidden role, camera frame, and playback loop.
+        session.apply_action(
+            CheckerAction::SetCellMark {
+                track_id: track_a,
+                frame: 2,
+                mark: CellMark::Cel(CelNumber::plain(1)),
+            },
+            None,
+        );
+        session.apply_action(
+            CheckerAction::SetCellMark {
+                track_id: track_b,
+                frame: 5,
+                mark: CellMark::Cel(CelNumber::plain(1)),
+            },
+            None,
+        );
+        session.apply_action(
+            CheckerAction::SetTrackOpacity {
+                track_id: track_a,
+                opacity: 0.72,
+            },
+            None,
+        );
+        session.apply_action(
+            CheckerAction::SetTrackBlend(track_b, BlendMode::LumaKeyWhite),
+            None,
+        );
+        session.apply_action(CheckerAction::ToggleTrackVisible(track_b), None);
+        session.apply_action(CheckerAction::TogglePathVisible(al1e.clone()), None);
+        session.apply_action(CheckerAction::ToggleRoleVisible("e".into()), None);
+        session.apply_action(CheckerAction::ToggleZloPlacement(zlo_id), None);
+        session.apply_action(CheckerAction::SetZloOpacity(zlo_id, 0.45), None);
+        session.apply_action(
+            CheckerAction::AddMarginColumn {
+                label: "A下".into(),
+                x0: -0.14,
+                x1: -0.02,
+            },
+            None,
+        );
+        session.apply_action(
+            CheckerAction::SetCameraFrameRect(Some([120.0, 60.0, 1620.0, 960.0])),
+            None,
+        );
+        session.apply_action(CheckerAction::SetFrameOverlayOpacity(0.8), None);
+        session.apply_action(CheckerAction::SetLoopIn(Some(2)), None);
+        session.apply_action(CheckerAction::SetLoopOut(Some(20)), None);
+        session.apply_action(CheckerAction::SetFps(RationalFps { num: 12, den: 1 }), None);
+
+        let exported = session.export_project().expect("export project");
+        assert!(exported.validate().is_ok());
+        let json = exported.to_json_pretty().expect("serialize");
+
+        // Fresh session opens the same cut folder and imports the saved JSON project.
+        let mut restored = CheckerSession::new(
+            presets_dir.path().to_path_buf(),
+            HardwareProfilePref::Eco.tuning(),
+        );
+        restored.active_preset.naming.roles = vec!["e".into()];
+        let cut2 = parse_cut_folder(cut_dir.path(), &restored.active_preset).unwrap();
+        restored.apply_parsed_cut(cut2);
+
+        let parsed_proj = CheckerProjectFile::from_json_str(&json).expect("deserialize");
+        restored.import_project(parsed_proj).expect("import");
+
+        let r_cut = restored.cut.as_ref().unwrap();
+        let r_track_a = r_cut.track_by_name("A").unwrap().track_id;
+        let r_track_b = r_cut.track_by_name("B").unwrap().track_id;
+
+        assert_eq!(
+            restored.timeline.effective_cel(r_track_a, 2),
+            Some(&CelNumber::plain(1))
+        );
+        assert_eq!(
+            restored.timeline.effective_cel(r_track_b, 5),
+            Some(&CelNumber::plain(1))
+        );
+        assert!((restored.track_opacities[&r_track_a] - 0.72).abs() < 1e-5);
+        assert_eq!(restored.track_blends[&r_track_b], BlendMode::LumaKeyWhite);
+        assert!(restored.hidden_tracks.contains(&r_track_b));
+        assert!(restored.hidden_paths.contains(&al1e));
+        assert!(restored.hidden_roles.contains("e"));
+        assert!(matches!(
+            r_cut.zlo_items[0].placement,
+            ZloPlacement::TimelineTrack(_)
+        ));
+        assert!((r_cut.zlo_items[0].opacity - 0.45).abs() < 1e-5);
+        assert!(restored
+            .layout
+            .columns
+            .iter()
+            .any(|c| c.is_margin && c.label == "A下"));
+        assert_eq!(
+            restored.view.camera_frame_rect,
+            Some([120.0, 60.0, 1620.0, 960.0])
+        );
+        assert!((restored.view.frame_overlay_opacity - 0.8).abs() < 1e-5);
+        assert_eq!(restored.clock.loop_in, Some(2));
+        assert_eq!(restored.clock.loop_out, Some(20));
+        assert_eq!(restored.clock.fps, RationalFps { num: 12, den: 1 });
     }
 }

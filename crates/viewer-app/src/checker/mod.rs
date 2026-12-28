@@ -27,7 +27,7 @@ pub use wgpu_compositor::{
     camera_frame_screen_rect, canvas_screen_rect, compute_drag_frame_rect, compute_effective_scale,
     init_checker_renderer, layer_canvas_affine, layer_screen_quad, paint_checker_canvas,
     release_checker_gpu_resources, screen_to_canvas_point, CheckerCanvasView, CheckerLayerDraw,
-    FrameAspectLock,
+    FrameAspectLock, NO_TINT,
 };
 
 /// Pure UI events emitted by checker panels (`toolbar`, `xsheet_ui`, `guide_panel`).
@@ -37,7 +37,17 @@ pub use wgpu_compositor::{
 pub enum CheckerAction {
     ExitChecker,
     OpenCutFolderDialog,
+    SaveProjectDialog,
+    LoadProjectDialog,
+    ExportXdtsDialog,
+    ImportXdtsDialog,
+    ApplyXdtsImport,
+    CancelXdtsImport,
     SelectPreset(String),
+    DeletePreset(String),
+    OpenNamingEditor,
+    CloseNamingEditor,
+    SaveNamingEditor,
     ExportPresetDialog(PresetExportKind),
     ImportPresetDialog,
     ResolvePresetConflict {
@@ -66,6 +76,9 @@ pub enum CheckerAction {
         track_id: TrackId,
         cel_number: CelNumber,
     },
+    ToggleSoloTrack(TrackId),
+    ToggleOnionSkin,
+    ToggleRoleVisible(String),
     ClearSoloPreview,
     ToggleFullSheetWindow,
     ToggleTimesheetVisible,
@@ -118,6 +131,11 @@ pub enum CheckerAction {
         track_id: TrackId,
         frame: u32,
     },
+    MoveCellMark {
+        track_id: TrackId,
+        from_frame: u32,
+        to_frame: u32,
+    },
     ToggleZloVisible(ZloId),
     ToggleZloPlacement(ZloId),
     PlaceZloQuick(ZLayerId, ZQuickPlacement),
@@ -145,6 +163,8 @@ pub enum CheckerAction {
     SetLoopIn(Option<u32>),
     SetLoopOut(Option<u32>),
     ClearLoopRange,
+    SetCutLength(u32),
+    ResetCutLength,
     ResetView,
     SetActualSize,
     ZoomIn,
@@ -165,7 +185,6 @@ pub fn render_checker_workspace(
 ) -> Vec<CheckerAction> {
     let mut actions = collect_checker_hotkeys(ctx, session);
 
-    actions.extend(toolbar::show_checker_bottom_bar(ctx, session, s, t));
     actions.extend(guide_panel::show_guide_panel(ctx, session, s, t));
     actions.extend(xsheet_ui::show_xsheet_panel(ctx, session, s, t));
     actions.extend(xsheet_ui::show_full_sheet_window(ctx, session, s, t));
@@ -316,8 +335,11 @@ pub fn render_checker_workspace(
                 session.solo_preview_path.is_some(),
             );
 
-            // Floating translucent 1-row top islands over preview canvas (matches normal viewer)
+            // Floating translucent top & bottom islands over preview canvas (matches normal viewer & video player)
             actions.extend(toolbar::show_checker_top_bar(ctx, viewport, session, s, t));
+            actions.extend(toolbar::show_checker_bottom_bar(
+                ctx, viewport, session, s, t,
+            ));
 
             // Solo preview floating banner positioned cleanly below the top floating islands
             if session.is_solo_active() {
@@ -416,6 +438,44 @@ pub fn render_checker_workspace(
                             });
                         });
                     });
+            } else if let Some(solo_tid) = session.solo_track_id {
+                let track_name = session
+                    .cut
+                    .as_ref()
+                    .and_then(|c| c.tracks.iter().find(|tr| tr.track_id == solo_tid))
+                    .map(|tr| tr.display_label())
+                    .unwrap_or_else(|| format!("Track {}", solo_tid.0));
+                let banner_pos = egui::pos2(viewport.center().x, viewport.min.y + 52.0);
+                egui::Area::new(egui::Id::new("checker_solo_track_banner"))
+                    .fixed_pos(banner_pos)
+                    .pivot(egui::Align2::CENTER_TOP)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        crate::theme::island_frame(t).show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}: {track_name}",
+                                        s.checker_solo_track_prefix
+                                    ))
+                                    .strong()
+                                    .size(12.0)
+                                    .color(t.accent_hover),
+                                );
+                                crate::theme::island_divider(ui, t);
+                                if crate::theme::pill_button(
+                                    ui,
+                                    s.checker_solo_track_clear,
+                                    false,
+                                    t,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(CheckerAction::ToggleSoloTrack(solo_tid));
+                                }
+                            });
+                        });
+                    });
             }
 
             if session.cut.is_none() {
@@ -430,15 +490,28 @@ pub fn render_checker_workspace(
         });
 
     actions.extend(toolbar::show_preset_conflict_modal(ctx, session, s, t));
+    actions.extend(toolbar::show_xdts_import_modal(ctx, session, s, t));
+    actions.extend(toolbar::show_naming_editor_modal(ctx, session, s, t));
     actions
 }
 
 fn collect_checker_hotkeys(ctx: &egui::Context, session: &CheckerSession) -> Vec<CheckerAction> {
     let mut actions = Vec::new();
-    if ctx.wants_keyboard_input() || session.pending_preset_conflict.is_some() {
+    if ctx.wants_keyboard_input()
+        || session.pending_preset_conflict.is_some()
+        || session.pending_xdts_import.is_some()
+        || session.naming_editor.is_some()
+    {
         return actions;
     }
     ctx.input(|i| {
+        if i.key_pressed(egui::Key::S)
+            && i.modifiers.command
+            && !i.modifiers.shift
+            && !i.modifiers.alt
+        {
+            actions.push(CheckerAction::SaveProjectDialog);
+        }
         if i.key_pressed(egui::Key::Space) {
             actions.push(CheckerAction::TogglePlayPause);
         }

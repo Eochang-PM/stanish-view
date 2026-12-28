@@ -21,6 +21,17 @@ fn touch(path: &Path) {
     fs::write(path, b"").unwrap();
 }
 
+/// Helper preset exercising custom roles, BG prefixes, TP timesheet dir, and ignore dirs
+/// without relying on neutral public `NamingRules::default()`.
+fn test_custom_studio_preset() -> CheckerPreset {
+    let mut preset = CheckerPreset::default_lo_genga_6sec();
+    preset.naming.roles = vec!["e".into(), "s".into(), "k".into()];
+    preset.naming.bg_prefixes = vec!["BG".into(), "BOOK".into(), "LO".into(), "zLO".into()];
+    preset.naming.tp_timesheet_dir = "_sheet".into();
+    preset.naming.ignore_dirs.push("zold".into());
+    preset
+}
+
 // ---------------------------------------------------------------------------
 // 1. LO / Genga Parser edge cases
 // ---------------------------------------------------------------------------
@@ -44,7 +55,7 @@ fn lo_genga_parser_handles_all_required_filename_patterns() {
         touch(&root.join(name));
     }
 
-    let preset = CheckerPreset::default_lo_genga_6sec();
+    let preset = test_custom_studio_preset();
     let cut = parse_cut_folder(root, &preset).unwrap();
 
     assert_eq!(cut.stage, WorkStage::Layout);
@@ -114,7 +125,7 @@ fn combined_cel_names_split_and_merge_with_existing_tracks_in_natural_order() {
         touch(&root.join(name));
     }
 
-    let preset = CheckerPreset::default_lo_genga_6sec();
+    let preset = test_custom_studio_preset();
     let cut = parse_cut_folder(root, &preset).unwrap();
 
     // Isolated combined tracks must not be created.
@@ -187,7 +198,7 @@ fn lo_genga_parser_detects_genga_stage_for_gg_1() {
 #[test]
 fn conflict_heuristic_distinguishes_sequential_branch_1e_from_uppercase_role_1e_and_supports_override(
 ) {
-    let preset = CheckerPreset::default_lo_genga_6sec();
+    let preset = test_custom_studio_preset();
 
     // Case A: `AL_1a..AL_1d` + lowercase `AL_1e.png` -> inferred as branch `1e` with `ambiguous = true`,
     // then manually overridden to role `["e"]` on cel `1`.
@@ -281,7 +292,7 @@ fn union_cel_set_integrates_correction_only_cel_in_natural_order_and_fallback() 
         touch(&root.join(name));
     }
 
-    let preset = CheckerPreset::default_lo_genga_6sec();
+    let preset = test_custom_studio_preset();
     let cut = parse_cut_folder(root, &preset).unwrap();
     let track_a = cut.track_by_name("A").expect("track A");
 
@@ -345,7 +356,7 @@ fn tp_parser_handles_retakes_timesheets_ignored_and_empty_dirs() {
     fs::create_dir_all(root.join("empty_folder")).unwrap();
     touch(&root.join("notes_only/readme.txt"));
 
-    let preset = CheckerPreset::default_lo_genga_6sec(); // mode = Auto -> detects TP!
+    let preset = test_custom_studio_preset(); // mode = Auto -> detects TP!
     let cut = parse_cut_folder(root, &preset).unwrap();
 
     assert_eq!(cut.stage, WorkStage::Tp);
@@ -392,12 +403,12 @@ fn lo_genga_folder_with_zold_archive_subfolder_is_not_misclassified_as_tp() {
         "zLO_1.png",
         "zLO_1eje.png",
         "zLO_2.png",
-        "zzDM2_05_022_ts1e.psd",
+        "cut01_022_ts1e.psd",
     ] {
         touch(&root.join(name));
     }
 
-    let preset = CheckerPreset::default_lo_genga_6sec();
+    let preset = test_custom_studio_preset();
     let cut = parse_cut_folder(root, &preset).unwrap();
 
     assert_eq!(cut.stage, WorkStage::Layout);
@@ -506,6 +517,18 @@ fn preset_toml_roundtrip_partial_exports_no_abs_paths_conflicts_and_discovery() 
 
     store.set_last_used("StudioA_Copy").unwrap();
     assert_eq!(store.resolve_last_used().preset.name, "StudioA_Copy");
+    assert!(store.list_saved_preset_names().contains("StudioA_Copy"));
+
+    // Deleting a saved custom preset removes it from disk and resets last-used fallback.
+    assert!(store.delete_preset("StudioA_Copy").unwrap());
+    assert!(!store.list_saved_preset_names().contains("StudioA_Copy"));
+    assert!(store.load_preset("StudioA_Copy").is_err());
+    assert_eq!(
+        store.resolve_last_used().preset.name,
+        "Default_LO_Genga_6sec"
+    );
+    // Deleting a non-existent preset is a clean no-op.
+    assert!(!store.delete_preset("StudioA_Copy").unwrap());
 
     // Project root auto-discovery
     let cut_dir = TempDir::new().unwrap();
@@ -517,6 +540,74 @@ fn preset_toml_roundtrip_partial_exports_no_abs_paths_conflicts_and_discovery() 
         .unwrap();
     let discovered = PresetStore::discover_project_preset(cut_dir.path()).unwrap();
     assert_eq!(discovered.as_deref(), Some(project_preset_path.as_path()));
+}
+
+#[test]
+fn tp_bare_r_retake_folders_bind_as_parent_cel_names() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    touch(&root.join("A_R/a0001.tga"));
+    touch(&root.join("A_R/a0002.tga"));
+    touch(&root.join("B_R/b0001.tga"));
+    touch(&root.join("C_R2/c0001.tga"));
+
+    let preset = CheckerPreset::default_lo_genga_6sec();
+    let cut = parse_cut_folder(root, &preset).unwrap();
+
+    assert_eq!(cut.stage, WorkStage::Tp);
+    let track_a = cut.track_by_name("A").expect("A_R should parse as cel A");
+    assert_eq!(track_a.retake, Some(1));
+    assert_eq!(track_a.cel_sets.len(), 2);
+
+    let track_b = cut.track_by_name("B").expect("B_R should parse as cel B");
+    assert_eq!(track_b.retake, Some(1));
+
+    let track_c = cut.track_by_name("C").expect("C_R2 should parse as cel C");
+    assert_eq!(track_c.retake, Some(2));
+}
+
+#[test]
+fn custom_wildcard_and_token_naming_rules_support_external_studio_formats() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    touch(&root.join("ep01_c012_A_0001.png"));
+    touch(&root.join("ep01_c012_A_0002e.png"));
+    touch(&root.join("c012_B003a.png"));
+    touch(&root.join("c012_BG_sky.png"));
+    touch(&root.join("c012_sheet_02.jpg"));
+    touch(&root.join("ep01_c012_A_0001_bak.png"));
+
+    let mut preset = CheckerPreset::default_lo_genga_6sec();
+    preset.naming.roles = vec!["e".into()];
+    preset.naming.cel_patterns = vec![
+        "{*}_{cel}_{num}{role}".into(),
+        "{*}_{cel}{num}{branch}".into(),
+    ];
+    preset.naming.bg_patterns = vec!["*BG*".into()];
+    preset.naming.timesheet_patterns = vec!["*sheet*{page}*".into()];
+    preset.naming.ignore_patterns = vec!["*_bak*".into()];
+
+    let cut = parse_cut_folder(root, &preset).unwrap();
+    assert_eq!(cut.stage, WorkStage::Layout);
+    assert_eq!(cut.timesheets.len(), 1);
+    assert_eq!(cut.timesheets[0].page_number, 2);
+    assert_eq!(cut.zlo_items.len(), 1);
+
+    let track_a = cut.track_by_name("A").expect("track A matched");
+    assert!(track_a.cel_sets.contains_key(&CelNumber::plain(1)));
+    assert!(track_a.cel_sets.contains_key(&CelNumber::plain(2)));
+    assert_eq!(track_a.cel_sets[&CelNumber::plain(1)].layers.len(), 1);
+
+    let track_b = cut.track_by_name("B").expect("track B matched");
+    assert!(track_b.cel_sets.contains_key(&CelNumber::new(3, Some("a"))));
+
+    // Verify PureWhiteKey serde round-trip
+    let json = serde_json::to_string(&BlendMode::PureWhiteKey).unwrap();
+    assert_eq!(json, "\"pure_white_key\"");
+    let decoded: BlendMode = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, BlendMode::PureWhiteKey);
 }
 
 // ---------------------------------------------------------------------------

@@ -29,7 +29,8 @@
 use std::path::Path;
 
 use anime_checker::{
-    BlendMode, CelNumber, LayerTransform, TrackId, ZLayerId, ZQuickPlacement, ZloPlacement,
+    BlendMode, CelNumber, LayerTransform, TrackId, WorkStage, ZLayerId, ZQuickPlacement,
+    ZloPlacement,
 };
 use eframe::egui::{self, Color32, Context, CornerRadius, RichText, Stroke, Ui};
 
@@ -113,6 +114,54 @@ pub fn show_guide_panel(
             // scrollable layer list (identical to `panels.rs::render_layers_tab`).
             if session.left_panel_tab == LeftPanelTab::Assets {
                 render_selected_layer_opacity_card(ui, session, cut, s, t, &mut actions);
+                if cut.stage == WorkStage::Tp && !cut.tracks.is_empty() {
+                    let all_pure_white = cut.tracks.iter().all(|tr| {
+                        session
+                            .track_blends
+                            .get(&tr.track_id)
+                            .copied()
+                            .unwrap_or(tr.default_blend)
+                            == BlendMode::PureWhiteKey
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                        if paint_compact_chip(ui, "255白抜き", all_pure_white, t)
+                            .on_hover_text("RGB(255,255,255) のみを透過（TP抜き白）")
+                            .clicked()
+                        {
+                            let next = if all_pure_white {
+                                BlendMode::Alpha
+                            } else {
+                                BlendMode::PureWhiteKey
+                            };
+                            for tr in &cut.tracks {
+                                actions.push(CheckerAction::SetTrackBlend(tr.track_id, next));
+                            }
+                        }
+                    });
+                }
+                let cut_roles = session.cut_correction_roles();
+                if !cut_roles.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                        ui.label(
+                            RichText::new(s.checker_roles_label)
+                                .small()
+                                .color(t.text_muted),
+                        );
+                        for role in &cut_roles {
+                            let visible = !session.hidden_roles.contains(role);
+                            if paint_compact_chip(ui, role, visible, t)
+                                .on_hover_text(s.checker_toggle_visibility)
+                                .clicked()
+                            {
+                                actions.push(CheckerAction::ToggleRoleVisible(role.clone()));
+                            }
+                        }
+                    });
+                }
                 ui.add_space(4.0);
             }
 
@@ -302,7 +351,7 @@ fn render_layers_tab(
 
     for track in ordered_tracks {
         let group_key = format!("track_{}", track.track_id.0);
-        let collapsed = is_group_collapsed(ui.ctx(), &group_key);
+        let collapsed = is_group_collapsed(ui.ctx(), &cut.root_dir, &group_key, false);
         let track_visible = !session.hidden_tracks.contains(&track.track_id);
         let is_selected =
             session.selected_layer_zlo.is_none() && session.active_track_id == Some(track.track_id);
@@ -360,7 +409,7 @@ fn render_layers_tab(
             child.add_space(4.0);
             if paint_disclosure_chevron(&mut child, collapsed, t).clicked() {
                 sub_button_clicked = true;
-                toggle_group_collapsed(child.ctx(), &group_key);
+                toggle_group_collapsed(child.ctx(), &cut.root_dir, &group_key, false);
             }
             if paint_eye_toggle(
                 &mut child,
@@ -420,6 +469,14 @@ fn render_layers_tab(
                         next_blend_mode(cur_blend),
                     ));
                 }
+                let is_solo_track = session.solo_track_id == Some(track.track_id);
+                if paint_compact_chip(ui, "S", is_solo_track, t)
+                    .on_hover_text(s.checker_solo_track_hint)
+                    .clicked()
+                {
+                    sub_button_clicked = true;
+                    actions.push(CheckerAction::ToggleSoloTrack(track.track_id));
+                }
                 if opacity_pct < 100 {
                     ui.label(
                         RichText::new(format!("{opacity_pct}%"))
@@ -471,7 +528,7 @@ fn render_layers_tab(
                     }
                 } else {
                     let sub_key = format!("cel_{}_{cel_num}", track.track_id.0);
-                    let sub_collapsed = is_group_collapsed(ui.ctx(), &sub_key);
+                    let sub_collapsed = is_group_collapsed(ui.ctx(), &cut.root_dir, &sub_key, true);
                     let any_visible = ordered
                         .iter()
                         .any(|e| !session.hidden_paths.contains(&e.path));
@@ -495,7 +552,7 @@ fn render_layers_tab(
                         child.add_space(12.0 + 4.0);
                         if paint_disclosure_chevron(&mut child, sub_collapsed, t).clicked() {
                             sub_button_clicked = true;
-                            toggle_group_collapsed(child.ctx(), &sub_key);
+                            toggle_group_collapsed(child.ctx(), &cut.root_dir, &sub_key, true);
                         }
                         if paint_eye_toggle(
                             &mut child,
@@ -633,7 +690,7 @@ fn render_layers_tab(
         ui.add_space(2.0);
 
         let zlo_group_key = "lo_bg_book_section";
-        let zlo_collapsed = is_group_collapsed(ui.ctx(), zlo_group_key);
+        let zlo_collapsed = is_group_collapsed(ui.ctx(), &cut.root_dir, zlo_group_key, false);
         let any_zlo_visible = cut.zlo_items.iter().any(|z| z.visible);
 
         ui.push_id("lo_bg_book_header", |ui| {
@@ -653,7 +710,7 @@ fn render_layers_tab(
             child.add_space(4.0);
             if paint_disclosure_chevron(&mut child, zlo_collapsed, t).clicked() {
                 sub_button_clicked = true;
-                toggle_group_collapsed(child.ctx(), zlo_group_key);
+                toggle_group_collapsed(child.ctx(), &cut.root_dir, zlo_group_key, false);
             }
             if paint_eye_toggle(
                 &mut child,
@@ -689,7 +746,7 @@ fn render_layers_tab(
                 .truncate(),
             );
             if !sub_button_clicked && row_resp.clicked() {
-                toggle_group_collapsed(ui.ctx(), zlo_group_key);
+                toggle_group_collapsed(ui.ctx(), &cut.root_dir, zlo_group_key, false);
             }
         });
 
@@ -707,7 +764,7 @@ fn render_layers_tab(
         ui.add_space(2.0);
 
         let ts_group_key = "timesheets_section";
-        let ts_collapsed = is_group_collapsed(ui.ctx(), ts_group_key);
+        let ts_collapsed = is_group_collapsed(ui.ctx(), &cut.root_dir, ts_group_key, false);
 
         ui.push_id("timesheets_header", |ui| {
             let (rect, row_resp) = ui.allocate_exact_size(
@@ -726,7 +783,7 @@ fn render_layers_tab(
             child.add_space(4.0);
             if paint_disclosure_chevron(&mut child, ts_collapsed, t).clicked() {
                 sub_button_clicked = true;
-                toggle_group_collapsed(child.ctx(), ts_group_key);
+                toggle_group_collapsed(child.ctx(), &cut.root_dir, ts_group_key, false);
             }
             if paint_eye_toggle(
                 &mut child,
@@ -758,7 +815,7 @@ fn render_layers_tab(
                 .truncate(),
             );
             if !sub_button_clicked && row_resp.clicked() {
-                toggle_group_collapsed(ui.ctx(), ts_group_key);
+                toggle_group_collapsed(ui.ctx(), &cut.root_dir, ts_group_key, false);
             }
         });
 
@@ -1005,7 +1062,7 @@ fn render_lo_bg_book_item(
         .ordered_layers(&session.active_preset.naming.roles);
     let has_children = ordered.len() > 1;
     let item_key = format!("zlo_item_{}", zlo.id.0);
-    let collapsed = is_group_collapsed(ui.ctx(), &item_key);
+    let collapsed = is_group_collapsed(ui.ctx(), &cut.root_dir, &item_key, true);
     let primary_path = ordered.last().map(|e| e.path.as_path());
     let is_solo = primary_path.is_some_and(|p| session.solo_preview_path.as_deref() == Some(p));
     let is_selected = session.selected_layer_zlo == Some(zlo.id);
@@ -1040,7 +1097,7 @@ fn render_lo_bg_book_item(
         if has_children {
             if paint_disclosure_chevron(&mut child, collapsed, t).clicked() {
                 sub_button_clicked = true;
-                toggle_group_collapsed(child.ctx(), &item_key);
+                toggle_group_collapsed(child.ctx(), &cut.root_dir, &item_key, true);
             }
         } else {
             child.add_space(16.0);
@@ -1621,15 +1678,15 @@ fn paint_micro_arrow(ui: &mut Ui, up: bool, enabled: bool, t: &StudioTokens) -> 
     resp
 }
 
-fn is_group_collapsed(ctx: &Context, key: &str) -> bool {
-    let id = egui::Id::new(("checker_layer_collapsed", key));
-    ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false))
+fn is_group_collapsed(ctx: &Context, cut_root: &Path, key: &str, default_collapsed: bool) -> bool {
+    let id = egui::Id::new(("checker_layer_collapsed", cut_root, key));
+    ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(default_collapsed))
 }
 
-fn toggle_group_collapsed(ctx: &Context, key: &str) {
-    let id = egui::Id::new(("checker_layer_collapsed", key));
+fn toggle_group_collapsed(ctx: &Context, cut_root: &Path, key: &str, default_collapsed: bool) {
+    let id = egui::Id::new(("checker_layer_collapsed", cut_root, key));
     ctx.data_mut(|d| {
-        let cur = d.get_temp::<bool>(id).unwrap_or(false);
+        let cur = d.get_temp::<bool>(id).unwrap_or(default_collapsed);
         d.insert_temp(id, !cur);
     });
 }
@@ -1658,6 +1715,7 @@ fn blend_mode_short(mode: BlendMode) -> &'static str {
     match mode {
         BlendMode::Multiply => "Mul",
         BlendMode::LumaKeyWhite => "Key",
+        BlendMode::PureWhiteKey => "W255",
         BlendMode::Alpha => "Norm",
     }
 }
@@ -1665,7 +1723,8 @@ fn blend_mode_short(mode: BlendMode) -> &'static str {
 fn next_blend_mode(mode: BlendMode) -> BlendMode {
     match mode {
         BlendMode::Multiply => BlendMode::LumaKeyWhite,
-        BlendMode::LumaKeyWhite => BlendMode::Alpha,
+        BlendMode::LumaKeyWhite => BlendMode::PureWhiteKey,
+        BlendMode::PureWhiteKey => BlendMode::Alpha,
         BlendMode::Alpha => BlendMode::Multiply,
     }
 }
@@ -1674,6 +1733,7 @@ fn blend_mode_buttons(ui: &mut Ui, current: BlendMode, mut on_pick: impl FnMut(B
     for (mode, label) in [
         (BlendMode::Multiply, "Mul"),
         (BlendMode::LumaKeyWhite, "Key"),
+        (BlendMode::PureWhiteKey, "W255"),
         (BlendMode::Alpha, "Norm"),
     ] {
         let selected = current == mode;

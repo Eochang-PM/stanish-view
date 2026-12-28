@@ -5,7 +5,7 @@
 //! quick-pick cel placement, `Alt + Wheel` isotropic 2D zoom, separate floating Full Sheet
 //! viewer window, and 4-point block calibration mode.
 
-use anime_checker::{CellMark, ColumnId, SheetBlockRect, SheetColumn};
+use anime_checker::{CellMark, ColumnId, SheetBlockRect, SheetColumn, TrackId};
 use eframe::egui::{
     self, Align2, Color32, Context, CursorIcon, FontId, Id, Pos2, Rect, RichText, Sense, Stroke,
     Ui, Vec2,
@@ -90,6 +90,14 @@ pub fn strip_block_hit_test(
 struct StripContextHit {
     global_frame: u32,
     column_id: Option<ColumnId>,
+}
+
+#[derive(Clone)]
+struct MarkDragState {
+    track_id: TrackId,
+    from_frame: u32,
+    mark: CellMark,
+    current_frame: u32,
 }
 
 /// Renders the right-docked vertical X-Sheet panel and returns pure [`CheckerAction`]s.
@@ -729,6 +737,17 @@ fn render_vertical_strip_timeline(
         }
     }
 
+    let mark_drag_mem_id = Id::new("anime_checker_mark_drag");
+    let mut active_mark_drag: Option<MarkDragState> =
+        ui.memory(|m| m.data.get_temp(mark_drag_mem_id));
+    if active_mark_drag.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        active_mark_drag = None;
+    }
+    let strip_pointer_pos =
+        ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+    let strip_press_origin = ui.input(|i| i.pointer.press_origin());
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+
     let scroll_out = scroll_area.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
 
@@ -766,6 +785,19 @@ fn render_vertical_strip_timeline(
                     slice_rect.max,
                 );
                 let row_h = grid_rect.height() / frames_per_block as f32;
+
+                // Update target frame when dragging a placed cel mark vertically across blocks
+                if primary_down {
+                    if let (Some(drag), Some(pos)) = (active_mark_drag.as_mut(), strip_pointer_pos)
+                    {
+                        if pos.y >= grid_rect.min.y && pos.y <= grid_rect.max.y {
+                            let ly = ((pos.y - grid_rect.min.y) / grid_rect.height().max(1.0))
+                                .clamp(0.0, 0.9999);
+                            let f_in_block = (ly * frames_per_block as f32).floor() as u32;
+                            drag.current_frame = start_frame + f_in_block;
+                        }
+                    }
+                }
 
                 // Base paper backdrop
                 let page_bg = if t.dark {
@@ -845,6 +877,35 @@ fn render_vertical_strip_timeline(
                         Stroke::new(line_w, line_col),
                     );
 
+                    // Dim frames past the cut's end frame while keeping them right-clickable
+                    if global_frame >= session.clock.total_frames {
+                        let dim = if t.dark {
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 78)
+                        } else {
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 36)
+                        };
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(grid_rect.min.x, y0),
+                                Pos2::new(grid_rect.max.x, y1),
+                            ),
+                            0.0,
+                            dim,
+                        );
+                    }
+                    // Crisp crimson end-of-cut line on the bottom edge of the final frame
+                    if global_frame + 1 == session.clock.total_frames
+                        && session.clock.total_frames < layout.total_frames()
+                    {
+                        painter.line_segment(
+                            [
+                                Pos2::new(grid_rect.min.x, y1),
+                                Pos2::new(grid_rect.max.x, y1),
+                            ],
+                            Stroke::new(2.0_f32, t.retake),
+                        );
+                    }
+
                     if let (Some(lo), Some(hi)) = (session.clock.loop_in, session.clock.loop_out) {
                         if global_frame >= lo && global_frame <= hi {
                             painter.rect_filled(
@@ -858,19 +919,56 @@ fn render_vertical_strip_timeline(
                         }
                     }
 
-                    if f_in_block % 6 == 0 || global_frame == current_frame {
+                    // 1-based anime sheet ruler ticks aligned to the bottom ruling line (`y1`)
+                    // of every 6th frame (frame 6 = 00+06, frame 24 = 01+00, etc.).
+                    if (f_in_block + 1) % 6 == 0 {
+                        let tick_1based = global_frame + 1;
                         let tc =
-                            format_timecode(u64::from(global_frame), TimecodeFormat::AnimeSheet24);
+                            format_timecode(u64::from(tick_1based), TimecodeFormat::AnimeSheet24);
+                        let is_second = tick_1based % 24 == 0;
+                        let tick_y = y1.min(ruler_rect.max.y - ruler_font_size * 0.55);
+                        painter.line_segment(
+                            [
+                                Pos2::new(ruler_rect.max.x - 3.5, y1),
+                                Pos2::new(ruler_rect.max.x, y1),
+                            ],
+                            Stroke::new(
+                                if is_second { 1.4_f32 } else { 1.0_f32 },
+                                if is_second {
+                                    t.text_primary
+                                } else {
+                                    t.text_muted
+                                },
+                            ),
+                        );
+                        painter.text(
+                            Pos2::new(ruler_rect.max.x - 5.0, tick_y),
+                            Align2::RIGHT_CENTER,
+                            tc,
+                            FontId::monospace(ruler_font_size),
+                            if is_second {
+                                t.text_primary
+                            } else {
+                                t.text_muted
+                            },
+                        );
+                    }
+                    if global_frame == current_frame {
+                        let tc = format_timecode(
+                            u64::from(global_frame + 1),
+                            TimecodeFormat::AnimeSheet24,
+                        );
+                        let badge_rect = Rect::from_min_max(
+                            Pos2::new(ruler_rect.min.x + 1.0, y0),
+                            Pos2::new(ruler_rect.max.x - 1.0, y1),
+                        );
+                        painter.rect_filled(badge_rect, 2.0, ruler_bg);
                         painter.text(
                             Pos2::new(ruler_rect.max.x - 5.0, (y0 + y1) * 0.5),
                             Align2::RIGHT_CENTER,
                             tc,
                             FontId::monospace(ruler_font_size),
-                            if global_frame == current_frame {
-                                t.accent
-                            } else {
-                                t.text_muted
-                            },
+                            t.accent,
                         );
                     }
 
@@ -885,40 +983,100 @@ fn render_vertical_strip_timeline(
                         let cx_mid = (cx0 + cx1) * 0.5;
                         let cy_mid = (y0 + y1) * 0.5;
 
+                        let cell_rect = Rect::from_min_max(Pos2::new(cx0, y0), Pos2::new(cx1, y1));
+                        let is_drag_source = active_mark_drag
+                            .as_ref()
+                            .is_some_and(|d| d.track_id == tid && d.from_frame == global_frame);
+                        let is_drag_target = active_mark_drag
+                            .as_ref()
+                            .is_some_and(|d| d.track_id == tid && d.current_frame == global_frame);
+
                         let explicit_mark = session
                             .timeline
                             .tracks
                             .get(&tid)
                             .and_then(|tr| tr.marks.get(&global_frame));
-                        match explicit_mark {
-                            Some(CellMark::Cel(num)) => {
+                        if is_drag_source {
+                            painter.rect_stroke(
+                                cell_rect.shrink(1.0),
+                                2.0,
+                                Stroke::new(1.0_f32, t.text_muted),
+                                egui::StrokeKind::Inside,
+                            );
+                            if let Some(mark) = explicit_mark {
+                                let label = match mark {
+                                    CellMark::Cel(num) => num.to_string(),
+                                    CellMark::Blank => "×".to_owned(),
+                                };
                                 painter.text(
                                     Pos2::new(cx_mid, cy_mid),
                                     Align2::CENTER_CENTER,
-                                    num.to_string(),
+                                    label,
                                     FontId::monospace(mark_font_size),
-                                    t.text_primary,
+                                    t.text_muted,
                                 );
                             }
-                            Some(CellMark::Blank) => {
-                                painter.text(
-                                    Pos2::new(cx_mid, cy_mid),
-                                    Align2::CENTER_CENTER,
-                                    "×",
-                                    FontId::monospace(mark_font_size),
-                                    t.retake,
-                                );
-                            }
-                            None => {
-                                if session.timeline.effective_cel(tid, global_frame).is_some() {
-                                    painter.line_segment(
-                                        [Pos2::new(cx_mid, y0 + 1.0), Pos2::new(cx_mid, y1 - 1.0)],
-                                        Stroke::new(
-                                            1.2_f32,
-                                            Color32::from_rgba_unmultiplied(160, 175, 200, 120),
-                                        ),
+                        } else {
+                            match explicit_mark {
+                                Some(CellMark::Cel(num)) => {
+                                    painter.text(
+                                        Pos2::new(cx_mid, cy_mid),
+                                        Align2::CENTER_CENTER,
+                                        num.to_string(),
+                                        FontId::monospace(mark_font_size),
+                                        t.text_primary,
                                     );
                                 }
+                                Some(CellMark::Blank) => {
+                                    painter.text(
+                                        Pos2::new(cx_mid, cy_mid),
+                                        Align2::CENTER_CENTER,
+                                        "×",
+                                        FontId::monospace(mark_font_size),
+                                        t.retake,
+                                    );
+                                }
+                                None => {
+                                    if session.timeline.effective_cel(tid, global_frame).is_some() {
+                                        painter.line_segment(
+                                            [
+                                                Pos2::new(cx_mid, y0 + 1.0),
+                                                Pos2::new(cx_mid, y1 - 1.0),
+                                            ],
+                                            Stroke::new(
+                                                1.2_f32,
+                                                Color32::from_rgba_unmultiplied(160, 175, 200, 120),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if is_drag_target {
+                            if let Some(drag) = active_mark_drag.as_ref() {
+                                painter.rect_filled(
+                                    cell_rect.shrink(0.5),
+                                    2.0,
+                                    Color32::from_rgba_unmultiplied(79, 140, 255, 115),
+                                );
+                                painter.rect_stroke(
+                                    cell_rect.shrink(0.5),
+                                    2.0,
+                                    Stroke::new(1.5_f32, t.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let (label, color) = match &drag.mark {
+                                    CellMark::Cel(num) => (num.to_string(), t.text_primary),
+                                    CellMark::Blank => ("×".to_owned(), t.retake),
+                                };
+                                painter.text(
+                                    Pos2::new(cx_mid, cy_mid),
+                                    Align2::CENTER_CENTER,
+                                    label,
+                                    FontId::monospace(mark_font_size),
+                                    color,
+                                );
                             }
                         }
                     }
@@ -962,15 +1120,99 @@ fn render_vertical_strip_timeline(
                     }
                 }
 
-                // Hover cursor hint for scrubbing
-                if slice_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                // Hover cursor hint: Grab over placed marks (draggable), PointingHand for scrub
+                if active_mark_drag.is_some() {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                } else if slice_resp.hovered() {
+                    let hovering_mark = strip_pointer_pos.is_some_and(|pos| {
+                        if !grid_rect.contains(pos) {
+                            return false;
+                        }
+                        let lx = (pos.x - grid_rect.min.x) / grid_rect.width().max(1.0);
+                        let ly = (pos.y - grid_rect.min.y) / grid_rect.height().max(1.0);
+                        let (gf, col_id) = strip_block_hit_test(
+                            lx,
+                            ly,
+                            frames_per_block,
+                            start_frame,
+                            &layout.columns,
+                            b_col_min,
+                            b_col_max,
+                        );
+                        col_id
+                            .and_then(|cid| {
+                                layout
+                                    .columns
+                                    .iter()
+                                    .find(|c| c.id == cid)
+                                    .and_then(|c| c.track_id)
+                            })
+                            .is_some_and(|tid| {
+                                session
+                                    .timeline
+                                    .tracks
+                                    .get(&tid)
+                                    .is_some_and(|tr| tr.marks.contains_key(&gf))
+                            })
+                    });
+                    ui.ctx().set_cursor_icon(if hovering_mark {
+                        CursorIcon::Grab
+                    } else {
+                        CursorIcon::PointingHand
+                    });
                 }
 
                 // Video-editor-style interaction:
                 // - Alt + Left-click or Middle-click: instant mark delete
-                // - Left-click or Left-drag anywhere: immediate seek & scrub (NEVER places marks!)
+                // - Left-drag starting on a placed cel mark: drag-to-move mark vertically
+                // - Left-click or Left-drag on empty cell / ruler: immediate seek & scrub
                 let alt_held = ui.input(|i| i.modifiers.alt);
+                if !alt_held
+                    && active_mark_drag.is_none()
+                    && slice_resp.drag_started_by(egui::PointerButton::Primary)
+                {
+                    if let Some(pos) =
+                        strip_press_origin.or_else(|| slice_resp.interact_pointer_pos())
+                    {
+                        if grid_rect.contains(pos) {
+                            let lx = (pos.x - grid_rect.min.x) / grid_rect.width().max(1.0);
+                            let ly = (pos.y - grid_rect.min.y) / grid_rect.height().max(1.0);
+                            let (gf, col_id) = strip_block_hit_test(
+                                lx,
+                                ly,
+                                frames_per_block,
+                                start_frame,
+                                &layout.columns,
+                                b_col_min,
+                                b_col_max,
+                            );
+                            if let Some(tid) = col_id.and_then(|cid| {
+                                layout
+                                    .columns
+                                    .iter()
+                                    .find(|c| c.id == cid)
+                                    .and_then(|c| c.track_id)
+                            }) {
+                                if let Some(mark) = session
+                                    .timeline
+                                    .tracks
+                                    .get(&tid)
+                                    .and_then(|tr| tr.marks.get(&gf))
+                                    .cloned()
+                                {
+                                    active_mark_drag = Some(MarkDragState {
+                                        track_id: tid,
+                                        from_frame: gf,
+                                        mark,
+                                        current_frame: gf,
+                                    });
+                                    actions.push(CheckerAction::SelectActiveTrack(tid));
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let quick_delete =
                     slice_resp.middle_clicked() || (slice_resp.clicked() && alt_held);
                 if quick_delete {
@@ -1004,8 +1246,9 @@ fn render_vertical_strip_timeline(
                         }
                         actions.push(CheckerAction::SeekFrame(gf));
                     }
-                } else if slice_resp.clicked_by(egui::PointerButton::Primary)
-                    || slice_resp.dragged_by(egui::PointerButton::Primary)
+                } else if active_mark_drag.is_none()
+                    && (slice_resp.clicked_by(egui::PointerButton::Primary)
+                        || slice_resp.dragged_by(egui::PointerButton::Primary))
                 {
                     if let Some(pos) = slice_resp.interact_pointer_pos() {
                         let lx = (pos.x - grid_rect.min.x) / grid_rect.width().max(1.0);
@@ -1068,9 +1311,27 @@ fn render_vertical_strip_timeline(
         let _ = ref_uv;
     });
 
+    if let Some(drag) = active_mark_drag.as_ref() {
+        if !primary_down {
+            if drag.current_frame != drag.from_frame {
+                actions.push(CheckerAction::MoveCellMark {
+                    track_id: drag.track_id,
+                    from_frame: drag.from_frame,
+                    to_frame: drag.current_frame,
+                });
+                actions.push(CheckerAction::SeekFrame(drag.current_frame));
+            }
+            active_mark_drag = None;
+        }
+    }
     ui.memory_mut(|m| {
+        if let Some(drag) = active_mark_drag {
+            m.data.insert_temp(mark_drag_mem_id, drag);
+        } else {
+            m.data.remove::<MarkDragState>(mark_drag_mem_id);
+        }
         m.data
-            .insert_temp(scroll_x_mem_id, scroll_out.state.offset.x)
+            .insert_temp(scroll_x_mem_id, scroll_out.state.offset.x);
     });
 }
 
@@ -1108,7 +1369,10 @@ fn render_cell_context_menu(
                 .map(|tr| tr.display_label())
         })
         .unwrap_or_default();
-    let tc = format_timecode(u64::from(hit.global_frame), TimecodeFormat::AnimeSheet24);
+    let tc = format_timecode(
+        u64::from(hit.global_frame + 1),
+        TimecodeFormat::AnimeSheet24,
+    );
     let title = if track_name.is_empty() {
         format!("Frame {} ({tc})", hit.global_frame + 1)
     } else {
@@ -1165,6 +1429,25 @@ fn render_cell_context_menu(
             actions.push(CheckerAction::SeekFrame(hit.global_frame));
             ui.close();
         }
+    }
+
+    ui.separator();
+    if ui
+        .button(format!(
+            "{} (#{})",
+            s.checker_set_cut_end,
+            hit.global_frame + 1
+        ))
+        .clicked()
+    {
+        actions.push(CheckerAction::SetCutLength(hit.global_frame + 1));
+        ui.close();
+    }
+    if session.clock.total_frames != session.layout.total_frames()
+        && ui.button(s.checker_reset_cut_end).clicked()
+    {
+        actions.push(CheckerAction::ResetCutLength);
+        ui.close();
     }
 
     ui.separator();

@@ -555,6 +555,12 @@ pub enum StudioIcon {
     Loop,
     Subtitles,
     AudioTrack,
+    Checker,
+    Viewer,
+    CameraFrame,
+    CropFrame,
+    OnionSkin,
+    FlipH,
 }
 
 /// Compact floating-island icon button (`26 x 24` px) with hover/active
@@ -910,6 +916,115 @@ fn paint_studio_icon(
             );
             painter.rect_stroke(left_cup, 1.5, s, egui::StrokeKind::Inside);
             painter.rect_stroke(right_cup, 1.5, s, egui::StrokeKind::Inside);
+        }
+        StudioIcon::Checker => {
+            // Minimalist vertical anime X-Sheet grid icon.
+            let sheet = egui::Rect::from_center_size(c, Vec2::new(11.6, 12.6));
+            painter.rect_stroke(sheet, 1.5, s, egui::StrokeKind::Inside);
+            // Header divider
+            painter.line_segment(
+                [
+                    egui::pos2(sheet.min.x + 1.0, c.y - 2.6),
+                    egui::pos2(sheet.max.x - 1.0, c.y - 2.6),
+                ],
+                thin,
+            );
+            // Column dividers
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - 1.8, sheet.min.y + 1.0),
+                    egui::pos2(c.x - 1.8, sheet.max.y - 1.0),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + 1.8, sheet.min.y + 1.0),
+                    egui::pos2(c.x + 1.8, sheet.max.y - 1.0),
+                ],
+                thin,
+            );
+            // Beat row line
+            painter.line_segment(
+                [
+                    egui::pos2(sheet.min.x + 1.0, c.y + 1.6),
+                    egui::pos2(sheet.max.x - 1.0, c.y + 1.6),
+                ],
+                thin,
+            );
+        }
+        StudioIcon::Viewer => {
+            // Minimalist image/media viewer frame with landscape silhouette & sun dot.
+            let frame = egui::Rect::from_center_size(c, Vec2::new(13.0, 10.0));
+            painter.rect_stroke(frame, 1.8, s, egui::StrokeKind::Inside);
+            painter.circle_filled(egui::pos2(c.x - 3.0, c.y - 1.8), 1.15, fg);
+            let peaks = vec![
+                egui::pos2(frame.min.x + 1.4, frame.max.y - 1.4),
+                egui::pos2(c.x - 1.0, c.y + 0.6),
+                egui::pos2(c.x + 0.6, c.y + 2.0),
+                egui::pos2(c.x + 2.8, c.y - 0.8),
+                egui::pos2(frame.max.x - 1.4, frame.max.y - 1.4),
+            ];
+            painter.add(egui::Shape::line(peaks, thin));
+        }
+        StudioIcon::CameraFrame => {
+            // 16:9 camera viewfinder frame with subtle center cross.
+            let frame = egui::Rect::from_center_size(c, Vec2::new(13.2, 8.8));
+            painter.rect_stroke(frame, 1.2, s, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [egui::pos2(c.x - 2.2, c.y), egui::pos2(c.x + 2.2, c.y)],
+                thin,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 2.0), egui::pos2(c.x, c.y + 2.0)],
+                thin,
+            );
+        }
+        StudioIcon::CropFrame => {
+            // Four crisp corner brackets for region selection.
+            let rx = 5.6_f32;
+            let ry = 4.6_f32;
+            let arm = 3.0_f32;
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = egui::pos2(c.x + sx * rx, c.y + sy * ry);
+                painter.add(egui::Shape::line(
+                    vec![
+                        egui::pos2(corner.x - sx * arm, corner.y),
+                        corner,
+                        egui::pos2(corner.x, corner.y - sy * arm),
+                    ],
+                    s,
+                ));
+            }
+        }
+        StudioIcon::OnionSkin => {
+            // Overlapping offset circles evoking prev/current/next cel translucency.
+            let ghost = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 125);
+            painter.circle_stroke(
+                egui::pos2(c.x - 2.6, c.y),
+                4.0,
+                Stroke::new(1.15_f32, ghost),
+            );
+            painter.circle_stroke(egui::pos2(c.x + 2.4, c.y), 4.2, s);
+        }
+        StudioIcon::FlipH => {
+            // Vertical mirror axis with opposing triangles.
+            painter.line_segment(
+                [egui::pos2(c.x, c.y - 5.6), egui::pos2(c.x, c.y + 5.6)],
+                thin,
+            );
+            let left_tri = vec![
+                egui::pos2(c.x - 1.8, c.y - 3.8),
+                egui::pos2(c.x - 6.0, c.y + 3.4),
+                egui::pos2(c.x - 1.8, c.y + 3.4),
+            ];
+            painter.add(egui::Shape::closed_line(left_tri, thin));
+            let right_tri = vec![
+                egui::pos2(c.x + 1.8, c.y - 3.8),
+                egui::pos2(c.x + 6.0, c.y + 3.4),
+                egui::pos2(c.x + 1.8, c.y + 3.4),
+            ];
+            painter.add(egui::Shape::convex_polygon(right_tri, fg, Stroke::NONE));
         }
     }
 }

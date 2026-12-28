@@ -37,6 +37,9 @@ pub enum CheckerError {
 
     #[error("not found: {0}")]
     NotFound(String),
+
+    #[error("invalid XDTS file: {0}")]
+    InvalidXdts(String),
 }
 
 /// Convenience result alias for `anime-checker`.

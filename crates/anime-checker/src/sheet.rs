@@ -143,6 +143,18 @@ impl TimesheetLayout {
         id
     }
 
+    /// Replaces all columns (e.g. when restoring a `.stanish-sheet.json` project) and
+    /// advances `next_column_id` past every restored column ID.
+    pub fn replace_columns(&mut self, columns: Vec<SheetColumn>) {
+        let next_id = columns
+            .iter()
+            .map(|c| c.id.0.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        self.columns = columns;
+        self.next_column_id = self.next_column_id.max(next_id);
+    }
+
     /// Translates a column horizontally by `delta_x` in block-local normalized units.
     pub fn move_column(&mut self, id: ColumnId, delta_x: f32) -> bool {
         let Some(col) = self.columns.iter_mut().find(|c| c.id == id) else {

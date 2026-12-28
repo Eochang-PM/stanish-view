@@ -133,6 +133,8 @@ pub enum BlendMode {
     Multiply,
     /// White-paper removal (luma key).
     LumaKeyWhite,
+    /// Exact pure-white RGB(255, 255, 255) knockout transparency (TP / paint knockout white).
+    PureWhiteKey,
 }
 
 /// Alignment anchor on the virtual canvas when mixing paper sizes (e.g., standard + A-size BG).

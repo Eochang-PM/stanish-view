@@ -155,6 +155,10 @@ enum UiMessage {
     CheckerCutFolderPicked(Option<PathBuf>),
     CheckerPresetImportPicked(Option<PathBuf>),
     CheckerPresetExportPicked(anime_checker::PresetExportKind, Option<PathBuf>),
+    CheckerProjectSavePicked(Option<PathBuf>),
+    CheckerProjectLoadPicked(Option<PathBuf>),
+    CheckerXdtsExportPicked(Option<PathBuf>),
+    CheckerXdtsImportPicked(Option<PathBuf>),
     ExternalAppExePicked(Option<PathBuf>),
     ScreenshotDirPicked(Option<PathBuf>),
     WatcherFailed(String),
@@ -3577,6 +3581,30 @@ impl StudioViewer {
                         }
                     }
                 }
+                UiMessage::CheckerProjectSavePicked(path) => {
+                    self.file_dialog_open = false;
+                    if let (Some(dest), Some(session)) = (path, self.checker.as_mut()) {
+                        session.save_project_to_path(&dest);
+                    }
+                }
+                UiMessage::CheckerProjectLoadPicked(path) => {
+                    self.file_dialog_open = false;
+                    if let (Some(file), Some(session)) = (path, self.checker.as_mut()) {
+                        session.load_project_from_path(&file, Some(ctx));
+                    }
+                }
+                UiMessage::CheckerXdtsExportPicked(path) => {
+                    self.file_dialog_open = false;
+                    if let (Some(dest), Some(session)) = (path, self.checker.as_mut()) {
+                        session.export_xdts_to_path(&dest);
+                    }
+                }
+                UiMessage::CheckerXdtsImportPicked(path) => {
+                    self.file_dialog_open = false;
+                    if let (Some(file), Some(session)) = (path, self.checker.as_mut()) {
+                        session.open_xdts_import_from_path(&file);
+                    }
+                }
                 UiMessage::ExternalAppExePicked(path) => {
                     if let Some(path) = path {
                         if self.settings_draft.new_app_name.trim().is_empty() {
@@ -3936,6 +3964,24 @@ impl StudioViewer {
             }
         });
         if dropped.is_empty() {
+            return;
+        }
+        if let Some(sheet_path) = dropped
+            .iter()
+            .find(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.to_ascii_lowercase()
+                        .ends_with(anime_checker::PROJECT_FILE_EXTENSION)
+                })
+            })
+            .cloned()
+        {
+            if !self.state.checker_mode {
+                self.toggle_checker_mode(ctx);
+            }
+            if let Some(session) = self.checker.as_mut() {
+                session.load_project_from_path(&sheet_path, Some(ctx));
+            }
             return;
         }
         if self.compare.active && self.state.current_path.is_some() {
@@ -7196,7 +7242,11 @@ impl StudioViewer {
             });
         let right_rect = right_resp.response.rect;
         let has_index_badge = !video_active && !self.state.folder.is_empty();
-        let fixed_left_chrome = if has_index_badge { 104.0_f32 } else { 56.0_f32 };
+        let fixed_left_chrome = if has_index_badge {
+            148.0_f32
+        } else {
+            100.0_f32
+        };
         let max_left_island_w = (right_rect.min.x - 24.0).max(0.0);
         let max_name_w = if self.state.config.show_full_filename {
             (max_left_island_w - fixed_left_chrome).max(24.0)
@@ -7210,8 +7260,12 @@ impl StudioViewer {
             .interactable(true)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
                 ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
-                self.render_file_island(ui, tokens, s, video_active, max_name_w, &mut outcome);
+                ui.horizontal_centered(|ui| {
+                    self.render_checker_mode_island(ui, tokens, s, &mut outcome);
+                    self.render_file_island(ui, tokens, s, video_active, max_name_w, &mut outcome);
+                });
             });
 
         let left_rect = left_resp.response.rect;
@@ -7414,12 +7468,6 @@ impl StudioViewer {
             {
                 outcome.compare = true;
             }
-            if theme::pill_button(ui, s.anime_checker, self.state.checker_mode, tokens)
-                .on_hover_text(format!("{} (Ctrl+Shift+X)", s.anime_checker))
-                .clicked()
-            {
-                outcome.checker = true;
-            }
             theme::island_divider(ui, tokens);
             if psd_active
                 && theme::icon_button(
@@ -7458,6 +7506,30 @@ impl StudioViewer {
             .clicked()
             {
                 outcome.settings = true;
+            }
+        });
+    }
+
+    /// Dedicated leftmost mode-switch island for entering Anime Checker Mode.
+    fn render_checker_mode_island(
+        &self,
+        ui: &mut Ui,
+        tokens: &theme::StudioTokens,
+        s: &crate::i18n::UiStrings,
+        outcome: &mut TopBarOutcome,
+    ) {
+        theme::island_group(ui, tokens, |ui| {
+            if theme::icon_button(
+                ui,
+                theme::StudioIcon::Checker,
+                self.state.checker_mode,
+                None,
+                tokens,
+            )
+            .on_hover_text(format!("{} (Ctrl+Shift+X)", s.anime_checker))
+            .clicked()
+            {
+                outcome.checker = true;
             }
         });
     }
@@ -10284,6 +10356,10 @@ impl StudioViewer {
         let mut open_cut_dialog = false;
         let mut import_preset_dialog = false;
         let mut export_preset_kind = None;
+        let mut save_project_dialog = false;
+        let mut load_project_dialog = false;
+        let mut export_xdts_dialog = false;
+        let mut import_xdts_dialog = false;
 
         for action in actions {
             match action {
@@ -10293,6 +10369,10 @@ impl StudioViewer {
                 crate::checker::CheckerAction::ExportPresetDialog(kind) => {
                     export_preset_kind = Some(kind);
                 }
+                crate::checker::CheckerAction::SaveProjectDialog => save_project_dialog = true,
+                crate::checker::CheckerAction::LoadProjectDialog => load_project_dialog = true,
+                crate::checker::CheckerAction::ExportXdtsDialog => export_xdts_dialog = true,
+                crate::checker::CheckerAction::ImportXdtsDialog => import_xdts_dialog = true,
                 other => session.apply_action(other, Some(ctx)),
             }
         }
@@ -10353,6 +10433,100 @@ impl StudioViewer {
                         UiMessage::CheckerPresetExportPicked(kind, picked),
                     );
                 });
+            }
+        }
+        if save_project_dialog && !self.file_dialog_open {
+            if let Some(ch) = self.checker.as_ref() {
+                if let Some(cut) = ch.cut.as_ref() {
+                    self.file_dialog_open = true;
+                    let ui_tx = self.ui_tx.clone();
+                    let c = ctx.clone();
+                    let title = s.checker_save_project;
+                    let cut_dir = cut.root_dir.clone();
+                    let cut_name = cut_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("cut");
+                    let default_name =
+                        format!("{cut_name}{}", anime_checker::PROJECT_FILE_EXTENSION);
+                    std::thread::spawn(move || {
+                        let picked = rfd::FileDialog::new()
+                            .set_title(title)
+                            .set_directory(&cut_dir)
+                            .set_file_name(&default_name)
+                            .add_filter("StAnish Sheet Project", &["json"])
+                            .save_file();
+                        notify(&ui_tx, &c, UiMessage::CheckerProjectSavePicked(picked));
+                    });
+                }
+            }
+        }
+        if load_project_dialog && !self.file_dialog_open {
+            self.file_dialog_open = true;
+            let ui_tx = self.ui_tx.clone();
+            let c = ctx.clone();
+            let title = s.checker_load_project;
+            let start_dir = self
+                .checker
+                .as_ref()
+                .and_then(|ch| ch.cut.as_ref())
+                .map(|cut| cut.root_dir.clone());
+            std::thread::spawn(move || {
+                let mut dialog = rfd::FileDialog::new()
+                    .set_title(title)
+                    .add_filter("StAnish Sheet Project", &["json"]);
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                let picked = dialog.pick_file();
+                notify(&ui_tx, &c, UiMessage::CheckerProjectLoadPicked(picked));
+            });
+        }
+        if export_xdts_dialog && !self.file_dialog_open {
+            if let Some(ch) = self.checker.as_ref() {
+                if let Some(cut) = ch.cut.as_ref() {
+                    self.file_dialog_open = true;
+                    let ui_tx = self.ui_tx.clone();
+                    let c = ctx.clone();
+                    let title = s.checker_export_xdts;
+                    let cut_dir = cut.root_dir.clone();
+                    let default_name = format!(
+                        "{}{}",
+                        cut.root_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("timesheet"),
+                        anime_checker::XDTS_FILE_EXTENSION
+                    );
+                    std::thread::spawn(move || {
+                        let picked = rfd::FileDialog::new()
+                            .set_title(title)
+                            .set_directory(&cut_dir)
+                            .set_file_name(&default_name)
+                            .add_filter("Exchange Digital Time Sheet", &["xdts"])
+                            .save_file();
+                        notify(&ui_tx, &c, UiMessage::CheckerXdtsExportPicked(picked));
+                    });
+                }
+            }
+        }
+        if import_xdts_dialog && !self.file_dialog_open {
+            if let Some(ch) = self.checker.as_ref() {
+                if let Some(cut) = ch.cut.as_ref() {
+                    self.file_dialog_open = true;
+                    let ui_tx = self.ui_tx.clone();
+                    let c = ctx.clone();
+                    let title = s.checker_import_xdts;
+                    let cut_dir = cut.root_dir.clone();
+                    std::thread::spawn(move || {
+                        let picked = rfd::FileDialog::new()
+                            .set_title(title)
+                            .set_directory(&cut_dir)
+                            .add_filter("Exchange Digital Time Sheet", &["xdts"])
+                            .pick_file();
+                        notify(&ui_tx, &c, UiMessage::CheckerXdtsImportPicked(picked));
+                    });
+                }
             }
         }
     }

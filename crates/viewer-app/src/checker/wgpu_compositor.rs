@@ -33,6 +33,9 @@ const MAX_LAYERS_PER_FRAME: usize = 64;
 /// Default GPU texture LRU budget (128 MiB) when no explicit budget is passed.
 const DEFAULT_GPU_LRU_BYTES: usize = 128 * 1024 * 1024;
 
+/// Neutral ink tint (`strength = 0.0`, no color shift).
+pub const NO_TINT: [f32; 4] = [1.0, 1.0, 1.0, 0.0];
+
 const CHECKER_LAYER_SHADER_WGSL: &str = r#"
 struct LayerUniforms {
     // NDC corner positions inside the callback viewport:
@@ -41,9 +44,10 @@ struct LayerUniforms {
     p0_p1: vec4<f32>,
     p2_p3: vec4<f32>,
     // params = (opacity, target_is_srgb, blend_mode_id, 0.0)
-    // blend_mode_id: 0 = Alpha, 1 = Multiply, 2 = LumaKeyWhite
+    // blend_mode_id: 0 = Alpha, 1 = Multiply, 2 = LumaKeyWhite, 3 = PureWhiteKey
     params: vec4<f32>,
-    pad: vec4<f32>,
+    // tint = (r, g, b, strength) in sRGB; strength == 0.0 leaves pixels untouched.
+    tint: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: LayerUniforms;
@@ -96,7 +100,8 @@ fn encode_color(rgb: vec3<f32>, target_is_srgb: bool) -> vec3<f32> {
 fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
     let s = textureSample(layer_tex, lin_sampler, in.uv);
     let alpha = clamp(s.a * u.params.x, 0.0, 1.0);
-    let rgb = encode_color(s.rgb, u.params.y > 0.5);
+    let tinted = mix(s.rgb, u.tint.rgb, clamp(u.tint.w * 0.7, 0.0, 1.0));
+    let rgb = encode_color(tinted, u.params.y > 0.5);
     return vec4<f32>(rgb, alpha);
 }
 
@@ -104,9 +109,12 @@ fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
 fn fs_multiply(in: VertexOut) -> @location(0) vec4<f32> {
     let s = textureSample(layer_tex, lin_sampler, in.uv);
     let eff_alpha = clamp(s.a * u.params.x, 0.0, 1.0);
+    let luma = dot(s.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let ink = clamp(1.0 - luma, 0.0, 1.0);
+    let tinted = mix(s.rgb, mix(vec3<f32>(1.0), u.tint.rgb, ink), clamp(u.tint.w, 0.0, 1.0));
     // Blend towards white (1.0) according to effective alpha so transparent areas
     // leave the underlying destination untouched under hardware dst * src multiply.
-    let factor_srgb = mix(vec3<f32>(1.0), s.rgb, eff_alpha);
+    let factor_srgb = mix(vec3<f32>(1.0), tinted, eff_alpha);
     let factor = encode_color(factor_srgb, u.params.y > 0.5);
     return vec4<f32>(factor, 1.0);
 }
@@ -117,7 +125,20 @@ fn fs_luma_key_white(in: VertexOut) -> @location(0) vec4<f32> {
     let luma = dot(s.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let ink_alpha = clamp((1.0 - luma) * 1.15, 0.0, 1.0);
     let alpha = clamp(ink_alpha * s.a * u.params.x, 0.0, 1.0);
-    let rgb = encode_color(s.rgb, u.params.y > 0.5);
+    let ink = clamp(1.0 - luma, 0.0, 1.0);
+    let tinted = mix(s.rgb, mix(vec3<f32>(1.0), u.tint.rgb, ink), clamp(u.tint.w, 0.0, 1.0));
+    let rgb = encode_color(tinted, u.params.y > 0.5);
+    return vec4<f32>(rgb, alpha);
+}
+
+@fragment
+fn fs_pure_white_key(in: VertexOut) -> @location(0) vec4<f32> {
+    let s = textureSample(layer_tex, lin_sampler, in.uv);
+    // Knock out ONLY exact pure white RGB(255, 255, 255) (254/255 = 0.99608 stays opaque).
+    let is_pure_white = s.r >= 0.998 && s.g >= 0.998 && s.b >= 0.998;
+    let alpha = select(clamp(s.a * u.params.x, 0.0, 1.0), 0.0, is_pure_white);
+    let tinted = mix(s.rgb, u.tint.rgb, clamp(u.tint.w * 0.7, 0.0, 1.0));
+    let rgb = encode_color(tinted, u.params.y > 0.5);
     return vec4<f32>(rgb, alpha);
 }
 "#;
@@ -189,6 +210,8 @@ pub struct CheckerLayerDraw {
     pub layer_size: [f32; 2],
     pub blend_mode: BlendMode,
     pub opacity: f32,
+    /// Optional ink tint `[r, g, b, strength]` in sRGB (`strength == 0.0` disables tinting).
+    pub tint: [f32; 4],
     pub transform: LayerTransform,
     pub anchor: AnchorMode,
 }
@@ -398,6 +421,7 @@ pub struct CheckerWgpuResources {
     alpha_pipeline: wgpu::RenderPipeline,
     multiply_pipeline: wgpu::RenderPipeline,
     luma_key_pipeline: wgpu::RenderPipeline,
+    pure_white_key_pipeline: wgpu::RenderPipeline,
     texture_bgl: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
@@ -517,6 +541,12 @@ impl CheckerWgpuResources {
             wgpu::BlendState::ALPHA_BLENDING,
         );
 
+        let pure_white_key_pipeline = make_pipeline(
+            "stanish-checker-pure-white-key-pipeline",
+            "fs_pure_white_key",
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stanish-checker-uniform-buf"),
             size: (UNIFORM_STRIDE * MAX_LAYERS_PER_FRAME) as u64,
@@ -551,6 +581,7 @@ impl CheckerWgpuResources {
             alpha_pipeline,
             multiply_pipeline,
             luma_key_pipeline,
+            pure_white_key_pipeline,
             texture_bgl,
             uniform_buffer,
             uniform_bg,
@@ -702,6 +733,7 @@ impl CheckerWgpuResources {
                 BlendMode::Alpha => &self.alpha_pipeline,
                 BlendMode::Multiply => &self.multiply_pipeline,
                 BlendMode::LumaKeyWhite => &self.luma_key_pipeline,
+                BlendMode::PureWhiteKey => &self.pure_white_key_pipeline,
             };
             let dynamic_offset = (slot * UNIFORM_STRIDE) as u32;
             render_pass.set_pipeline(pipeline);
@@ -790,6 +822,7 @@ struct PreparedDrawLayer {
     ndc_corners: [[f32; 2]; 4],
     blend_mode: BlendMode,
     opacity: f32,
+    tint: [f32; 4],
 }
 
 struct CheckerCompositeCallback {
@@ -801,6 +834,7 @@ fn pack_layer_uniforms(layer: &PreparedDrawLayer, target_is_srgb: bool) -> [u8; 
         BlendMode::Alpha => 0.0_f32,
         BlendMode::Multiply => 1.0_f32,
         BlendMode::LumaKeyWhite => 2.0_f32,
+        BlendMode::PureWhiteKey => 3.0_f32,
     };
     let floats: [f32; 16] = [
         layer.ndc_corners[0][0],
@@ -815,10 +849,10 @@ fn pack_layer_uniforms(layer: &PreparedDrawLayer, target_is_srgb: bool) -> [u8; 
         if target_is_srgb { 1.0 } else { 0.0 },
         mode_id,
         0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
+        layer.tint[0].clamp(0.0, 1.0),
+        layer.tint[1].clamp(0.0, 1.0),
+        layer.tint[2].clamp(0.0, 1.0),
+        layer.tint[3].clamp(0.0, 1.0),
     ];
     let mut bytes = [0u8; 64];
     for (i, f) in floats.iter().enumerate() {
@@ -911,6 +945,7 @@ pub fn paint_checker_canvas(
                 ndc_corners: ndc,
                 blend_mode: layer.blend_mode,
                 opacity: layer.opacity,
+                tint: layer.tint,
             });
         }
         if !prepared.is_empty() {
@@ -936,12 +971,19 @@ pub fn paint_checker_canvas(
             } else {
                 Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0))
             };
+            let strength = layer.tint[3].clamp(0.0, 1.0);
+            let tint_r =
+                ((1.0 - strength + layer.tint[0].clamp(0.0, 1.0) * strength) * 255.0).round() as u8;
+            let tint_g =
+                ((1.0 - strength + layer.tint[1].clamp(0.0, 1.0) * strength) * 255.0).round() as u8;
+            let tint_b =
+                ((1.0 - strength + layer.tint[2].clamp(0.0, 1.0) * strength) * 255.0).round() as u8;
             let alpha_u8 = (layer.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
             clipped.image(
                 tex.id(),
                 dest,
                 uv,
-                Color32::from_rgba_unmultiplied(255, 255, 255, alpha_u8),
+                Color32::from_rgba_unmultiplied(tint_r, tint_g, tint_b, alpha_u8),
             );
         }
     }
@@ -1125,6 +1167,7 @@ mod tests {
             layer_size: [3840.0, 2160.0],
             blend_mode: BlendMode::Multiply,
             opacity: 1.0,
+            tint: NO_TINT,
             transform: LayerTransform::default(),
             anchor: AnchorMode::TopCenter,
         };
@@ -1142,6 +1185,7 @@ mod tests {
             layer_size: [1000.0, 600.0],
             blend_mode: BlendMode::Multiply,
             opacity: 1.0,
+            tint: NO_TINT,
             transform: LayerTransform {
                 offset_px: [20.0, -10.0],
                 scale: [1.0, 1.0],
@@ -1266,12 +1310,14 @@ mod tests {
                     ndc_corners: quad,
                     blend_mode: BlendMode::Alpha,
                     opacity: 1.0,
+                    tint: NO_TINT,
                 },
                 PreparedDrawLayer {
                     path: p1.clone(),
                     ndc_corners: quad,
                     blend_mode: BlendMode::Multiply,
                     opacity: 0.9,
+                    tint: [0.20, 0.55, 1.0, 0.90],
                 },
             ]
         };
