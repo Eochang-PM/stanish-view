@@ -2241,7 +2241,7 @@ impl CheckerSession {
             .iter()
             .map(|c| SavedSheetColumn {
                 label: c.label.clone(),
-                bound_cel_name: c.track_id.and_then(&track_name_for_id),
+                bound_cel_name: c.track_id.and_then(track_name_for_id),
                 x0: c.x0,
                 x1: c.x1,
                 is_margin: c.is_margin,
