@@ -107,6 +107,9 @@ jobs:
   build-macos:
     name: Build macOS App Bundle & DMG (Universal arm64 + x86_64)
     runs-on: macos-15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -134,8 +137,14 @@ jobs:
           else
             VER="0.1.0"
           fi
+          if [[ "$VER" == *-* || "$VER" == 0.* ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-          echo "macOS release version: $VER"
+          echo "prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "macOS release version: $VER (prerelease=$IS_PRE)"
 
       - name: Cargo format, clippy, test, and Universal release build
         shell: bash
@@ -212,30 +221,47 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-windows, build-macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Allow Windows-first release publication even if GitHub's hosted macOS runner
+    # hits a capacity cancellation; re-running failed jobs later appends the DMG.
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-windows.result == 'success' || needs.build-macos.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download build artifacts
+      - name: Download Windows artifacts
+        if: ${{ needs.build-windows.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
+          name: windows-dist
           path: dist/all
-          merge-multiple: true
+
+      - name: Download macOS artifacts
+        if: ${{ needs.build-macos.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+          path: dist/all
 
       - name: Generate unified SHA256SUMS.txt
         shell: bash
         run: |
+          set -euo pipefail
+          shopt -s nullglob
           cd dist/all
-          sha256sum StAnishView-* > SHA256SUMS.txt
+          files=(StAnishView-*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release artifacts found in dist/all" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
         id: notes
         shell: pwsh
         run: |
-          $ver = "${{ needs.build-windows.outputs.version }}"
+          $ver = "${{ needs.build-windows.outputs.version || needs.build-macos.outputs.version }}"
           $notesPath = "dist\release_notes.md"
           $hasNotes = "false"
           if (Test-Path "CHANGELOG.md") {
@@ -270,9 +296,7 @@ jobs:
         with:
           body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'dist/release_notes.md' || '' }}
           generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
-          prerelease: ${{ needs.build-windows.outputs.prerelease == 'true' }}
+          prerelease: ${{ (needs.build-windows.outputs.prerelease || needs.build-macos.outputs.prerelease) == 'true' }}
           files: |
-            dist/all/StAnishView-Setup-v*.exe
-            dist/all/StAnishView-v*-win64-portable.zip
-            dist/all/StAnishView-v*-macos-universal.dmg
+            dist/all/StAnishView-*
             dist/all/SHA256SUMS.txt
